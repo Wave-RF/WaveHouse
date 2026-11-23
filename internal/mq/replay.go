@@ -27,6 +27,10 @@ const (
 	// per batch, not per event.
 	replayPullWait = 2 * time.Second
 	replayBatch    = 256
+	// replayEmptyFetches is how many fetches in a row may bring nothing while
+	// the history still counts rows for the replay, before the replay gives
+	// up: a history slow to answer is not one that has no more.
+	replayEmptyFetches = 3
 	// replayInactiveThreshold is how long the server keeps the history
 	// consumer of a replay whose process went away. It also has to outlast
 	// sending one fetched batch to a slow SSE client, since no pull is waiting
@@ -63,17 +67,25 @@ type replayQueue struct {
 // ones the history holds, in the order they were written, then the ones
 // waiting on the queue, in the order they were accepted, then the ones written
 // meanwhile. It ends when send returns false or everything stored when it
-// began has been sent.
+// began has been sent. A queue that cannot be read does not cost the history:
+// the written events and the other queues' are still sent, and the error says
+// whose waiting events were not.
 func (r replaySource) replay(ctx context.Context, since time.Time, send func(data []byte) bool) error {
 	// What the queues store from here on is not sent: the live feed carries it.
 	lasts := make([]uint64, len(r.queues))
+	var unread []error
 	for i, q := range r.queues {
 		queue, err := r.js.Stream(ctx, q.stream)
 		if q.optional && errors.Is(err, jetstream.ErrStreamNotFound) {
 			continue // deleted: nothing waits there, and its last stays 0
 		}
 		if err != nil {
-			return fmt.Errorf("replay: ingest stream %s: %w", q.stream, err)
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+			// Its last stays 0, so its waiting events are skipped below.
+			unread = append(unread, fmt.Errorf("replay: ingest stream %s: its waiting events were not read: %w", q.stream, err))
+			continue
 		}
 		lasts[i] = queue.CachedInfo().State.LastSeq
 	}
@@ -95,11 +107,16 @@ func (r replaySource) replay(ctx context.Context, since time.Time, send func(dat
 	}
 	for i, q := range r.queues {
 		more, err := r.waiting(ctx, q, lasts[i], since, send)
-		if err != nil && q.optional && r.gone(ctx, q.stream) {
-			continue // deleted while it was read: what it held was written first
-		}
-		if err != nil || !more {
-			return err
+		switch {
+		case err == nil && !more:
+			return nil
+		case err == nil:
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case q.optional && r.gone(ctx, q.stream):
+			// Deleted while it was read: what it held was written first.
+		default:
+			unread = append(unread, fmt.Errorf("replay: ingest stream %s: its waiting events were not all read: %w", q.stream, err))
 		}
 	}
 
@@ -107,19 +124,24 @@ func (r replaySource) replay(ctx context.Context, since time.Time, send func(dat
 	if err != nil {
 		return fmt.Errorf("replay: history stream %s: %w", r.history, err)
 	}
-	if info.State.LastSeq == read {
-		return nil // nothing was written while the queue was read
+	if info.State.LastSeq != read { // else nothing was written while the queue was read
+		rest := r.consumer
+		rest.DeliverPolicy, rest.OptStartSeq = jetstream.DeliverByStartSequencePolicy, read+1
+		if more, err := r.written(ctx, rest, since, send); err != nil || !more {
+			return err
+		}
 	}
-	rest := r.consumer
-	rest.DeliverPolicy, rest.OptStartSeq = jetstream.DeliverByStartSequencePolicy, read+1
-	_, err = r.written(ctx, rest, since, send)
-	return err
+	return errors.Join(unread...)
 }
 
 // written sends the topic's history rows cfg starts at that were accepted at
 // or after since, through a consumer of its own, deleted when done. It reads
 // the rows the server counted when the consumer was created, not the ones
-// stored after. more is false once send has returned false.
+// stored after. A fetch that brings nothing ends it only when the consumer
+// has nothing left to deliver, which is the history's age limit taking the
+// rest; one that brings nothing while rows remain is tried again, and after
+// replayEmptyFetches of them the replay fails rather than pass for caught up.
+// more is false once send has returned false.
 func (r replaySource) written(ctx context.Context, cfg jetstream.ConsumerConfig, since time.Time, send func(data []byte) bool) (more bool, err error) {
 	cfg.FilterSubject = r.historySubject
 	cons, err := r.js.CreateConsumer(ctx, r.history, cfg)
@@ -129,6 +151,7 @@ func (r replaySource) written(ctx context.Context, cfg jetstream.ConsumerConfig,
 	defer r.dropConsumer(cons.CachedInfo().Name)
 
 	remaining := cons.CachedInfo().NumPending
+	empty := 0
 	for remaining > 0 {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -154,15 +177,31 @@ func (r replaySource) written(ctx context.Context, cfg jetstream.ConsumerConfig,
 		if err := batch.Error(); err != nil && !errors.Is(err, nats.ErrTimeout) {
 			return false, fmt.Errorf("replay fetch: %w", err)
 		}
-		if got == 0 {
-			// The history dropped what was left (its age limit) while
-			// connected: that is caught up. A pull that raced the connection
-			// closing can end the same way, and that is not.
-			if r.nc.IsConnected() {
-				return true, nil
-			}
+		if got > 0 {
+			empty = 0
+			continue
+		}
+		// Nothing came. A pull that raced the connection closing ends that
+		// way; so does a history that dropped what was left (its age limit),
+		// which is caught up; and so does one that was slow to answer, which
+		// is not. The consumer says how many rows it still has to deliver.
+		if !r.nc.IsConnected() {
 			return false, fmt.Errorf("replay fetch: %w", nats.ErrConnectionClosed)
 		}
+		left, err := cons.Info(ctx)
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return false, cerr
+			}
+			return false, fmt.Errorf("replay consumer: %w", err)
+		}
+		if left.NumPending == 0 {
+			return true, nil
+		}
+		if empty++; empty >= replayEmptyFetches {
+			return false, fmt.Errorf("replay fetch: the history delivered nothing in %d fetches with %d rows left to read", empty, left.NumPending)
+		}
+		remaining = min(remaining, left.NumPending)
 	}
 	return true, nil
 }

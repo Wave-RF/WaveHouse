@@ -719,9 +719,12 @@ func (v *topologyVerifier) historyStream(ctx context.Context) error {
 	if s == nil || err != nil {
 		return err
 	}
-	v.history = true
 	info := s.CachedInfo()
 	cfg := info.Config
+	// The permission probe publishes to the history and waits for the
+	// server's refusal: a history that acks nothing answers no publish, and
+	// its no_ack is the finding (below).
+	v.history = !cfg.NoAck
 	req := func(field, format string, args ...any) { v.add(FindingRequired, obj, field, format, args...) }
 
 	if subjects := natsHistorySubjects(t.Prefix); !slices.Equal(cfg.Subjects, []string{subjects}) {

@@ -991,6 +991,50 @@ func TestExternalNATS_ReplayReadsTheRowsATableQueuedBeforeNWasRaised(t *testing.
 	}
 	assert.Equal(t, []string{"before-1", "before-2", "after"}, replayed(topic), "the earlier partition's rows, then the current one's")
 	assert.Equal(t, []string{"another table"}, replayed(other), "a table that did not move is read from its one partition")
+
+	// The earlier partition stops answering. What is written and what waits
+	// on the partition that does answer are still sent, and the error says
+	// whose waiting rows were not.
+	written := NewMessage(t.Context(), topic, []byte("written"), time.Now(), nil, nil, nil)
+	require.NoError(t, e.Record(t.Context(), []*Message{written}))
+	require.NoError(t, f.admin.DeleteStream(t.Context(), "WH_INGEST_0"))
+	got := []string{}
+	err := e.ReplaySince(t.Context(), topic, time.Time{}, func(data []byte) bool {
+		got = append(got, string(data))
+		return true
+	})
+	require.ErrorContains(t, err, "ingest stream WH_INGEST_0: its waiting events were not read")
+	assert.Equal(t, []string{"written", "after"}, got)
+}
+
+// A replay counts the history rows it has to read when it starts. Rows the
+// history lets go meanwhile, here by a purge as its age limit would, are not
+// an error: the replay has caught up with what is left.
+func TestExternalNATS_ReplayCatchesUpWhenTheHistoryLetsRowsGo(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	topic := Topic{Tenant: "acme", Table: "events"}
+	const rows = replayBatch + 44 // more than one fetch
+	msgs := make([]*Message, rows)
+	for i := range msgs {
+		msgs[i] = NewMessage(t.Context(), topic, []byte(strconv.Itoa(i)), time.Now(), nil, nil, nil)
+	}
+	require.NoError(t, e.Record(t.Context(), msgs))
+	require.Equal(t, uint64(rows), f.streamMsgs(t, "WH_HISTORY"))
+
+	h, err := f.admin.Stream(t.Context(), "WH_HISTORY")
+	require.NoError(t, err)
+	sent := 0
+	require.NoError(t, e.ReplaySince(t.Context(), topic, time.Time{}, func([]byte) bool {
+		if sent++; sent == replayBatch {
+			// The first fetch has been sent, and the next is not asked for
+			// until this returns: what it would bring goes.
+			require.NoError(t, h.Purge(t.Context()))
+		}
+		return true
+	}))
+	assert.Equal(t, replayBatch, sent, "the first fetch's rows, and none of the ones the history let go")
 }
 
 // The queue's units are every partition's shard durables, in partition then

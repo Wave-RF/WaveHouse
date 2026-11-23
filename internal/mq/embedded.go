@@ -517,9 +517,11 @@ func (e *EmbeddedNATS) MaxBytes(id tenant.ID) int64 {
 // nothing stored. The undo is best effort: if it fails too, the ingest stream
 // stays at the new limit and the dead-letter one at the previous, and the
 // error says so. The history stream is resized last, and a failure there
-// leaves the other two at the new budget. On any error MaxBytes keeps
-// reporting the previous budget, so a later call with the new budget
-// reapplies all three.
+// leaves the other two at the new budget. A call that changed nothing leaves
+// MaxBytes reporting the previous budget, so a later call with the new one
+// applies it. A call that left the streams split, at two budgets, has applied
+// neither in full: MaxBytes then reports none, so the next call applies
+// again whichever budget it brings, the previous one included.
 //
 // The JetStream calls are bounded by resizeTimeout, plus rollbackTimeout for
 // the undo — or another resizeTimeout for the consumers joining a queue they
@@ -615,12 +617,18 @@ func (e *EmbeddedNATS) apply(ctx context.Context, id tenant.ID, q *tenantQueue, 
 		rollbackCtx, cancelRollback := context.WithTimeout(ctx, rollbackTimeout)
 		defer cancelRollback()
 		if _, rollbackErr := e.js.UpdateStream(rollbackCtx, ingestStreamConfig(id, prevCap)); rollbackErr != nil {
+			q.maxBytes = 0 // split: no budget is applied in full
 			return fmt.Errorf("%w (ingest stream rollback failed, so it stays at the new limit and the dlq at the previous: %w)", err, rollbackErr)
 		}
 		q.ingestCap = prevCap
 		return fmt.Errorf("%w (ingest stream restored to the previous limit)", err)
 	}
 	if err := e.applyHistory(resizeCtx, id, q, maxBytes); err != nil {
+		// The ingest and dead-letter streams are at the new budget and the
+		// history is not: no budget is applied in full, or a call that
+		// brought the previous one back would find nothing to do and leave
+		// the ingest stream at this one.
+		q.maxBytes = 0
 		return err
 	}
 	return e.applied(ctx, id, q, maxBytes)

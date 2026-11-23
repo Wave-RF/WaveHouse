@@ -152,6 +152,11 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		metrics.FrameSent(f.Kind, n)
 	}
 
+	// The point this stream is caught up to once what follows is written:
+	// taken before it registers for live events, so every event the queue
+	// accepts from here on reaches the subscriber, or is in a replay from
+	// this point (resumePoint, below).
+	opened := time.Now().UTC()
 	h.Hub.Add(topic, role, sub)
 	defer h.Hub.Remove(topic, role, sub)
 	// The registry stops serving a tenant before its hooks run, so a reload
@@ -172,12 +177,17 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	if sinceStr == "" {
 		sinceStr = r.URL.Query().Get("since")
 	}
+	// A client that names no point has nothing to be sent first, so it is
+	// caught up as it opens; one that names a point is once its replay has
+	// been written whole.
+	caughtUp := sinceStr == ""
 	if sinceStr != "" {
 		// One send path for both timestamp formats: project per-connection (replay is
 		// low-volume and one-time, unlike the per-role live fan-out), write, and count
 		// the replayed frame. A write error means the client is gone, so stop the
 		// gap-fill and let the deferred cleanup unwind.
 		project := h.Hub.ReplayProjector(topic.Tenant, role, sub)
+		gone := false
 		sendReplay := func(data []byte) bool {
 			// Zero frames means the event is filtered out for this role; two means
 			// the column list changed and is announced before the row.
@@ -188,6 +198,7 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 					for _, lost := range frames[i:] {
 						metrics.FrameDropped(label, lost.Kind, stream.DropClientGone)
 					}
+					gone = true
 					return false
 				}
 				flusher.Flush()
@@ -196,15 +207,23 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			return true
 		}
 		replayCtx, cancelReplay := h.replayContext(r, sub)
-		if ts, err := time.Parse(time.RFC3339Nano, sinceStr); err == nil && h.Replayer != nil {
-			h.replay(replayCtx, ts, topic, sendReplay)
-		} else if err != nil {
+		since, err := time.Parse(time.RFC3339Nano, sinceStr)
+		if err != nil {
 			// Fall back to RFC3339 without nanos.
-			if ts, err := time.Parse(time.RFC3339, sinceStr); err == nil && h.Replayer != nil {
-				h.replay(replayCtx, ts, topic, sendReplay)
-			}
+			since, err = time.Parse(time.RFC3339, sinceStr)
+		}
+		if err == nil && h.Replayer != nil {
+			// A point at or after this one asks for nothing older, and is the
+			// client's to keep.
+			caughtUp = h.replay(replayCtx, since, topic, sendReplay) && !gone && since.Before(opened)
 		}
 		cancelReplay()
+	}
+	if caughtUp {
+		if _, err := w.Write(resumePoint(opened)); err != nil {
+			return
+		}
+		flusher.Flush()
 	}
 
 	// Register with the tenant's keepalive wheel so a quiet stream isn't
@@ -299,13 +318,30 @@ func (h *StreamHandler) replayContext(r *http.Request, sub *stream.Subscriber) (
 // replay sends every message retained on topic since the given time to the
 // callback until caught up or ctx is done (the client went away, or the
 // server is shutting down — a long gap-fill must not hold the drain any more
-// than a live stream would). A replay that cannot start, or that fails before
-// catching up, is not fatal to the stream — the client still gets live events
+// than a live stream would), and reports whether it caught up. A replay that
+// cannot start, that fails before catching up, or that could not read one of
+// the queues, is not fatal to the stream — the client still gets live events
 // from here on — so the error is logged rather than ending the connection. A
 // done ctx is the connection ending, not a failure, and is not logged.
-func (h *StreamHandler) replay(ctx context.Context, since time.Time, topic mq.Topic, send func([]byte) bool) {
-	if err := h.Replayer.ReplaySince(ctx, topic, since, send); err != nil && ctx.Err() == nil {
-		slog.Default().WarnContext(ctx, "gap-fill replay ended early; the client continues with live events only",
+func (h *StreamHandler) replay(ctx context.Context, since time.Time, topic mq.Topic, send func([]byte) bool) (caughtUp bool) {
+	err := h.Replayer.ReplaySince(ctx, topic, since, send)
+	if err != nil && ctx.Err() == nil {
+		slog.Default().WarnContext(ctx, "gap-fill replay incomplete; the client continues with live events only",
 			"component", "stream", "tenant", topic.Tenant, "table", topic.Table, "scope", topic.Scope, "since", since, "error", err)
 	}
+	return err == nil
+}
+
+// resumePoint is the frame that gives a client its resume point when no event
+// does: an id line alone, which an EventSource takes as its Last-Event-ID
+// without dispatching anything. The stream writes one when the client is
+// caught up to at: as it opens with no point of its own, so a client that is
+// disconnected before its first live event still has one to come back with,
+// and when a replay has been written whole, so the next reconnect does not
+// repeat it. Every event the queue accepted before at has then been sent, or
+// was never asked for, and every later one arrives live or is in a replay
+// from at; a replayed event's own timestamp can promise neither, which is why
+// its frame has no id.
+func resumePoint(at time.Time) []byte {
+	return []byte("id: " + at.Format(time.RFC3339Nano) + "\n\n")
 }

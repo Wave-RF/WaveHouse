@@ -634,6 +634,40 @@ func TestEmbeddedNATS_SetMaxBytes_UndoRestoresTheIngestStreamsCap(t *testing.T) 
 	assert.Zero(t, e.MaxBytes("acme"), "and the next call retries")
 }
 
+// A resize whose history update fails after the ingest and dead-letter
+// streams have moved leaves them at two budgets, so none is applied in full:
+// MaxBytes reports none, and a call that brings the previous budget back
+// applies it rather than finding nothing to do, which would leave the ingest
+// stream at the smaller cap while the settings name the larger.
+func TestEmbeddedNATS_SetMaxBytes_AHistoryFailureLeavesNoBudgetApplied(t *testing.T) {
+	t.Parallel()
+	e := newTestEmbedded(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const smaller = testBudget / 2
+
+	// The history stream cannot follow: JetStream refuses to change a live
+	// stream's retention, so one recreated as a work queue fails its update.
+	require.NoError(t, e.js.DeleteStream(ctx, "HISTORY_0"))
+	obstacle := historyStreamConfig(tenant.Default, testBudget/10, testWindow)
+	obstacle.Retention = jetstream.WorkQueuePolicy
+	_, err := e.js.CreateStream(ctx, obstacle)
+	require.NoError(t, err)
+
+	err = e.SetMaxBytes(ctx, tenant.Default, smaller)
+	require.ErrorContains(t, err, "resize history stream")
+	assert.Equal(t, int64(smaller), streamConfig(t, e, "INGEST_0").MaxBytes, "the ingest stream moved before the history failed")
+	assert.Zero(t, e.MaxBytes(tenant.Default), "no budget is applied in full")
+
+	// The operator puts the previous budget back, and the history can follow.
+	require.NoError(t, e.js.DeleteStream(ctx, "HISTORY_0"))
+	require.NoError(t, e.SetMaxBytes(ctx, tenant.Default, testBudget))
+	assert.Equal(t, int64(testBudget), e.MaxBytes(tenant.Default))
+	assert.Equal(t, int64(testBudget), streamConfig(t, e, "INGEST_0").MaxBytes, "the ingest stream is back at the budget the settings name")
+	assert.Equal(t, int64(testBudget)/10, streamConfig(t, e, "DLQ_0").MaxBytes)
+	assert.Equal(t, int64(testBudget)/10, streamConfig(t, e, "HISTORY_0").MaxBytes)
+}
+
 // A queue whose streams went missing under delivering consumers is opened
 // again by the tenant's next publish, and delivery starts again on the new
 // ingest stream, so the row reaches both consumers rather than a stream
@@ -1574,9 +1608,13 @@ func TestEmbeddedNATS_AnUnackedRowDoesNotFillTheQueue(t *testing.T) {
 	require.NoError(t, e.SetReplayWindow(ctx, "acme", testWindow))
 	require.NoError(t, e.SetMaxBytes(ctx, "acme", budget))
 
+	payload := make([]byte, 4<<10)
+	rows := 3 * budget / len(payload)
 	cons, err := e.CreateConsumer(ctx, ConsumerConfig{Durable: "buffer", MaxAckPending: 1000})
 	require.NoError(t, err)
 	written := make(chan error, 8)
+	// Every row is asked for in the client's first request: a later one can
+	// go unsent for 30 seconds (see writeAhead in mqtest).
 	stop, _, err := cons.Consume(func(msg *Message) {
 		if msg.Topic().Table == "stuck" {
 			return
@@ -1586,13 +1624,11 @@ func TestEmbeddedNATS_AnUnackedRowDoesNotFillTheQueue(t *testing.T) {
 			err = msg.DoubleAck(ctx)
 		}
 		written <- err
-	}, 16)
+	}, rows+1)
 	require.NoError(t, err)
 	t.Cleanup(stop)
 
 	require.NoError(t, e.Publish(ctx, Topic{Tenant: "acme", Table: "stuck"}, []byte("x")))
-	payload := make([]byte, 4<<10)
-	rows := 3 * budget / len(payload)
 	for i := range rows {
 		require.NoError(t, e.Publish(ctx, Topic{Tenant: "acme", Table: "fine"}, payload), "row %d of %d", i, rows)
 		select {
@@ -1631,9 +1667,16 @@ func TestEmbeddedNATS_SetReplayWindow(t *testing.T) {
 
 	require.NoError(t, e.SetReplayWindow(ctx, "acme", 0))
 	assert.Equal(t, noHistoryAge, streamConfig(t, e, "HISTORY_acme").MaxAge, "a max_age of 0 would keep everything")
-	require.NoError(t, e.Publish(ctx, topic, []byte("unrecorded")))
+
+	// A tenant that keeps no history has none recorded: on a history that
+	// holds nothing, so no older row's expiry stands in for the answer.
+	quiet := Topic{Tenant: "globex", Table: "t"}
+	require.NoError(t, e.SetReplayWindow(ctx, "globex", 0))
+	require.NoError(t, e.SetMaxBytes(ctx, "globex", testBudget))
+	require.NoError(t, e.Publish(ctx, quiet, []byte("unrecorded")))
 	writeAll(t, e, 1)
-	assert.Equal(t, uint64(1), held(t, e, "HISTORY_acme"), "nothing is recorded for a tenant that keeps no history")
+	assert.Zero(t, held(t, e, "HISTORY_globex"), "nothing is recorded for a tenant that keeps no history")
+	assert.Zero(t, held(t, e, "INGEST_globex"), "the row was written and acked all the same")
 
 	require.Error(t, e.SetReplayWindow(ctx, "acme", -time.Minute))
 	require.Error(t, e.SetReplayWindow(ctx, "a.b", time.Minute), "a tenant outside the grammar has no window")

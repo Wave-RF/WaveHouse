@@ -317,8 +317,11 @@ type StreamConfig struct {
 	// GapWindowMinutes is how many minutes a row stays replayable for SSE
 	// gap-fill (Last-Event-ID replay) once the ingest worker has written it;
 	// a row still waiting to be written is replayable whatever its age. Must
-	// be >= 0, and 0 keeps no written row. A reload applies it to the rows
-	// already kept: a shorter window expires the older ones at once.
+	// be >= 0. On the embedded queue it is the age limit of the tenant's
+	// replay history: 0 keeps no written row, and a reload applies it to the
+	// rows already kept, a shorter window expiring the older ones at once.
+	// Under mq.backend: nats the history stream's max_age, the operator's,
+	// decides for every tenant, and this value is only checked against it.
 	GapWindowMinutes *int `json:"gap_window_minutes"`
 	// SubscriberQueue is each connection's outbound queue, in frames: how
 	// many event frames may wait for a slow client before the ones that do
@@ -329,9 +332,11 @@ type StreamConfig struct {
 
 // MQConfig sizes the tenant's message queue on disk.
 type MQConfig struct {
-	// MaxBytesGB caps the tenant's ingest queue, the rows not yet written
-	// (its dead-letter queue and its replay history get a tenth of it each,
-	// on top). Must be >= 1. A reload updates the live queues in place:
+	// MaxBytesGB caps the tenant's ingest queue on the embedded queue, the
+	// rows not yet written (its dead-letter queue and its replay history get
+	// a tenth of it each, on top). Under mq.backend: nats it is recorded and
+	// enforces nothing: the streams' limits are the operator's, and a reload
+	// changes none. Must be >= 1. A reload updates the live queues in place:
 	// growing takes effect immediately; shrinking below what is currently
 	// queued makes the ingest queue refuse new publishes (DiscardNew → 503
 	// backpressure) until the worker has written it back under the limit —

@@ -272,19 +272,12 @@ func TestNATSBackend_EndToEnd(t *testing.T) {
 	// is still waiting on its partition or already written.
 	acme := map[string]string{tenant.Header: "acme", "Content-Type": "application/json"}
 	viewer, drop := openSSE(t, b.baseURL, "table=events", acme)
-	var last sseFrame
 	seen := 0
-	require.Eventually(t, func() bool {
+	last := firstLive(t, viewer, func() {
 		seen++
 		status, body := a.do(t, http.MethodPost, "/v1/ingest?table=events", acme, fmt.Sprintf(`{"id":"seen-%d","page":"seen"}`, seen))
 		require.Equal(t, http.StatusOK, status, body)
-		select {
-		case last = <-viewer:
-			return true
-		case <-time.After(500 * time.Millisecond):
-			return false
-		}
-	}, 30*time.Second, time.Millisecond, "no row arrived live")
+	})
 	require.NotEmpty(t, last.id, "a live row carries the id a viewer resumes from")
 	drop()
 	status, body := b.do(t, http.MethodPost, "/v1/ingest?table=events", acme, `{"id":"a2","page":"away"}`)

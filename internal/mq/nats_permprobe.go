@@ -154,8 +154,8 @@ var natsPermissionProbes = []struct {
 // what a replay reads a partition's waiting rows by.
 var natsReadProbe = []byte(`{"seq":18446744073709551615}`)
 
-// natsProbeToken stands in a probe's subject where a tenant would be: no
-// tenant id can be it.
+// natsProbeToken stands in a probe's subject where a tenant and a table
+// would be: no tenant id can be it.
 const natsProbeToken = "$probe"
 
 // probePermissions adds a required finding for each thing the connecting
@@ -210,8 +210,9 @@ func (v *topologyVerifier) probePermissions(ctx context.Context) error {
 	}
 	if v.history {
 		// A publish that expects a stream no stream is named is refused on its
-		// merits, and stores nothing.
-		subject := v.t.Prefix + ".hist." + natsProbeToken
+		// merits, and stores nothing. A tenant token and a table token, as a
+		// recorded row has: a grant written for those alone passes.
+		subject := v.t.Prefix + ".hist." + natsProbeToken + "." + natsProbeToken
 		v.perms.probing(subject)
 		p := add(subject, nil, "stream "+v.t.HistoryStream, "no written row is recorded for SSE replay")
 		p.msg.Header = nats.Header{jetstream.ExpectedStreamHeader: []string{natsProbeToken}}

@@ -115,6 +115,17 @@ func TestLiveFeed(t *testing.T) {
 			l.connected = true
 			l.reconnected()
 		}, []string{"A:1", "A:2", "lost"}},
+		{"a break seen while the connection is down is reported once it is back", func(l *feedLog) {
+			l.row("A", 1)
+			l.disconnected()
+			l.connected = false
+			// Buffered before the connection went, with a row skipped ahead of it.
+			l.row("A", 3)
+			l.row("A", 4)
+			l.connected = true
+			l.reconnected()
+			l.row("A", 9)
+		}, []string{"A:1", "A:3", "A:4", "lost", "A:9"}},
 		{"a reconnect with nothing lost reports nothing", func(l *feedLog) {
 			l.row("A", 1)
 			l.reconnected()

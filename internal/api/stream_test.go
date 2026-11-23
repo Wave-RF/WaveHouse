@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -291,12 +292,27 @@ func rowFrames(body string) map[string]string {
 	return frames
 }
 
-// Only a live row moves the client's resume point. A replay sends rows in the
-// order they were written, then the ones still waiting, so a replayed row's
-// timestamp says nothing about which others the client has: it is written
-// with no id: line, and a client that drops mid-replay resumes from where the
-// replay began. A live row keeps its received_timestamp as its id.
-func TestSSE_OnlyLiveRowsMoveTheResumePoint(t *testing.T) {
+// resumePoints is the id of every frame in an SSE body that is an id line
+// alone, in order.
+func resumePoints(body string) []string {
+	var ids []string
+	for frame := range strings.SplitSeq(body, "\n\n") {
+		if id, ok := strings.CutPrefix(frame, "id: "); ok && !strings.Contains(id, "\n") {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// A replayed row never moves the client's resume point. A replay sends rows
+// in the order they were written, then the ones still waiting, so a replayed
+// row's timestamp says nothing about which others the client has: it is
+// written with no id: line, and a client that drops mid-replay resumes from
+// where the replay began. Once the replay has been written whole the stream
+// says where the client is caught up to, in a frame that is an id line alone:
+// the time the stream opened, which no replayed row could vouch for. A live
+// row keeps its received_timestamp as its id.
+func TestSSE_ReplayedRowsDoNotMoveTheResumePoint(t *testing.T) {
 	t.Parallel()
 	hub := stream.NewHub(nil, nil, nil)
 	replayer := scriptedReplayer{
@@ -312,13 +328,15 @@ func TestSSE_OnlyLiveRowsMoveTheResumePoint(t *testing.T) {
 	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)
 	req.Header.Set("Last-Event-ID", "2026-11-23T10:00:00Z")
 	w := &streamRecorder{ResponseRecorder: httptest.NewRecorder()}
+	before := time.Now()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		h.Handle(w, withTenant(req))
 	}()
-	require.Eventually(t, func() bool { return len(rowFrames(w.written())) == 2 }, 5*time.Second, 5*time.Millisecond, "the replay was not written")
+	require.Eventually(t, func() bool { return len(resumePoints(w.written())) == 1 }, 5*time.Second, 5*time.Millisecond, "the replay was not written whole")
 	assert.Equal(t, time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC), <-replayer.since)
+	after := time.Now()
 
 	hub.Broadcast(topic, []byte(clickEvent("2026-11-23T10:00:09Z", 3)))
 	require.Eventually(t, func() bool { return len(rowFrames(w.written())) == 3 }, 5*time.Second, 5*time.Millisecond, "the live row was not written")
@@ -331,8 +349,87 @@ func TestSSE_OnlyLiveRowsMoveTheResumePoint(t *testing.T) {
 		assert.True(t, strings.HasPrefix(frames[row], "data: "), "a replayed row is written from its data: %q", frames[row])
 	}
 	assert.True(t, strings.HasPrefix(frames["[3]"], "id: 2026-11-23T10:00:09Z\ndata: "), "a live row leads with its id: %q", frames["[3]"])
-	assert.Equal(t, 1, strings.Count(body, "\nid:"), "one id: line in the stream, the live row's: %q", body)
-	assert.Less(t, strings.Index(body, `"row":[1]`), strings.Index(body, `"row":[3]`), "the replay is written ahead of what arrived live meanwhile")
+	assert.Equal(t, 2, strings.Count(body, "\nid:"), "two id: lines in the stream, the resume point's and the live row's: %q", body)
+
+	points := resumePoints(body)
+	require.Len(t, points, 1)
+	at, err := time.Parse(time.RFC3339Nano, points[0])
+	require.NoError(t, err)
+	assert.False(t, at.Before(before.Truncate(0).UTC().Add(-time.Millisecond)) || at.After(after), "the resume point is when the stream opened: %s", at)
+	assert.Less(t, strings.Index(body, `"row":[1]`), strings.Index(body, "id: "+points[0]), "the resume point follows the replay")
+	assert.Less(t, strings.Index(body, "id: "+points[0]), strings.Index(body, `"row":[3]`), "and comes ahead of what arrived live meanwhile")
+}
+
+// failingReplayer sends its events and then fails, as a broker that stops
+// answering mid-replay does.
+type failingReplayer struct{ events []string }
+
+func (r failingReplayer) ReplaySince(_ context.Context, _ mq.Topic, _ time.Time, send func([]byte) bool) error {
+	for _, e := range r.events {
+		if !send([]byte(e)) {
+			return nil
+		}
+	}
+	return errors.New("the history stopped answering")
+}
+
+// A stream says where its client is caught up to only when it is. One opened
+// with no point of its own is, as it opens, so a client disconnected before
+// its first live row has a point to come back with rather than none, which
+// would skip everything accepted meanwhile. One whose replay failed is not:
+// its client keeps the point it came with, and the next reconnect replays
+// again. Nor is one that asked from a time still ahead, whose point is its own
+// to keep.
+func TestSSE_ResumePoint(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		replayer mq.Replayer
+		lastID   string
+		want     int
+	}{
+		{"a stream opened with no point is given one", nil, "", 1},
+		{"a replay written whole moves it", scriptedReplayer{events: []string{clickEvent("2026-11-23T10:00:01Z", 1)}, since: make(chan time.Time, 1)}, "2026-11-23T10:00:00Z", 1},
+		{"a replay that failed leaves it", failingReplayer{events: []string{clickEvent("2026-11-23T10:00:01Z", 1)}}, "2026-11-23T10:00:00Z", 0},
+		{"a point still ahead is the client's to keep", scriptedReplayer{since: make(chan time.Time, 1)}, "2999-01-01T00:00:00Z", 0},
+		{"a point that is no time is left alone", scriptedReplayer{since: make(chan time.Time, 1)}, "yesterday", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			hub := stream.NewHub(nil, nil, nil)
+			h := &StreamHandler{Hub: hub}
+			if tt.replayer != nil {
+				h.Replayer = tt.replayer
+			}
+			topic := mq.Topic{Tenant: tenant.Default, Table: "clicks"}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)
+			if tt.lastID != "" {
+				req.Header.Set("Last-Event-ID", tt.lastID)
+			}
+			w := &streamRecorder{ResponseRecorder: httptest.NewRecorder()}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				h.Handle(w, withTenant(req))
+			}()
+			// A live row is written after whatever the stream opens with.
+			require.Eventually(t, func() bool { return hub.Len(topic) == 1 }, 5*time.Second, 5*time.Millisecond)
+			hub.Broadcast(topic, []byte(clickEvent("2026-11-23T10:00:09Z", 9)))
+			require.Eventually(t, func() bool { return strings.Contains(w.written(), `"row":[9]`) }, 5*time.Second, 5*time.Millisecond, "the live row was not written")
+			cancel()
+			<-done
+
+			body := w.written()
+			points := resumePoints(body)
+			require.Len(t, points, tt.want, "%q", body)
+			if tt.want == 1 {
+				assert.Less(t, strings.Index(body, "id: "+points[0]), strings.Index(body, `"row":[9]`), "ahead of the first live row")
+			}
+		})
+	}
 }
 
 // When the MQ's live feed may have skipped rows the hub ends every stream

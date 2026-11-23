@@ -16,14 +16,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// sseFrame is one row frame of a stream: its id line, when it has one, and
-// its data.
+// sseFrame is one frame of a stream: a row, with its id line when it has one
+// and its data, or a resume point, which is an id line alone.
 type sseFrame struct{ id, data string }
 
 // openSSE opens GET /v1/stream?query on baseURL with headers, and returns its
-// row frames as they arrive, once the stream is open; schema frames and
-// comments are skipped. drop closes the connection, as a viewer going away
-// does.
+// row frames and resume points as they arrive, once the stream is open; schema
+// frames and comments are skipped. drop closes the connection, as a viewer
+// going away does.
 func openSSE(t *testing.T, baseURL, query string, headers map[string]string) (frames <-chan sseFrame, drop func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -58,7 +58,7 @@ func openSSE(t *testing.T, baseURL, query string, headers map[string]string) (fr
 			case strings.HasPrefix(line, "data: "):
 				f.data += strings.TrimPrefix(line, "data: ")
 			case line == "":
-				if f.data != "" && !schema {
+				if (f.data != "" || f.id != "") && !schema {
 					out <- f
 				}
 				f, schema = sseFrame{}, false
@@ -93,13 +93,57 @@ func awaitFrame(t *testing.T, frames <-chan sseFrame, want string) (sseFrame, []
 	}
 }
 
+// firstLive sends rows with send, one every half second, until one arrives on
+// frames, and returns its frame. A stream says ": connected" before it is
+// registered for live rows (#784), so a row sent right after may not arrive.
+func firstLive(t *testing.T, frames <-chan sseFrame, send func()) sseFrame {
+	t.Helper()
+	deadline := time.After(30 * time.Second)
+	for {
+		send()
+		tick := time.After(500 * time.Millisecond)
+		for waiting := true; waiting; {
+			select {
+			case f, open := <-frames:
+				require.True(t, open, "the stream ended before a row arrived live")
+				if f.data != "" {
+					return f
+				}
+			case <-tick:
+				waiting = false
+			case <-deadline:
+				t.Fatal("no row arrived live")
+			}
+		}
+	}
+}
+
+// resumePointOf waits for the stream's next resume point and returns its id.
+func resumePointOf(t *testing.T, frames <-chan sseFrame) string {
+	t.Helper()
+	deadline := time.After(30 * time.Second)
+	for {
+		select {
+		case f, open := <-frames:
+			require.True(t, open, "the stream ended before it gave a resume point")
+			if f.data == "" {
+				return f.id
+			}
+		case <-deadline:
+			t.Fatal("the stream gave no resume point")
+		}
+	}
+}
+
 // TestStream_ADroppedViewerResumesWithoutAHole drives a viewer through the
-// real HTTP stack on the embedded broker: it reads a row live, drops, and
-// comes back with the id of the last row it was sent. It is sent every row
-// accepted while it was away, first while they still wait in the queue for
-// their batch and again after the worker has written them, and none of the
-// replayed frames moves its resume point, so a drop in the middle of a replay
-// starts that replay over rather than skipping its tail.
+// real HTTP stack on the embedded broker. One that opens with no point of its
+// own and drops before any row arrives comes back with the resume point the
+// stream gave it. One that reads a row live and drops comes back with that
+// row's id. Either is sent every row accepted while it was away, first while
+// they still wait in the queue for their batch and again after the worker has
+// written them, and none of the replayed frames moves its resume point, so a
+// drop in the middle of a replay starts that replay over rather than skipping
+// its tail.
 func TestStream_ADroppedViewerResumesWithoutAHole(t *testing.T) {
 	e := env(t)
 	ctx := context.Background()
@@ -118,19 +162,29 @@ func TestStream_ADroppedViewerResumesWithoutAHole(t *testing.T) {
 		return err == nil && n == 1
 	}
 
-	// A stream says ": connected" before it is registered for live rows
-	// (#784), so rows are sent until one arrives live.
-	live, drop := openSSE(t, e.baseURL, query, nil)
-	var last sseFrame
-	require.Eventually(t, func() bool {
-		post("seen")
-		select {
-		case last = <-live:
-			return true
-		case <-time.After(500 * time.Millisecond):
-			return false
+	ids := func(frames []sseFrame) string {
+		var b strings.Builder
+		for _, f := range frames {
+			b.WriteString(f.data)
 		}
-	}, 30*time.Second, time.Millisecond, "no row arrived live")
+		return b.String()
+	}
+
+	// Opened with no point, and gone before its first row: the stream said
+	// where it was caught up to, so nothing accepted since is skipped.
+	quiet, drop := openSSE(t, e.baseURL, query, nil)
+	opened := resumePointOf(t, quiet)
+	drop()
+	for _, id := range []string{"early-1", "early-2"} {
+		post(id)
+	}
+	early, drop := openSSE(t, e.baseURL, query, map[string]string{"Last-Event-ID": opened})
+	_, got := awaitFrame(t, early, "early-2")
+	assert.Contains(t, ids(got), "early-1")
+	drop()
+
+	live, drop := openSSE(t, e.baseURL, query, nil)
+	last := firstLive(t, live, func() { post("seen") })
 	require.NotEmpty(t, last.id, "a live row carries the id a viewer resumes from")
 	drop()
 
@@ -139,13 +193,6 @@ func TestStream_ADroppedViewerResumesWithoutAHole(t *testing.T) {
 		post(id)
 	}
 	resume := map[string]string{"Last-Event-ID": last.id}
-	ids := func(frames []sseFrame) string {
-		var b strings.Builder
-		for _, f := range frames {
-			b.WriteString(f.data)
-		}
-		return b.String()
-	}
 
 	// It comes back at once: the rows are in the queue, waiting for their
 	// batch, or already written. It drops again after the first of them.
@@ -156,7 +203,7 @@ func TestStream_ADroppedViewerResumesWithoutAHole(t *testing.T) {
 
 	// So it resumes from the same id, and is sent all three.
 	back, drop = openSSE(t, e.baseURL, query, resume)
-	_, got := awaitFrame(t, back, "missed-3")
+	_, got = awaitFrame(t, back, "missed-3")
 	for _, id := range []string{"missed-1", "missed-2", "missed-3"} {
 		assert.Contains(t, ids(got), id)
 	}
@@ -171,21 +218,33 @@ func TestStream_ADroppedViewerResumesWithoutAHole(t *testing.T) {
 		assert.Contains(t, ids(got), id)
 	}
 	for _, f := range got {
-		assert.Empty(t, f.id, "a replayed row moves no resume point: %s", f.data)
+		if f.data != "" {
+			assert.Empty(t, f.id, "a replayed row moves no resume point: %s", f.data)
+		}
 	}
+	// Written whole, the replay is followed by where the viewer is caught up
+	// to: later than the row it came back with.
+	caughtUp, err := time.Parse(time.RFC3339Nano, resumePointOf(t, back))
+	require.NoError(t, err)
+	cameBackWith, err := time.Parse(time.RFC3339Nano, last.id)
+	require.NoError(t, err)
+	assert.True(t, caughtUp.After(cameBackWith), "caught up to %s, came back with %s", caughtUp, cameBackWith)
 
 	// The stream then carries on live, and a live row moves the resume point.
-	require.Eventually(t, func() bool {
+	deadline := time.After(30 * time.Second)
+	for arrived := false; !arrived; {
 		post("after")
-		for {
+		tick := time.After(500 * time.Millisecond)
+		for waiting := true; waiting && !arrived; {
 			select {
-			case f := <-back:
-				if strings.Contains(f.data, "after") && f.id != "" {
-					return true
-				}
-			case <-time.After(500 * time.Millisecond):
-				return false
+			case f, open := <-back:
+				require.True(t, open, "the stream ended before a live row arrived")
+				arrived = strings.Contains(f.data, "after") && f.id != ""
+			case <-tick:
+				waiting = false
+			case <-deadline:
+				t.Fatal("no live row after the replay")
 			}
 		}
-	}, 30*time.Second, time.Millisecond, "no live row after the replay")
+	}
 }

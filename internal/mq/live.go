@@ -43,8 +43,8 @@ type liveFeed struct {
 	mu sync.Mutex
 	// last is the sequence of each stream's last row delivered.
 	last map[string]uint64
-	// gap is set while the connection has been lost and lost has not been
-	// called for it.
+	// gap is set while rows may have been skipped, by a lost connection or a
+	// break in a stream's sequence, and lost has not been called for it.
 	gap bool
 }
 
@@ -63,8 +63,12 @@ func (f *liveFeed) receive(m *nats.Msg) {
 		return
 	}
 	f.mu.Lock()
-	last, seen := f.last[stream]
-	if (f.gap && f.connected()) || (seen && seq != last+1) {
+	if last, seen := f.last[stream]; seen && seq != last+1 {
+		f.gap = true
+	}
+	// Not while the connection is down: a reader sent back to the replay then
+	// would find no broker. The reconnect reports it.
+	if f.gap && f.connected() {
 		f.report()
 	}
 	f.last[stream] = seq

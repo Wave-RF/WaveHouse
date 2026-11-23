@@ -74,7 +74,7 @@ func TestNewNATS_RefusesPermissionsAnEarlierReleaseGenerated(t *testing.T) {
 	var te *TopologyError
 	require.ErrorAs(t, err, &te)
 	for _, want := range []string{
-		"required: stream WH_HISTORY: permissions: the connecting user may not publish to wh.hist.$probe, so no written row is recorded for SSE replay",
+		"required: stream WH_HISTORY: permissions: the connecting user may not publish to wh.hist.$probe.$probe, so no written row is recorded for SSE replay",
 		"required: stream WH_INGEST_3: permissions: the connecting user may not publish to $JS.API.DIRECT.GET.WH_INGEST_3, so an SSE replay cannot read the rows waiting on this partition",
 		"required: subject wh.live.>: permissions: the connecting user may not subscribe to wh.live.>, so no event reaches a live SSE stream",
 		"wavehouse mq permissions --shards 8",
@@ -83,6 +83,47 @@ func TestNewNATS_RefusesPermissionsAnEarlierReleaseGenerated(t *testing.T) {
 	}
 	assert.Equal(t, 1+4+1, countRequired(te.Findings), "the history, each partition once, and the live subject: %v", te.Findings)
 	assert.Zero(t, f.streamMsgs(t, "WH_HISTORY"), "the probe stored nothing")
+}
+
+// A history grant written for a tenant token and a table token, which every
+// recorded row's subject has, lets the worker record every row: the probe's
+// subject has both, so boot does not refuse it.
+func TestNewNATS_AcceptsAHistoryGrantOfTenantAndTable(t *testing.T) {
+	t.Parallel()
+	narrow := natsPermissions(NATSTopology{Shards: 8}, "")
+	i := slices.Index(narrow.PublishAllow, "wh.hist.>")
+	require.GreaterOrEqual(t, i, 0)
+	narrow.PublishAllow[i] = "wh.hist.*.>"
+
+	f := newNATSFixtureFrom(t, valuesWithPermissionSet(t, narrow), nil)
+	f.apply(t, shippedTopology(t))
+	e, err := NewNATS(t.Context(), NATSConfig{
+		URLs: []string{f.server.ClientURL()}, User: "wavehouse", PasswordFile: writeSecret(t, fixturePassword("wavehouse")),
+		Topology: NATSTopology{Partitions: 4, Shards: 8}, TopologyWait: time.Second,
+	})
+	require.NoError(t, err)
+	require.NoError(t, e.Close())
+}
+
+// A history that acks nothing answers no publish, the probe's included: the
+// check reports its no_ack as the finding rather than failing on a probe
+// that could never be answered, which would leave the findings unreported.
+func TestVerifyNATSTopology_AHistoryThatAcksNothingIsAFinding(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	h, err := f.admin.Stream(t.Context(), "WH_HISTORY")
+	require.NoError(t, err)
+	silent := h.CachedInfo().Config
+	silent.NoAck = true
+	_, err = f.admin.UpdateStream(t.Context(), silent)
+	require.NoError(t, err)
+
+	findings, err := verifyNATSTopology(t.Context(), e.js, e.topo, e.perms)
+	require.NoError(t, err, "the check ran")
+	assert.True(t, slices.ContainsFunc(findings, func(got Finding) bool {
+		return got.Severity == FindingRequired && got.Object == "stream WH_HISTORY" && got.Field == "no_ack"
+	}), "no finding names the history's no_ack among %v", findings)
 }
 
 // The same under a JetStream domain, on a server in it: the probe goes out

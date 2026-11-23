@@ -30,6 +30,12 @@ func publish(t *testing.T, b mq.Broker, topic mq.Topic, data string, opts ...mq.
 // delivery is reported on the returned channel. Stopped at cleanup.
 func consume(c context.Context, t *testing.T, b mq.Broker, cfg mq.ConsumerConfig, handle func(*mq.Message)) (<-chan delivery, func(), <-chan error) {
 	t.Helper()
+	return consumeAhead(c, t, b, cfg, 16, handle)
+}
+
+// consumeAhead is consume fetching about prefetch messages ahead.
+func consumeAhead(c context.Context, t *testing.T, b mq.Broker, cfg mq.ConsumerConfig, prefetch int, handle func(*mq.Message)) (<-chan delivery, func(), <-chan error) {
+	t.Helper()
 	if cfg.Durable == "" {
 		cfg.Durable = Durable
 	}
@@ -41,7 +47,7 @@ func consume(c context.Context, t *testing.T, b mq.Broker, cfg mq.ConsumerConfig
 			handle(m)
 		}
 		got <- delivery{topic: m.Topic(), data: string(m.Data), msg: m}
-	}, 16)
+	}, prefetch)
 	require.NoError(t, err)
 	t.Cleanup(stop)
 	return got, stop, failed
@@ -90,13 +96,24 @@ func replay(t *testing.T, b mq.Broker, topic mq.Topic, since time.Time) []string
 	return got
 }
 
+// writeAhead is how far ahead write fetches: more than twice the messages of
+// any case, so that the first request the embedded broker's client sends for a
+// tenant asks for all of them, the suite's two tenants splitting it. The
+// requests that follow are not dependable in a case that waits five seconds:
+// nats.go's Consume (v1.54.0, and v1.56.0 the same) asks for more as it
+// handles a message, unless the request before is still being sent
+// (fetchInProgress), and then nothing asks again until a message arrives. Once
+// every message asked for has been handled, none does, and delivery stops for
+// the 30 seconds its missed-heartbeat check takes to ask.
+const writeAhead = 1024
+
 // write runs the suite's durable as the ingest worker would until n messages
 // have been delivered: each one take accepts is recorded as written and then
 // acked, in the order it arrived, and the others are left unacked, as rows
 // ClickHouse cannot take yet are.
 func write(t *testing.T, b mq.Broker, n int, take func(data string) bool) {
 	t.Helper()
-	got, stop, _ := consume(ctx(t), t, b, mq.ConsumerConfig{MaxAckPending: 1000}, func(m *mq.Message) {
+	got, stop, _ := consumeAhead(ctx(t), t, b, mq.ConsumerConfig{MaxAckPending: 1000}, writeAhead, func(m *mq.Message) {
 		if take == nil || take(string(m.Data)) {
 			assert.NoError(t, b.Record(m.Ctx, []*mq.Message{m}))
 			assert.NoError(t, m.DoubleAck(m.Ctx))

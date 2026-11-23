@@ -110,8 +110,11 @@ func (h historyWriter) record(ctx context.Context, msgs []*Message, subjectOf fu
 				continue
 			}
 			// A window another batch still has in flight makes this publish wait
-			// for room rather than fail at once.
-			f, err := h.js.PublishMsgAsync(out, append([]jetstream.PublishOpt{jetstream.WithStallWait(wait)}, opts...)...)
+			// for room rather than fail at once. No retry: the client retries
+			// each row on its own when no stream answers, which would store a
+			// retried row after the ones behind it. A history that does not
+			// answer costs the row its replay instead.
+			f, err := h.js.PublishMsgAsync(out, append([]jetstream.PublishOpt{jetstream.WithStallWait(wait), jetstream.WithRetryAttempts(0)}, opts...)...)
 			if err != nil {
 				lose(err)
 				continue
