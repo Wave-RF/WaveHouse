@@ -422,6 +422,9 @@ Client GET /v1/stream
       events from the history, then the ones still waiting to be written
     → Send them (projected per-connection) first, with no `id:` line, so a
       replayed event never moves Last-Event-ID
+  → When the client is caught up (it named no point, or its replay was
+    written whole; never after a replay that failed): write its resume point,
+    an `id:` line alone holding the time the stream opened (resumePoint)
   → Live events: MQ → Hub.Broadcast → projected & serialized ONCE per role
     → fan the finished frame to every Subscriber of that (topic, role);
       a role carrying a row-level filter delivers per subscriber instead:
