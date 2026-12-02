@@ -243,7 +243,7 @@ func TestStream_ADroppedViewerResumesWithoutAHole(t *testing.T) {
 	// history now, for the tenant's window from the write.
 	require.Eventually(t, func() bool { return written("missed-3") }, 30*time.Second, 250*time.Millisecond, "the rows never reached ClickHouse")
 	back, _ = openSSE(t, e.baseURL, query, resume)
-	_, got = awaitFrame(t, back, "missed-3")
+	got = awaitFrames(t, back, "missed-1", "missed-2", "missed-3")
 	for _, id := range []string{"missed-1", "missed-2", "missed-3"} {
 		assert.Contains(t, ids(got), id)
 	}

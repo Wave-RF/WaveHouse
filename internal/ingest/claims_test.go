@@ -822,12 +822,16 @@ func TestClaims_DifferingExtrasLeaveConfiguredUnitsAlone(t *testing.T) {
 	// lags: a process that has yet to read the last member gives units up on
 	// its next tick, after the owners already looked split.
 	settledSplit := func() bool {
-		if !oneEach() {
-			return false
-		}
+		// One reading of the owners for both checks: the units go on moving
+		// between two readings, and a unit with one owner in the first can
+		// have none in the second.
+		owners := f.owners()
 		holders := map[string]bool{}
 		for _, u := range f.units {
-			holders[f.owners()[u][0]] = true
+			if len(owners[u]) != 1 {
+				return false
+			}
+			holders[owners[u][0]] = true
 		}
 		if len(holders) != len(procs) {
 			return false
