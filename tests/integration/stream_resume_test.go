@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -91,6 +92,35 @@ func awaitFrame(t *testing.T, frames <-chan sseFrame, want string) (sseFrame, []
 			t.Fatalf("no row with %q within 30s; read %v", want, seen)
 		}
 	}
+}
+
+// awaitFrames reads frames until each of wants is in some frame's data, in
+// whatever order they arrive, and returns every frame read. A replay sends a
+// row the worker wrote while it ran after the ones still waiting, so the rows
+// of one replay have no order to wait on.
+func awaitFrames(t *testing.T, frames <-chan sseFrame, wants ...string) []sseFrame {
+	t.Helper()
+	var seen []sseFrame
+	missing := func() []string {
+		var out []string
+		for _, want := range wants {
+			if !slices.ContainsFunc(seen, func(f sseFrame) bool { return strings.Contains(f.data, want) }) {
+				out = append(out, want)
+			}
+		}
+		return out
+	}
+	deadline := time.After(30 * time.Second)
+	for len(missing()) > 0 {
+		select {
+		case f, ok := <-frames:
+			require.True(t, ok, "the stream ended before rows with %v; read %v", missing(), seen)
+			seen = append(seen, f)
+		case <-deadline:
+			t.Fatalf("no rows with %v within 30s; read %v", missing(), seen)
+		}
+	}
+	return seen
 }
 
 // firstLive sends rows with send, one every half second, until one arrives on
@@ -179,7 +209,7 @@ func TestStream_ADroppedViewerResumesWithoutAHole(t *testing.T) {
 		post(id)
 	}
 	early, drop := openSSE(t, e.baseURL, query, map[string]string{"Last-Event-ID": opened})
-	_, got := awaitFrame(t, early, "early-2")
+	got := awaitFrames(t, early, "early-1", "early-2")
 	assert.Contains(t, ids(got), "early-1")
 	drop()
 
@@ -203,7 +233,7 @@ func TestStream_ADroppedViewerResumesWithoutAHole(t *testing.T) {
 
 	// So it resumes from the same id, and is sent all three.
 	back, drop = openSSE(t, e.baseURL, query, resume)
-	_, got = awaitFrame(t, back, "missed-3")
+	got = awaitFrames(t, back, "missed-1", "missed-2", "missed-3")
 	for _, id := range []string{"missed-1", "missed-2", "missed-3"} {
 		assert.Contains(t, ids(got), id)
 	}
