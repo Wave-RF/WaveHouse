@@ -10,7 +10,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/Wave-RF/WaveHouse/internal/dedupe"
 	"github.com/Wave-RF/WaveHouse/internal/keyenc"
@@ -84,12 +83,14 @@ func TestPartitionedKey_Buckets(t *testing.T) {
 		for _, table := range []string{"events", "events-2", "a/b"} {
 			for i := range 25_600 {
 				pk, _ := dedupe.PartitionedKey(tn, dedupe.Key{Table: table, ID: fmt.Sprintf("evt-%d", i)})
+				// Plain comparisons, for the 307,200 keys here: see decodeKey.
 				parts, err := keyenc.Split(pk, '/')
-				require.NoError(t, err)
-				require.Equal(t, []string{string(tn), table}, parts[:2], pk)
-				n, err := strconv.Atoi(parts[2])
-				require.NoError(t, err)
-				require.True(t, n >= 0 && n < dedupe.TableBuckets, pk)
+				if err != nil || len(parts) != 3 || parts[0] != string(tn) || parts[1] != table {
+					t.Fatalf("partition key %q of %s, %q splits into %q (%v)", pk, tn, table, parts, err)
+				}
+				if n, err := strconv.Atoi(parts[2]); err != nil || n < 0 || n >= dedupe.TableBuckets {
+					t.Fatalf("partition key %q: its bucket is not one of the %d (%v)", pk, dedupe.TableBuckets, err)
+				}
 				if tn == "acme" && table == "events" {
 					per[pk]++
 				}
@@ -119,15 +120,28 @@ func TestKeyLayout_HashesOnTheEscapedLength(t *testing.T) {
 
 // decodeKey inverts AppendKey. That it exists — every key splits back into
 // the one triple that wrote it — is what makes the layout collision-free.
+//
+// It and its caller compare in plain Go and report through t.Fatalf: the
+// caller runs it for some 320,000 keys, and a t.Helper and a testify
+// assertion for each took most of the 15s the unit suite gives a package
+// (#961).
 func decodeKey(t *testing.T, s string) (tn, table, idPart string) {
-	t.Helper()
-	require.True(t, utf8.ValidString(s), "a key is a valid DynamoDB String")
-	require.NotContains(t, s, "\x00")
+	if !utf8.ValidString(s) {
+		t.Fatalf("key %q is not a valid DynamoDB String", s)
+	}
+	if strings.Contains(s, "\x00") {
+		t.Fatalf("key %q holds a NUL", s)
+	}
 	parts, err := keyenc.Split(s, '/')
-	require.NoError(t, err)
-	require.Len(t, parts, 3, s)
-	_, err = tenant.Parse(parts[0])
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("key %q does not split: %v", s, err)
+	}
+	if len(parts) != 3 {
+		t.Fatalf("key %q splits into %d parts, want 3", s, len(parts))
+	}
+	if _, err := tenant.Parse(parts[0]); err != nil {
+		t.Fatalf("key %q: its tenant does not parse: %v", s, err)
+	}
 	return parts[0], parts[1], parts[2]
 }
 
@@ -152,13 +166,16 @@ func TestKeyLayout_NoCollisions(t *testing.T) {
 		pk, sk := dedupe.PartitionedKey(tn, k)
 		if k.ID != "" {
 			cut := strings.LastIndexByte(pk, '/')
-			require.Equal(t, s, pk[:cut+1]+sk)
+			if got := pk[:cut+1] + sk; got != s {
+				t.Fatalf("%s: the partitioned key reads %q, the key %q", who, got, s)
+			}
 		}
 		gotTenant, gotTable, idPart := decodeKey(t, s)
-		assert.Equal(t, string(tn), gotTenant)
-		assert.Equal(t, k.Table, gotTable)
-		if !k.Hashed() {
-			assert.Equal(t, k.ID, idPart)
+		if gotTenant != string(tn) || gotTable != k.Table {
+			t.Fatalf("%s: key %q parses back to tenant %q, table %q", who, s, gotTenant, gotTable)
+		}
+		if !k.Hashed() && idPart != k.ID {
+			t.Fatalf("%s: key %q parses back to id %q", who, s, idPart)
 		}
 	}
 	for _, tn := range tenants {
