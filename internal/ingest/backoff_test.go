@@ -228,3 +228,39 @@ func TestBackoffs_OnePerPool(t *testing.T) {
 	assert.Same(t, bs.forTarget(a), bs.forTarget(aOtherTenantSamePool))
 	assert.NotSame(t, bs.forTarget(a), bs.forTarget(aOtherUser))
 }
+
+// A probe is handed back only by the flush that holds it. A pool's backoff
+// is shared by its tables: a flush let through while it was closed holds
+// none, and a flush whose probe a later failure ended must leave the next
+// flush's probe out.
+func TestBackoff_ReleaseProbeOnlyTheProbeStillOut(t *testing.T) {
+	t.Parallel()
+	b := &backoff{jitter: noJitter}
+	now := time.Unix(0, 0)
+	_, ok, none := b.allowProbe(now, testCap)
+	require.True(t, ok)
+	require.Zero(t, none, "a closed backoff hands out no probe")
+
+	wait, _, _ := b.fail(now, testCap)
+	now = now.Add(wait + retryBase)
+	_, ok, first := b.allowProbe(now, testCap)
+	require.True(t, ok)
+	require.NotZero(t, first)
+
+	// A flush that started before the outage fails now: the probe is over,
+	// and the next window's goes to another flush.
+	wait, _, _ = b.fail(now, testCap)
+	now = now.Add(wait + retryBase)
+	_, ok, second := b.allowProbe(now, testCap)
+	require.True(t, ok)
+	require.NotEqual(t, first, second)
+
+	b.releaseProbe(none)
+	b.releaseProbe(first)
+	_, ok = b.allow(now, testCap)
+	assert.False(t, ok, "neither holds the probe that is out")
+
+	b.releaseProbe(second)
+	_, ok = b.allow(now, testCap)
+	assert.True(t, ok, "its holder hands it back, and the next flush takes it")
+}

@@ -105,6 +105,7 @@ type backoff struct {
 	failures int       // consecutive, 0 = closed
 	until    time.Time // no try before this while open
 	probing  bool      // a probe is out
+	probes   uint64    // probes handed out so far; the one out is the last
 	since    time.Time // when the outage began
 	logged   time.Time // last outage log line
 	// ceiling is the window's cap: the failing tenant's, lowered by any
@@ -146,30 +147,44 @@ func (b *backoff) allow(now time.Time, ceiling time.Duration) (wait time.Duratio
 	return wait, ok
 }
 
-// allowProbe is allow, and reports whether the flush it let through holds
-// the probe: false while the backoff is closed, when every flush tries and
-// none holds anything to hand back (release).
-func (b *backoff) allowProbe(now time.Time, ceiling time.Duration) (wait time.Duration, ok, probe bool) {
+// allowProbe is allow, and names the probe the flush it let through holds:
+// 0 while the backoff is closed, when every flush tries and none holds
+// anything to hand back, else a number no other probe of this backoff has
+// (releaseProbe).
+func (b *backoff) allowProbe(now time.Time, ceiling time.Duration) (wait time.Duration, ok bool, probe uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.failures == 0 {
-		return 0, true, false
+		return 0, true, 0
 	}
 	b.adopt(now, ceiling)
 	if now.Before(b.until) {
-		return b.until.Sub(now) + b.spread(retryBase), false, false
+		return b.until.Sub(now) + b.spread(retryBase), false, 0
 	}
 	if b.probing {
-		return b.probeOut(), false, false
+		return b.probeOut(), false, 0
 	}
 	b.probing = true
-	return 0, true, true
+	b.probes++
+	return 0, true, b.probes
 }
 
-// release hands back a probe allow gave out but the caller did not use. Only
-// the flush that holds the probe may: a pool's backoff is shared by its
-// tables, and a flush let through while it was closed would hand back the
-// probe of another table's flush that opened it since (allowProbe).
+// releaseProbe hands back the probe allowProbe named, unused, if it is
+// still the one out. A pool's backoff is shared by its tables, so the probe
+// out may be another flush's: a flush let through while the backoff was
+// closed holds none (0), and one whose probe a failure has since ended
+// (fail) must leave alone the probe handed out after it.
+func (b *backoff) releaseProbe(probe uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if probe != 0 && b.probing && b.probes == probe {
+		b.probing = false
+	}
+}
+
+// release hands back a probe allow gave out but the caller did not use. For
+// a table's backoff, where one flush runs at a time and the probe out is the
+// caller's; a pool's goes through releaseProbe.
 func (b *backoff) release() {
 	b.mu.Lock()
 	defer b.mu.Unlock()

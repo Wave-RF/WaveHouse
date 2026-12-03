@@ -3248,7 +3248,7 @@ func TestFlushTable_ADeadlineLeavesAnotherTablesProbeOut(t *testing.T) {
 		wait, _, _ := pool.fail(*clock, testCap)
 		*clock = clock.Add(wait + retryBase)
 		_, ok, probe := pool.allowProbe(*clock, testCap)
-		if !ok || !probe {
+		if !ok || probe == 0 {
 			return nil, errors.New("the other table's flush was not given the probe")
 		}
 		*clock = clock.Add(56 * time.Second) // and this flush's time is out

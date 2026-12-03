@@ -518,8 +518,11 @@ const flushMarginMax = 5 * time.Second
 // broker confirms once it is on disk, and the broker's own granularity in
 // redelivering. The adoption-time rule keeps a batch's wait plus one INSERT
 // under the ack wait less this (internal/app), so the first INSERT of a
-// batch that did not wait for its flush always has the tenant's whole
-// timeout, and a ClickHouse that hangs is timed out as an outage.
+// batch that did not wait for its flush has the tenant's whole timeout, to
+// within what its timer and the start of its flush take of the rule's slack,
+// and a ClickHouse that hangs is timed out as an outage. With no slack left
+// (a sum just under the rule's limit) that INSERT is cut short too, and a
+// hang ends at the flush's deadline, with no backoff.
 func FlushMargin(ackWait time.Duration) time.Duration {
 	return min(ackWait/10, flushMarginMax)
 }
@@ -918,7 +921,7 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 	// the pool's probe; a pool that turns it away returns the table's.
 	pool, table := w.backoffs.forTarget(t), w.backoffs.forTable(t, tableName)
 	wait, ok := table.allow(w.clock(), lim.RetryBackoffMax)
-	poolProbe := false // whether this flush holds the pool's probe
+	var poolProbe uint64 // the pool's probe this flush holds, if any
 	if ok {
 		if wait, ok, poolProbe = pool.allowProbe(w.clock(), lim.RetryBackoffMax); !ok {
 			table.release()
@@ -948,13 +951,11 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 			// to a batch with an ack wait of its own, and neither backoff
 			// hears of it. A probe this flush held is the next flush's. The
 			// table's is this flush's to hand back, one flush running per
-			// table; the pool's only if this flush took it, since another
-			// table's flush may have opened the pool's backoff, and taken
-			// its probe, while this one ran.
+			// table; the pool's only if it is still this flush's, since
+			// another table's flush may have opened the pool's backoff, or
+			// ended this one's probe by failing, and taken the next.
 			table.release()
-			if poolProbe {
-				pool.release()
-			}
+			pool.releaseProbe(poolProbe)
 			slog.WarnContext(ctx, "flush stopped ahead of its batch's ack wait; the rows it had not written, or whose INSERT it cut off, go back to the queue",
 				"tenant", id, "table", tableName, "rows", len(unsettled), "batch_age", w.clock().Sub(started), "ack_wait", w.consumer.AckWait, "queued", waited)
 			w.retryLater(ctx, tableName, unsettled, 0, retryDeadline)
