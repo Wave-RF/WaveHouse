@@ -21,7 +21,7 @@ import (
 // while it read the queue: an event that moved meanwhile is sent twice, and
 // none the history still keeps is missed. One that reaches the history after
 // the first read, and that the history lets go before the last, by its age or
-// its size limit, is missed.
+// its size limit, can be missed.
 
 const (
 	// replayPullWait bounds one read of a replay — a pull of history rows the
