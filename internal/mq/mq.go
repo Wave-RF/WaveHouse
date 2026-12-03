@@ -435,7 +435,8 @@ type Recorder interface {
 	// and with the time the ingest queue accepted it, in the order given: what
 	// ReplaySince serves of it once the message is acked and gone from the
 	// queue. Call it after the write and before the acks, so an event the
-	// history takes is always in the queue or in the history. It acks nothing.
+	// history takes is in the queue or in the history for as long as the
+	// history keeps it. It acks nothing.
 	//
 	// Best effort, and bounded: the error counts the messages it could not
 	// store in the time it allows itself, and the caller acks them all the
