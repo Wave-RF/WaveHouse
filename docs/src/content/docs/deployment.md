@@ -1023,7 +1023,7 @@ Each SSE stream has an outbound queue of its tenant's [`stream.subscriber_queue`
 | --- | --- |
 | `buffer_full` | The stream's queue was full: the client, or the network to it, is slower than the table's events. A burst of ingest can do this to a client that keeps up the rest of the time. |
 | `client_gone` | The client disconnected, or a write to it failed, with the frame queued or being written. |
-| `stream_closed` | The server ended the stream with the frame queued: a shutdown, or its tenant no longer served. |
+| `stream_closed` | The server ended the stream with the frame queued, or the frame came after the stream was told to end: a shutdown, its tenant no longer served, or a live feed that may have skipped events (after a reconnect to NATS, for example), which ends every open stream so the clients replay. |
 
 `kind` is the frame's: `event`, `replay`, `schema` or `keepalive`. `table` is the streamed table when the tenant's schema has it, and empty otherwise, since the name comes from the client. `tenant` is the stream's [tenant label](/configuration#metric-labels), as on the other `wavehouse_sse_*` metrics but the queue peak. A burst of drops often lands between two scrapes; `increase()` over a short window reads it as a count and clears soon after, where a 5-minute rate spreads it into a small average. Each `table`, `kind` and `reason` gets its series at its first drop, and neither `increase()` nor `rate()` counts a series' first sample, so the first burst for a combination can go unseen. With `prometheus.per_table_metrics` and `prometheus.per_tenant_metrics` both `false`, every `kind` and `reason` reads 0 from the start instead (see [counters that start at 0](/configuration#metric-labels)):
 
