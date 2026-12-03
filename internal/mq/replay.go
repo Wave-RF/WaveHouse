@@ -18,7 +18,8 @@ import (
 // The worker records it in the history before it acks it off the queue, so it
 // is never in neither. A replay reads the history, then the queue, then what
 // reached the history while it read the queue: an event that moved meanwhile
-// is sent twice, and none is missed.
+// is sent twice, and none the history still keeps is missed. One the history
+// lets go before the last read, by its age or its size limit, is not sent.
 
 const (
 	// replayPullWait bounds one read of a replay — a pull of history rows the
