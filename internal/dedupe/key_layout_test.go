@@ -81,20 +81,15 @@ func TestPartitionedKey_Buckets(t *testing.T) {
 	per := map[string]int{}
 	for _, tn := range []tenant.ID{"acme", "acme-2", "acme_x", "acm"} {
 		for _, table := range []string{"events", "events-2", "a/b"} {
-			// The distribution below needs about 100 ids a bucket, for one
-			// table; the split and range checks need far fewer (#961).
-			ids := 512
-			if tn == "acme" && table == "events" {
-				ids = 25_600
-			}
-			for i := range ids {
+			for i := range 25_600 {
 				pk, _ := dedupe.PartitionedKey(tn, dedupe.Key{Table: table, ID: fmt.Sprintf("evt-%d", i)})
+				// Plain comparisons, for the 307,200 keys here: see decodeKey.
 				parts, err := keyenc.Split(pk, '/')
 				if err != nil || len(parts) != 3 || parts[0] != string(tn) || parts[1] != table {
-					t.Fatalf("%q splits into %q (%v), not %q, %q and a bucket", pk, parts, err, tn, table)
+					t.Fatalf("partition key %q of %s, %q splits into %q (%v)", pk, tn, table, parts, err)
 				}
 				if n, err := strconv.Atoi(parts[2]); err != nil || n < 0 || n >= dedupe.TableBuckets {
-					t.Fatalf("%q: bucket %q is not in [0, %d)", pk, parts[2], dedupe.TableBuckets)
+					t.Fatalf("partition key %q: its bucket is not one of the %d (%v)", pk, dedupe.TableBuckets, err)
 				}
 				if tn == "acme" && table == "events" {
 					per[pk]++
@@ -124,28 +119,30 @@ func TestKeyLayout_HashesOnTheEscapedLength(t *testing.T) {
 }
 
 // decodeKey inverts AppendKey. That it exists — every key splits back into
-// the one triple that wrote it — is what makes the layout collision-free. It
-// reports what is wrong rather than failing the test itself: it runs for every
-// key of the exhaustive loop below, where testify and t.Helper cost more than
-// the 15 s unit budget allows under -race on a CI runner (#961).
-func decodeKey(s string) (tn, table, idPart string, err error) {
+// the one triple that wrote it — is what makes the layout collision-free.
+//
+// It and its caller compare in plain Go and report through t.Fatalf: the
+// caller runs it for some 320,000 keys, and a t.Helper and a testify
+// assertion for each took most of the 15s the unit suite gives a package
+// (#961).
+func decodeKey(t *testing.T, s string) (tn, table, idPart string) {
 	if !utf8.ValidString(s) {
-		return "", "", "", fmt.Errorf("%q is not valid UTF-8, so not a DynamoDB String", s)
+		t.Fatalf("key %q is not a valid DynamoDB String", s)
 	}
 	if strings.Contains(s, "\x00") {
-		return "", "", "", fmt.Errorf("%q contains NUL", s)
+		t.Fatalf("key %q holds a NUL", s)
 	}
 	parts, err := keyenc.Split(s, '/')
 	if err != nil {
-		return "", "", "", err
+		t.Fatalf("key %q does not split: %v", s, err)
 	}
 	if len(parts) != 3 {
-		return "", "", "", fmt.Errorf("%q splits into %d parts, not 3", s, len(parts))
+		t.Fatalf("key %q splits into %d parts, want 3", s, len(parts))
 	}
 	if _, err := tenant.Parse(parts[0]); err != nil {
-		return "", "", "", err
+		t.Fatalf("key %q: its tenant does not parse: %v", s, err)
 	}
-	return parts[0], parts[1], parts[2], nil
+	return parts[0], parts[1], parts[2]
 }
 
 // Triples a separator could confuse — the separator, the escape and hash
@@ -156,18 +153,12 @@ func TestKeyLayout_NoCollisions(t *testing.T) {
 	t.Parallel()
 	tenants := []tenant.ID{"a", "ab", "a_b", "a-b", "acme"}
 	pieces := []string{"", "/", "%", "#", "\x00", "\xff", "a", "b", "a/", "/b", "a/b", "%2F", "a%2Fb", "#a", "acme/a", "é"}
-	// The loop below checks about 330,000 keys, so it compares plainly and
-	// stores the triple rather than a formatted one (#961).
-	type triple struct {
-		tn        tenant.ID
-		table, id string
-	}
-	seen := make(map[string]triple, 330_000)
+	seen := map[string]string{}
 	check := func(tn tenant.ID, k dedupe.Key) {
 		s := key(tn, k)
-		who := triple{tn, k.Table, k.ID}
+		who := string(tn) + " | " + k.Table + " | " + k.ID
 		if prev, ok := seen[s]; ok && prev != who {
-			t.Fatalf("%+v and %+v share the key %q", prev, who, s)
+			t.Fatalf("%q and %q share the key %q", prev, who, s)
 		}
 		seen[s] = who
 		// So is the partitioned key: the same text split before the id, the
@@ -176,15 +167,15 @@ func TestKeyLayout_NoCollisions(t *testing.T) {
 		if k.ID != "" {
 			cut := strings.LastIndexByte(pk, '/')
 			if got := pk[:cut+1] + sk; got != s {
-				t.Fatalf("%+v: partitioned key %q + %q is %q, not %q", who, pk, sk, got, s)
+				t.Fatalf("%s: the partitioned key reads %q, the key %q", who, got, s)
 			}
 		}
-		gotTenant, gotTable, idPart, err := decodeKey(s)
-		if err != nil {
-			t.Fatalf("%+v: %v", who, err)
+		gotTenant, gotTable, idPart := decodeKey(t, s)
+		if gotTenant != string(tn) || gotTable != k.Table {
+			t.Fatalf("%s: key %q parses back to tenant %q, table %q", who, s, gotTenant, gotTable)
 		}
-		if gotTenant != string(tn) || gotTable != k.Table || (!k.Hashed() && idPart != k.ID) {
-			t.Fatalf("%+v: %q decodes to tenant %q, table %q, id %q", who, s, gotTenant, gotTable, idPart)
+		if !k.Hashed() && idPart != k.ID {
+			t.Fatalf("%s: key %q parses back to id %q", who, s, idPart)
 		}
 	}
 	for _, tn := range tenants {
