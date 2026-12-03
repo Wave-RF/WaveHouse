@@ -460,13 +460,13 @@ type Replayer interface {
 	// already written that the history keeps (Recorder), in the order they
 	// were written, then the ones still waiting in the queue to be written,
 	// whatever their age, in the order they were accepted. An event written
-	// while the replay runs may be sent twice; none it holds is left out. It
-	// ends when send returns false or everything stored when it began has
-	// been sent: what is accepted meanwhile is the Subscriber's to deliver.
-	// Running out of events is the normal end; failing to start the replay, or
-	// a read that fails before it catches up, is an error. A done ctx stops
-	// the replay and returns ctx's error. A topic without a valid tenant is
-	// refused as Publish refuses it.
+	// while the replay runs may be sent twice; none the broker holds until
+	// the replay ends is left out. It ends when send returns false or
+	// everything stored when it began has been sent: what is accepted
+	// meanwhile is the Subscriber's to deliver. Running out of events is the
+	// normal end; failing to start the replay, or a read that fails before it
+	// catches up, is an error. A done ctx stops the replay and returns ctx's
+	// error. A topic without a valid tenant is refused as Publish refuses it.
 	ReplaySince(ctx context.Context, topic Topic, since time.Time, send func(data []byte) bool) error
 }
 
