@@ -142,23 +142,34 @@ func (b *backoff) adopt(now time.Time, ceiling time.Duration) {
 // how long its rows should stay away. ceiling is the flushing tenant's cap
 // (adopt).
 func (b *backoff) allow(now time.Time, ceiling time.Duration) (wait time.Duration, ok bool) {
+	wait, ok, _ = b.allowProbe(now, ceiling)
+	return wait, ok
+}
+
+// allowProbe is allow, and reports whether the flush it let through holds
+// the probe: false while the backoff is closed, when every flush tries and
+// none holds anything to hand back (release).
+func (b *backoff) allowProbe(now time.Time, ceiling time.Duration) (wait time.Duration, ok, probe bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.failures == 0 {
-		return 0, true
+		return 0, true, false
 	}
 	b.adopt(now, ceiling)
 	if now.Before(b.until) {
-		return b.until.Sub(now) + b.spread(retryBase), false
+		return b.until.Sub(now) + b.spread(retryBase), false, false
 	}
 	if b.probing {
-		return b.probeOut(), false
+		return b.probeOut(), false, false
 	}
 	b.probing = true
-	return 0, true
+	return 0, true, true
 }
 
-// release hands back a probe allow gave out but the caller did not use.
+// release hands back a probe allow gave out but the caller did not use. Only
+// the flush that holds the probe may: a pool's backoff is shared by its
+// tables, and a flush let through while it was closed would hand back the
+// probe of another table's flush that opened it since (allowProbe).
 func (b *backoff) release() {
 	b.mu.Lock()
 	defer b.mu.Unlock()

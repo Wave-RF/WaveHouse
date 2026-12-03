@@ -38,10 +38,11 @@ type MQ struct {
 	// AckWait is the redelivery timeout: a row the worker has not acked
 	// within it is delivered again. It must cover a batch's wait and its one
 	// INSERT (each tenant's ingest.max_batch_wait_ms plus
-	// clickhouse.insert_timeout, checked when the tenant's settings are
-	// adopted), with room to spare for a batch queued behind an in-flight
-	// flush or isolated row by row, or rows still being inserted are
-	// redelivered and inserted twice.
+	// clickhouse.insert_timeout, which must stay under it less a tenth of
+	// it, at most 5s, checked when the tenant's settings are adopted), or
+	// rows still being inserted are redelivered and inserted twice. A flush
+	// that runs more INSERTs, or waited behind its table's previous one,
+	// stops that margin ahead of it (internal/ingest).
 	AckWait time.Duration `yaml:"ack_wait" env:"WH_MQ_ACK_WAIT"`
 	// MaxAckPending caps the rows delivered and not yet acked, per delivery
 	// unit — a tenant's embedded queue, or a shard of the operator's
