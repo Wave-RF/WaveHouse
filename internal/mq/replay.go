@@ -15,8 +15,8 @@ import (
 // The replay, the same on both brokers. An event the broker holds is in one of
 // two places: on its ingest stream, a work queue, until the worker has written
 // it, and from then on in the history stream, for as long as that keeps it.
-// The worker records it in the history before it acks it off the queue, so it
-// is never in neither. A replay reads the history, then the queue, then what
+// The worker records it in the history before it acks it off the queue, so
+// one the history took is never in neither. A replay reads the history, then the queue, then what
 // reached the history while it read the queue: an event that moved meanwhile
 // is sent twice, and none the history still keeps is missed. One the history
 // lets go before the last read, by its age or its size limit, is not sent.

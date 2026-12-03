@@ -152,13 +152,15 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		metrics.FrameSent(f.Kind, n)
 	}
 
-	// The point this stream is caught up to once what follows is written:
-	// taken before it registers for live events, so every event the queue
-	// accepts from here on reaches the subscriber, or is in a replay from
-	// this point (resumePoint, below).
-	opened := time.Now().UTC()
 	h.Hub.Add(topic, role, sub)
 	defer h.Hub.Remove(topic, role, sub)
+	// The point this stream is caught up to once what follows is written:
+	// taken once it is registered for live events, so every event the queue
+	// accepts from here on is broadcast to the subscriber. One accepted
+	// earlier may have been broadcast before the subscriber was there: it is
+	// before the point, so it was never asked for or is the replay's to send
+	// (resumePoint, below).
+	opened := time.Now().UTC()
 	// The registry stops serving a tenant before its hooks run, so a reload
 	// either finds this subscriber to evict or is seen here.
 	if h.Served != nil && !h.Served(topic.Tenant) {
@@ -340,9 +342,9 @@ func (h *StreamHandler) replay(ctx context.Context, since time.Time, topic mq.To
 // disconnected before its first live event still has one to come back with,
 // and when a replay has been written whole, so the next reconnect does not
 // repeat it. Every event the queue accepted before at has then been sent, or
-// was never asked for, and every later one arrives live or is in a replay
-// from at; a replayed event's own timestamp can promise neither, which is why
-// its frame has no id.
+// was never asked for, and every later one arrives live, at being a time the
+// stream was already registered for live events; a replayed event's own
+// timestamp can promise neither, which is why its frame has no id.
 func resumePoint(at time.Time) []byte {
 	return []byte("id: " + at.Format(time.RFC3339Nano) + "\n\n")
 }
