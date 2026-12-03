@@ -198,9 +198,9 @@ func TestBackoff_ReleaseReturnsAnUnusedProbe(t *testing.T) {
 	b := &backoff{jitter: noJitter}
 	wait, _, _ := b.fail(time.Unix(0, 0), testCap)
 	after := time.Unix(0, 0).Add(wait)
-	_, ok := b.allow(after, testCap)
+	_, ok, probe := b.allowProbe(after, testCap)
 	require.True(t, ok)
-	b.release()
+	b.releaseProbe(probe)
 	_, ok = b.allow(after, testCap)
 	assert.True(t, ok, "the released probe can be claimed again")
 }

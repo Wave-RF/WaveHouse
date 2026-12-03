@@ -513,10 +513,12 @@ const flushMarginMax = 5 * time.Second
 
 // FlushMargin is how long before a batch's ack wait runs out its flush stops
 // writing: a tenth of the ack wait, at most flushMarginMax. It is the time
-// the flush cannot see or spend: a row's time between the queue delivering
-// it and the batcher taking it, the ack after the last INSERT, which the
-// broker confirms once it is on disk, and the broker's own granularity in
-// redelivering. The adoption-time rule keeps a batch's wait plus one INSERT
+// the flush cannot see or spend: a row's way from the broker to this
+// process, the ack after the last INSERT, which the broker confirms once it
+// is on disk, and the broker's own granularity in redelivering. The bound
+// holds while those fit inside it: the broker's ack wait started when it
+// delivered the row, which the worker sees only as the row's receipt. The
+// adoption-time rule keeps a batch's wait plus one INSERT
 // under the ack wait less this (internal/app), so the first INSERT of a
 // batch that did not wait for its flush has the tenant's whole timeout, to
 // within what its timer and the start of its flush take of the rule's slack,
@@ -527,17 +529,18 @@ func FlushMargin(ackWait time.Duration) time.Duration {
 	return min(ackWait/10, flushMarginMax)
 }
 
-// flushDeadline is when the flush of a batch whose first row arrived at
-// started stops writing: the consumer's ack wait after it, less FlushMargin.
-// The queue redelivers a row it has not seen acked within the ack wait, and
-// a row redelivered while its INSERT runs is written twice, so no INSERT of
-// the flush runs past this: each one, row-by-row isolation included, gets the
-// tenant's insert timeout or what is left, whichever is less (budget), and
-// the rows the flush has not written by then go back to the queue
-// (errFlushDeadline), with those of an INSERT it cut off, which may have
-// landed all the same, as after any timeout. The first row is the batch's oldest, so the bound
-// holds for every row of it, however long the batch waited for its rows or
-// behind the table's previous flush.
+// flushDeadline is when the flush of a batch stops writing: the consumer's
+// ack wait after started, when this process received the batch's oldest row
+// (tableBatcher.received), less FlushMargin. The queue redelivers a row it
+// has not seen acked within the ack wait, and a row redelivered while its
+// INSERT runs is written twice, so no INSERT of the flush runs past this:
+// each one, row-by-row isolation included, gets the tenant's insert timeout
+// or what is left, whichever is less (budget), and the rows the flush has
+// not written by then go back to the queue (errFlushDeadline), with those of
+// an INSERT it cut off, which may have landed all the same, as after any
+// timeout. Counted from the oldest row, the bound holds for every row of the
+// batch, however long a row waited in this process for the batcher, the
+// batch for its rows, or the flush behind the table's previous one.
 func (w *IngestWorker) flushDeadline(started time.Time) time.Time {
 	return started.Add(w.consumer.AckWait - FlushMargin(w.consumer.AckWait))
 }
@@ -603,8 +606,8 @@ type tableBatcher struct {
 	// served again by the time a batch latched behind an in-flight flush runs.
 	limits Limits
 	ok     bool
-	// started is when the batch's first row arrived, which its flush's
-	// deadline counts from (flushDeadline).
+	// started is when this process received the batch's oldest row from
+	// the queue, which its flush's deadline counts from (flushDeadline).
 	started time.Time
 	timer   *time.Timer
 
@@ -620,6 +623,16 @@ type tableBatcher struct {
 	// waited behind the table's previous one (countFlush's queued label,
 	// #960: that wait is one of the ways a row approaches the ack wait).
 	queued string
+}
+
+// received is when this process received pm from the queue, which a batch's
+// flush deadline counts from (flushDeadline); now, for a message that does
+// not say.
+func (b *tableBatcher) received(pm parsedMsg) time.Time {
+	if at := pm.msg.Timestamp; !at.IsZero() {
+		return at
+	}
+	return b.w.clock()
 }
 
 func newTableBatcher(w *IngestWorker, table string) *tableBatcher {
@@ -671,10 +684,13 @@ func (b *tableBatcher) add(ctx context.Context, pm parsedMsg) {
 		// A tenant with no limits and no pool — no longer served, or served
 		// with both refused — has its rows flushed at once, zero limits, to
 		// be parked (flushTable).
-		b.limits, b.ok, b.started = lim, ok, b.w.clock()
+		b.limits, b.ok, b.started = lim, ok, b.received(pm)
 		if ok {
 			b.timer.Reset(lim.MaxBatchWait)
 		}
+	}
+	if at := b.received(pm); at.Before(b.started) {
+		b.started = at // rows from several delivery units reach a table out of order
 	}
 	b.batch = append(b.batch, pm)
 	b.bytes += len(pm.row)
@@ -885,11 +901,11 @@ func (w *IngestWorker) parseMsg(ctx context.Context, m *mq.Message) (parsedMsg, 
 // lim is the batch's tenant's limits as the batcher read them at the batch's
 // first row, so the insert deadline and the retry cap come from the document
 // that timed the batch, never from one a reload adopted meanwhile; ok false
-// is a batch begun with none, which is never inserted. started is when the
-// batch's first row arrived: the flush stops writing before that row's ack
-// wait runs out, and hands the rows it has not written back to the queue
-// (flushDeadline). tableLoop guarantees
-// at most one concurrent flushTable per tenant table; different tables — two
+// is a batch begun with none, which is never inserted. started is when this
+// process received the batch's oldest row: the flush stops writing before
+// that row's ack wait runs out, and hands the rows it has not written back
+// to the queue (flushDeadline). tableLoop guarantees at most one concurrent
+// flushTable per tenant table; different tables — two
 // tenants' tables of one name included — may flush concurrently.
 // trigger is what asked for the flush and waited whether its batch waited
 // behind the table's previous flush, counted per table (countFlush).
@@ -920,11 +936,13 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 	// The table's own backoff first, so a table turned away never claims
 	// the pool's probe; a pool that turns it away returns the table's.
 	pool, table := w.backoffs.forTarget(t), w.backoffs.forTable(t, tableName)
-	wait, ok := table.allow(w.clock(), lim.RetryBackoffMax)
-	var poolProbe uint64 // the pool's probe this flush holds, if any
+	// The probes this flush holds, if any: both backoffs are shared with
+	// flushes that run beside this one (releaseProbe).
+	wait, ok, tableProbe := table.allowProbe(w.clock(), lim.RetryBackoffMax)
+	var poolProbe uint64
 	if ok {
 		if wait, ok, poolProbe = pool.allowProbe(w.clock(), lim.RetryBackoffMax); !ok {
-			table.release()
+			table.releaseProbe(tableProbe)
 		}
 	}
 	if !ok {
@@ -949,12 +967,11 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 		if errors.Is(err, errFlushDeadline) {
 			// Out of time, not out of ClickHouse: the rows go back at once,
 			// to a batch with an ack wait of its own, and neither backoff
-			// hears of it. A probe this flush held is the next flush's. The
-			// table's is this flush's to hand back, one flush running per
-			// table; the pool's only if it is still this flush's, since
-			// another table's flush may have opened the pool's backoff, or
+			// hears of it. A probe this flush held is the next flush's, if
+			// it is still this flush's: another flush on the pool, or
+			// another tenant's on the table, may have opened the backoff, or
 			// ended this one's probe by failing, and taken the next.
-			table.release()
+			table.releaseProbe(tableProbe)
 			pool.releaseProbe(poolProbe)
 			slog.WarnContext(ctx, "flush stopped ahead of its batch's ack wait; the rows it had not written, or whose INSERT it cut off, go back to the queue",
 				"tenant", id, "table", tableName, "rows", len(unsettled), "batch_age", w.clock().Sub(started), "ack_wait", w.consumer.AckWait, "queued", waited)
@@ -968,7 +985,7 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 			failed, scope = table, "the table"
 			w.closeBackoff(ctx, pool, id, tableName, t.URL, "ClickHouse")
 		} else {
-			table.release()
+			table.releaseProbe(tableProbe)
 		}
 		wait, first, log := failed.fail(w.clock(), lim.RetryBackoffMax)
 		if log {

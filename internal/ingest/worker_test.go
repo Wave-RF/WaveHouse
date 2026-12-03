@@ -3234,28 +3234,48 @@ func TestTableBatcher_TheDeadlineCountsFromTheFirstRow(t *testing.T) {
 	assert.Equal(t, clock, b.started, "the next batch counts from its own first row")
 }
 
-// A pool's backoff is shared by its tables. A flush let through while it was
-// closed holds no probe, so when it runs out of time it must not hand back
-// the probe of another table's flush that opened the backoff meanwhile.
-func TestFlushTable_ADeadlineLeavesAnotherTablesProbeOut(t *testing.T) {
+// Both backoffs are shared with flushes that run beside this one: a pool's by
+// its tables, and a table's by the tenants on one ClickHouse tuple that have
+// a table of that name. A flush let through while a backoff was closed holds
+// no probe, so when it runs out of time it must not hand back the probe of
+// another flush that opened the backoff meanwhile.
+func TestFlushTable_ADeadlineLeavesAnotherFlushsProbeOut(t *testing.T) {
 	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		shared func(w *IngestWorker) *backoff
+	}{
+		{"the pool's, shared by its tables", func(w *IngestWorker) *backoff { return w.backoffs.forTarget(w.target(tenant.Default)) }},
+		{"the table's, shared by tenants on one ClickHouse", func(w *IngestWorker) *backoff {
+			return w.backoffs.forTable(w.target(tenant.Default), "events")
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			aDeadlineLeavesAnotherFlushsProbeOut(t, tt.shared)
+		})
+	}
+}
+
+func aDeadlineLeavesAnotherFlushsProbeOut(t *testing.T, shared func(*IngestWorker) *backoff) {
+	t.Helper()
 	var w *IngestWorker
 	var clock *time.Time
 	var pool *backoff
 	rt := &testutil.MockRoundTripper{Fn: func(*http.Request) (*http.Response, error) {
-		// While this flush's first INSERT runs, another table's flush fails,
-		// and once that window is over a third table's flush takes the probe.
+		// While this flush's first INSERT runs, another flush fails, and
+		// once that window is over a third takes the probe.
 		wait, _, _ := pool.fail(*clock, testCap)
 		*clock = clock.Add(wait + retryBase)
 		_, ok, probe := pool.allowProbe(*clock, testCap)
 		if !ok || probe == 0 {
-			return nil, errors.New("the other table's flush was not given the probe")
+			return nil, errors.New("the other flush was not given the probe")
 		}
 		*clock = clock.Add(56 * time.Second) // and this flush's time is out
 		return okAnswer(), nil
 	}}
 	w, _, lim, clock, wait := deadlineWorker(t, rt)
-	pool = w.backoffs.forTarget(w.target(tenant.Default))
+	pool = shared(w)
 	narrow := &testutil.MockMessage{
 		MsgTopic: mq.Topic{Tenant: tenant.Default, Table: "events"},
 		MsgData:  makeEnvelopeCols(t, "events", "", []string{"id"}, map[string]any{"id": 1}),
@@ -3272,4 +3292,59 @@ func TestFlushTable_ADeadlineLeavesAnotherTablesProbeOut(t *testing.T) {
 	assert.Zero(t, wide.NakDelay.Load())
 	_, ok := pool.allow(*clock, testCap)
 	assert.False(t, ok, "the other flush's probe is still out: no second one is given")
+}
+
+// receivedMsg is a parsed row whose message says when this process received
+// it from the queue.
+func receivedMsg(t *testing.T, w *IngestWorker, id int, at time.Time) parsedMsg {
+	t.Helper()
+	nop := func() error { return nil }
+	m := mq.NewMessage(context.Background(), mq.Topic{Tenant: tenant.Default, Table: "events"},
+		makeEnvelope(t, "events", "", map[string]any{"id": id}), at, func(context.Context) error { return nil }, nop, nop)
+	pm, ok := w.parseMsg(context.Background(), m)
+	require.True(t, ok)
+	return pm
+}
+
+// A row's ack wait started when the queue delivered it, not when the batcher
+// took it: the deadline counts from when this process received the batch's
+// oldest row, so the time a row waited inside the worker is not time the
+// flush still has.
+func TestTableBatcher_TheDeadlineCountsFromTheOldestRowsReceipt(t *testing.T) {
+	t.Parallel()
+	b, w, _ := newTestBatcher(t, okRoundTripper())
+	clock := time.Unix(1_000, 0)
+	w.now = func() time.Time { return clock }
+	ctx := context.Background()
+
+	b.add(ctx, receivedMsg(t, w, 1, clock.Add(-4*time.Second)))
+	assert.Equal(t, clock.Add(-4*time.Second), b.started, "the row waited 4s in the worker before the batcher took it")
+	b.add(ctx, receivedMsg(t, w, 2, clock.Add(-9*time.Second)))
+	assert.Equal(t, clock.Add(-9*time.Second), b.started, "a row received earlier reaches the batch later: the deadline is the oldest row's")
+}
+
+// A row that waited in the worker past its flush's deadline starts a batch
+// that is already out of time: it is handed back, not written under an ack
+// wait the queue has nearly run out.
+func TestTableBatcher_ARowHeldPastTheDeadlineIsHandedBack(t *testing.T) {
+	t.Parallel()
+	rt := okRoundTripper()
+	b, w, wait := newTestBatcher(t, rt)
+	clock := time.Unix(1_000, 0)
+	w.now = func() time.Time { return clock }
+	var naked atomic.Int32
+	nak := func() error { naked.Add(1); return nil }
+	old := clock.Add(-56 * time.Second)
+	ctx := context.Background()
+	for id := range 3 { // the third reaches the byte target, and the batch flushes
+		m := mq.NewMessage(ctx, mq.Topic{Tenant: tenant.Default, Table: "events"},
+			makeEnvelope(t, "events", "", map[string]any{"id": id + 1}), old, func(context.Context) error { return nil }, nak, nak)
+		pm, ok := w.parseMsg(ctx, m)
+		require.True(t, ok)
+		b.add(ctx, pm)
+	}
+	<-b.flushing
+	wait()
+	assert.Zero(t, rt.Hits(), "no INSERT is sent")
+	assert.Equal(t, int32(3), naked.Load(), "every row goes back to the queue")
 }

@@ -170,25 +170,18 @@ func (b *backoff) allowProbe(now time.Time, ceiling time.Duration) (wait time.Du
 }
 
 // releaseProbe hands back the probe allowProbe named, unused, if it is
-// still the one out. A pool's backoff is shared by its tables, so the probe
-// out may be another flush's: a flush let through while the backoff was
-// closed holds none (0), and one whose probe a failure has since ended
-// (fail) must leave alone the probe handed out after it.
+// still the one out. A backoff is shared: a pool's by its tables, and a
+// table's by the tenants on one ClickHouse tuple that have a table of that
+// name, whose flushes run side by side. So the probe out may be another
+// flush's: a flush let through while the backoff was closed holds none (0),
+// and one whose probe a failure has since ended (fail) must leave alone the
+// probe handed out after it.
 func (b *backoff) releaseProbe(probe uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if probe != 0 && b.probing && b.probes == probe {
 		b.probing = false
 	}
-}
-
-// release hands back a probe allow gave out but the caller did not use. For
-// a table's backoff, where one flush runs at a time and the probe out is the
-// caller's; a pool's goes through releaseProbe.
-func (b *backoff) release() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.probing = false
 }
 
 // probeOut is how long rows stay away while a probe is out: floored, since a
