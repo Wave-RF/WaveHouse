@@ -23,7 +23,7 @@ const dropWarnInterval = 10 * time.Second
 const (
 	endClientGone = "client_gone" // the client disconnected, or a write to it failed
 	endShutdown   = "shutdown"    // the server began shutting down
-	endEvicted    = "evicted"     // its tenant is no longer served
+	endEvicted    = "evicted"     // its tenant is no longer served, or the live feed may have skipped events
 )
 
 // StreamHandler handles GET /v1/stream
@@ -246,9 +246,10 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			end = endShutdown
 			return
 		case <-sub.Evicted():
-			// Its tenant is no longer served (Hub.Prune). The client reconnects
+			// Its tenant is no longer served (Hub.Prune): the client reconnects
 			// into that tenant's 404 or 503, and gap-fills via Last-Event-ID once
-			// the tenant is served again.
+			// the tenant is served again. Or the live feed may have skipped
+			// events (Hub.EvictAll): the client reconnects and gap-fills at once.
 			end = endEvicted
 			return
 		case <-sub.Dropped():

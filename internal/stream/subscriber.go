@@ -48,8 +48,9 @@ type Subscriber struct {
 	// evict is closed, once, by Evict to ask the owning handler to end the stream;
 	// the handler selects on Evicted() and tears the stream down, after which the
 	// client reconnects. The Hub evicts every subscriber of a tenant no longer
-	// served (Hub.Prune); disconnecting a wedged slow consumer is the other
-	// closer it is meant for (#294 / #94).
+	// served (Hub.Prune), and every subscriber there is when the live feed may
+	// have skipped events (Hub.EvictAll); disconnecting a wedged slow consumer
+	// is the other closer it is meant for (#294 / #94).
 	evict     chan struct{}
 	evictOnce sync.Once
 
