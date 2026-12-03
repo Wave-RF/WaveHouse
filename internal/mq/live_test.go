@@ -14,6 +14,8 @@ type feedLog struct {
 	*liveFeed
 	events    []string
 	connected bool
+	// dropped is the client's count of rows it dropped from the subscription.
+	dropped int
 }
 
 func newFeedLog() *feedLog {
@@ -23,6 +25,7 @@ func newFeedLog() *feedLog {
 		func() { l.events = append(l.events, "lost") },
 		func() bool { return l.connected },
 	)
+	l.liveFeed.dropped = func(*nats.Msg) (int, bool) { return l.dropped, true }
 	return l
 }
 
@@ -77,6 +80,23 @@ func TestLiveFeed(t *testing.T) {
 			l.row("B", 45)
 			l.row("B", 46)
 		}, []string{"A:1", "B:40", "lost", "A:3", "B:45", "B:46"}},
+		{"a row the client dropped ahead of a stream's first is a break", func(l *feedLog) {
+			l.row("A", 1)
+			// No sequence of B's to compare with: the client's count says a
+			// row never reached the feed.
+			l.dropped = 1
+			l.row("B", 40)
+			l.row("B", 41)
+		}, []string{"A:1", "lost", "B:40", "B:41"}},
+		{"a row the client dropped after a report is a break", func(l *feedLog) {
+			l.row("A", 1)
+			l.row("B", 40)
+			l.row("A", 3)
+			// The report forgot B's sequence, so only the count shows this.
+			l.dropped = 2
+			l.row("B", 45)
+			l.row("B", 46)
+		}, []string{"A:1", "B:40", "lost", "A:3", "lost", "B:45", "B:46"}},
 		{"a message no stream republished is dropped", func(l *feedLog) {
 			l.row("A", 1)
 			forged := nats.NewMsg("wh.live.acme.events")

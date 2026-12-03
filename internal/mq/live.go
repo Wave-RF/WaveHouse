@@ -28,9 +28,10 @@ const (
 
 // liveFeed is one subscription to a republish subject. A plain subscription
 // has no redelivery, so the feed watches for rows it was not sent: every
-// stream's rows carry its sequence, which rises by one a row, and a
-// connection that was lost may have missed any number. Either way lost is
-// called before a later row is delivered.
+// stream's rows carry its sequence, which rises by one a row, a connection
+// that was lost may have missed any number, and the client drops the rows a
+// subscription falling behind has no room for, which it counts. Whichever it
+// is, lost is called before a later row is delivered.
 type liveFeed struct {
 	// deliver hands one republished row to the subscriber.
 	deliver func(m *nats.Msg)
@@ -38,18 +39,34 @@ type liveFeed struct {
 	// connected reports whether the broker's connection is up: a row
 	// delivered while it is down was received before it went.
 	connected func() bool
+	// dropped is how many rows the client has dropped from m's subscription
+	// so far, for want of room; ok is false when it cannot say.
+	dropped func(m *nats.Msg) (n int, ok bool)
 
 	// mu makes a call to lost finish before the next row is delivered.
 	mu sync.Mutex
 	// last is the sequence of each stream's last row delivered.
 	last map[string]uint64
-	// gap is set while rows may have been skipped, by a lost connection or a
-	// break in a stream's sequence, and lost has not been called for it.
+	// drops is the client's count of dropped rows at the last row delivered.
+	drops int
+	// gap is set while rows may have been skipped, by a lost connection, a
+	// break in a stream's sequence or a row the client dropped, and lost has
+	// not been called for it.
 	gap bool
 }
 
 func newLiveFeed(deliver func(m *nats.Msg), lost func(), connected func() bool) *liveFeed {
-	return &liveFeed{deliver: deliver, lost: lost, connected: connected, last: map[string]uint64{}}
+	return &liveFeed{deliver: deliver, lost: lost, connected: connected, dropped: subscriptionDrops, last: map[string]uint64{}}
+}
+
+// subscriptionDrops reads the client's count of the rows it dropped from the
+// subscription m arrived on.
+func subscriptionDrops(m *nats.Msg) (n int, ok bool) {
+	if m.Sub == nil {
+		return 0, false
+	}
+	n, err := m.Sub.Dropped()
+	return n, err == nil
 }
 
 // receive is the subscription's handler: it delivers m, after reporting any
@@ -64,6 +81,13 @@ func (f *liveFeed) receive(m *nats.Msg) {
 	}
 	f.mu.Lock()
 	if last, seen := f.last[stream]; seen && seq != last+1 {
+		f.gap = true
+	}
+	// The sequence shows no drop on a stream not seen yet, or seen last
+	// before a report: the client's own count does. A dropped row was stored
+	// before it was counted, so a reader sent back now replays it.
+	if n, ok := f.dropped(m); ok && n != f.drops {
+		f.drops = n
 		f.gap = true
 	}
 	// Not while the connection is down: a reader sent back to the replay then
