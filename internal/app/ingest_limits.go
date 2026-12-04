@@ -132,10 +132,10 @@ func checkIngestLimits(lim ingest.Limits, ackWait time.Duration) error {
 	// by is the worker's flush deadline, the ack wait less its margin, not
 	// the ack wait itself: the one INSERT of a batch that did not wait
 	// behind its table's previous flush then has the tenant's whole
-	// timeout, to within what its timer and the start of its flush take of
-	// the slack this leaves (by less the sum), so a ClickHouse that hangs is
-	// timed out as an outage and backed off, not cut off by the flush and
-	// retried at once.
+	// timeout, to within what its oldest row's wait in the worker, its timer
+	// and the start of its flush take of the slack this leaves (by less the
+	// sum), so a ClickHouse that hangs is timed out as an outage and backed
+	// off, not cut off by the flush and retried at once.
 	margin := ingest.FlushMargin(ackWait)
 	by := ackWait - margin
 	wait, insert := lim.MaxBatchWait, lim.InsertTimeout

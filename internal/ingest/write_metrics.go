@@ -162,7 +162,8 @@ func bodyBytes(msgs []parsedMsg) int {
 // result, and for a bulk INSERT its row count and its body's bytes. A tenant
 // with no ClickHouse connection makes no request, so it records nothing.
 // cutOff, when not nil, reports after a timeout whether it was the flush's
-// own, of an INSERT cut short to what its batch's ack wait left (insertBy):
+// own, its deadline having ended the INSERT ahead of the tenant's timeout
+// (insertBy):
 // the INSERT then fails with errFlushDeadline and is recorded under the
 // retry reason its rows are counted under, not as ClickHouse unavailable.
 func (w *IngestWorker) insert(ctx context.Context, tableName string, columns []string, msgs []parsedMsg, mode string, timeout time.Duration, cutOff func() bool) error {

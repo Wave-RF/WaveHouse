@@ -521,8 +521,9 @@ const flushMarginMax = 5 * time.Second
 // adoption-time rule keeps a batch's wait plus one INSERT
 // under the ack wait less this (internal/app), so the first INSERT of a
 // batch that did not wait for its flush has the tenant's whole timeout, to
-// within what its timer and the start of its flush take of the rule's slack,
-// and a ClickHouse that hangs is timed out as an outage. With no slack left
+// within what its oldest row's wait in this process for the batcher, its
+// timer and the start of its flush take of the rule's slack, and a
+// ClickHouse that hangs is timed out as an outage. With no slack left
 // (a sum just under the rule's limit) that INSERT is cut short too, and a
 // hang ends at the flush's deadline, with no backoff.
 func FlushMargin(ackWait time.Duration) time.Duration {
@@ -535,7 +536,7 @@ func FlushMargin(ackWait time.Duration) time.Duration {
 // has not seen acked within the ack wait, and a row redelivered while its
 // INSERT runs is written twice, so no INSERT of the flush runs past this:
 // each one, row-by-row isolation included, gets the tenant's insert timeout
-// or what is left, whichever is less (budget), and the rows the flush has
+// or what is left, whichever is less (insertBy), and the rows the flush has
 // not written by then go back to the queue (errFlushDeadline), with those of
 // an INSERT it cut off, which may have landed all the same, as after any
 // timeout. Counted from the oldest row, the bound holds for every row of the
@@ -554,32 +555,22 @@ var errFlushDeadline = errors.New("the batch's ack wait is nearly out")
 // errFlushDeadline.
 const retryDeadline = "deadline"
 
-// budget is the timeout of the next INSERT of a flush that must end by
-// deadline: the tenant's insert timeout (0 is none), or what is left of the
-// flush's time when that is less, which cut reports. ok is false when
-// nothing is left.
-func (w *IngestWorker) budget(timeout time.Duration, deadline time.Time) (d time.Duration, cut, ok bool) {
+// insertBy is insert under the flush's deadline as well as the tenant's
+// timeout: whichever ends first ends the INSERT. The deadline's clock starts
+// here, ahead of the request's preparation, so the request cannot outlast
+// it by the time its body took to build. It fails with errFlushDeadline,
+// sending nothing, when the flush has no time left, and when the deadline
+// is what ended the INSERT: ClickHouse was given less than the tenant's
+// timeout, so the timeout is the flush's, not an outage, and the INSERT is
+// recorded so (insert).
+func (w *IngestWorker) insertBy(ctx context.Context, tableName string, columns []string, msgs []parsedMsg, mode string, timeout time.Duration, deadline time.Time) error {
 	left := deadline.Sub(w.clock())
 	if left <= 0 {
-		return 0, false, false
-	}
-	if timeout <= 0 || left < timeout {
-		return left, true, true
-	}
-	return timeout, false, true
-}
-
-// insertBy is insert under budget. It fails with errFlushDeadline, sending
-// nothing, when the flush has no time left, and when an INSERT cut short to
-// the time left timed out at the deadline: ClickHouse was given less than
-// the tenant's timeout, so the timeout is the flush's, not an outage, and
-// the INSERT is recorded so (insert).
-func (w *IngestWorker) insertBy(ctx context.Context, tableName string, columns []string, msgs []parsedMsg, mode string, timeout time.Duration, deadline time.Time) error {
-	d, cut, ok := w.budget(timeout, deadline)
-	if !ok {
 		return errFlushDeadline
 	}
-	return w.insert(ctx, tableName, columns, msgs, mode, d, func() bool { return cut && !w.clock().Before(deadline) })
+	ctx, cancel := context.WithTimeout(ctx, left)
+	defer cancel()
+	return w.insert(ctx, tableName, columns, msgs, mode, timeout, func() bool { return !w.clock().Before(deadline) })
 }
 
 // tableBatcher accumulates one table's rows and flushes them to ClickHouse.
