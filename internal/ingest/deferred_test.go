@@ -791,6 +791,35 @@ func TestTableBatcher_ABatchWithNoTimeToReadLetsOneReadGoFirst(t *testing.T) {
 	assert.False(t, b.deferred)
 }
 
+// A batch that has waited until its deadline is all but out asks for no
+// read first: the read would fetch rows it had no time to write. It is moved
+// behind the deferred rows as it is.
+func TestTableBatcher_ABatchNearItsDeadlineAsksForNoReadFirst(t *testing.T) {
+	t.Parallel()
+	rt := okRoundTripper()
+	b, w, wait := newTestBatcher(t, rt)
+	h := newDeferredQueue()
+	h.seed(t, "events", 1)
+	w.deferrer = h
+	w.limits = limitsOf(Limits{MaxBatchBytes: 1 << 20, MaxBatchWait: time.Hour, InsertTimeout: w.consumer.AckWait})
+	b.deferred = true
+
+	b.add(context.Background(), parseAll(t, w, newIngestMsg(t, "events", "", map[string]any{"id": 2}))[0])
+	// Half a second before the batch's deadline.
+	now := w.clock()
+	b.started = now.Add(-w.flushDeadline(now).Sub(now) + 500*time.Millisecond)
+	b.requestFlush(context.Background(), triggerTimer, false)
+	require.NotNil(t, b.flushing)
+	assert.Empty(t, b.batch, "the batch itself is flushed")
+	<-b.flushing
+	b.onFlushDone(context.Background())
+	wait()
+	assert.Zero(t, h.fetched(), "nothing is fetched that could not be written")
+	assert.Zero(t, rt.Hits())
+	assert.Equal(t, []int{1, 2}, h.deferred(t, "events"))
+	assert.True(t, b.deferred)
+}
+
 func TestRunsByColumns(t *testing.T) {
 	t.Parallel()
 	row := func(sig string) parsedMsg { return parsedMsg{colSig: sig} }

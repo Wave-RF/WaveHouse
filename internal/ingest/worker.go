@@ -829,7 +829,14 @@ func (b *tableBatcher) readsFirst() bool {
 	if now.Before(b.readAfter) {
 		return false
 	}
-	return !b.w.flushDeadline(b.started).Add(-b.limits.InsertTimeout - deferredFetchGrace).After(now)
+	deadline := b.w.flushDeadline(b.started)
+	if !deadline.Add(-deferredFetchGrace - deferredReadFor).After(now) {
+		// The batch has waited so long that a read would have no time to
+		// write what it fetched before the batch's deadline: it is moved
+		// behind the deferred rows as it is.
+		return false
+	}
+	return !deadline.Add(-b.limits.InsertTimeout - deferredFetchGrace).After(now)
 }
 
 // start runs one flush of rows on a goroutine of its own, the table's only
@@ -1155,6 +1162,11 @@ func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName s
 		until, limit := now, d.limit
 		if d.read {
 			until = until.Add(deferredReadFor)
+			if last := limit.Add(-deferredFetchGrace); !limit.IsZero() && last.Before(until) {
+				// A read ahead of a batch that waits for it fetches nothing
+				// it could not start writing by that batch's deadline.
+				until = last
+			}
 			if len(msgs) > 0 {
 				limit = w.flushDeadline(started)
 				if last := limit.Add(-lim.InsertTimeout - deferredFetchGrace); last.Before(until) {
