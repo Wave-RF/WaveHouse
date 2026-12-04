@@ -227,6 +227,9 @@ func deferringWorker(t *testing.T) (w *IngestWorker, h *deferredQueue, rt *testu
 		return okAnswer(), nil
 	}}
 	w, _, _, wait = newTestWorker(rt)
+	// A byte target no test's rows reach, so deferred rows are read back in
+	// one batch unless a test sets a smaller one.
+	w.limits = limitsOf(Limits{MaxBatchBytes: 1 << 20, RetryBackoffMax: testCap})
 	h = newDeferredQueue()
 	w.deferrer = h
 	return w, h, rt, down, wait
@@ -331,7 +334,7 @@ func TestFlushBatch_ARowStoredBehindARefusedOneIsAcked(t *testing.T) {
 	assert.False(t, msgs[1].DoubleAcked.Load())
 }
 
-// A table with deferred rows has them written first, a fetch at a time, and its
+// A table with deferred rows has them written first, in batches of the byte target, and its
 // own batch after them, in the order the rows were accepted. Once none is
 // left the table is no longer deferred.
 func TestFlushBatch_ReadsDeferredRowsBackAheadOfTheBatch(t *testing.T) {
@@ -345,7 +348,7 @@ func TestFlushBatch_ReadsDeferredRowsBackAheadOfTheBatch(t *testing.T) {
 	wait()
 
 	assert.False(t, out.deferred)
-	assert.Equal(t, [][]int{{1, 2}, {3}, {4, 5}}, insertedIDs(rt))
+	assert.Equal(t, [][]int{{1, 2, 3}, {4, 5}}, insertedIDs(rt), "whatever the fetches were, one batch of the deferred rows, then the flush's own")
 	assert.Empty(t, h.deferred(t, "events"))
 	for _, m := range msgs {
 		assert.True(t, m.DoubleAcked.Load())
@@ -436,7 +439,7 @@ func TestFlushBatch_ADeferredBatchThatFailsStaysDeferred(t *testing.T) {
 func TestFlushBatch_AFailedReadIsReadAgainFromItsOldestRow(t *testing.T) {
 	t.Parallel()
 	w, h, rt, down, wait := deferringWorker(t)
-	w.consumer.Prefetch = 2
+	w.limits = limitsOf(Limits{MaxBatchBytes: 2 * rowBytes(t, map[string]any{"id": 1}), RetryBackoffMax: testCap})
 	clock := time.Unix(1_000, 0)
 	w.now = func() time.Time { return clock }
 	h.seed(t, "events", 1, 2, 3, 4, 5)
@@ -444,7 +447,7 @@ func TestFlushBatch_AFailedReadIsReadAgainFromItsOldestRow(t *testing.T) {
 
 	require.True(t, flushDeferred(w, "events", nil, true, true).deferred)
 	wait()
-	require.Equal(t, [][]int{{1, 2}}, insertedIDs(rt), "the first fetch, refused")
+	require.Equal(t, [][]int{{1, 2}}, insertedIDs(rt), "the first batch, refused")
 
 	// The window ends and ClickHouse is back. Nothing made the handed-back
 	// rows due: they were never away.
@@ -493,6 +496,31 @@ func TestTableBatcher_TheFirstFlushLooksForDeferredRows(t *testing.T) {
 	wait2()
 	assert.Equal(t, 1, h2.fetched(), "the flush read the table's deferred rows to find out")
 	assert.False(t, other.deferred)
+}
+
+// Deferred rows are written in batches of the tenant's byte target, as the
+// table's own batches are, whatever the consumer's prefetch: the first fetch
+// is one row, and each one after asks for what the target has room for at
+// the width of the rows read so far.
+func TestFlushBatch_DeferredRowsAreBatchedToTheByteTarget(t *testing.T) {
+	t.Parallel()
+	w, h, rt, _, wait := deferringWorker(t)
+	w.consumer.Prefetch = 100
+	w.limits = limitsOf(Limits{MaxBatchBytes: 2 * rowBytes(t, map[string]any{"id": 1}), MaxBatchWait: time.Hour, RetryBackoffMax: testCap})
+	h.seed(t, "events", 1, 2, 3, 4, 5)
+
+	out := flushDeferred(w, "events", nil, true, true)
+	wait()
+	assert.False(t, out.deferred)
+	assert.Equal(t, [][]int{{1, 2}, {3, 4}, {5}}, insertedIDs(rt))
+
+	// A target above everything deferred: one INSERT of all of it.
+	w.limits = limitsOf(Limits{MaxBatchBytes: 1 << 20, MaxBatchWait: time.Hour, RetryBackoffMax: testCap})
+	h.seed(t, "clicks", 1, 2, 3, 4, 5)
+	out = flushDeferred(w, "clicks", nil, true, true)
+	wait()
+	assert.False(t, out.deferred)
+	assert.Equal(t, []int{1, 2, 3, 4, 5}, insertedIDs(rt)[3])
 }
 
 // A stop reads no deferred row back: the table's remainder is moved behind

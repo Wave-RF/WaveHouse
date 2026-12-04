@@ -82,64 +82,97 @@ const (
 )
 
 // readDeferred writes the rows on tenant id's table's deferred queue, oldest
-// first, a fetch at a time, until none is left, until ends the read, or a
-// batch cannot be written: then the rows not written stay deferred
-// (keepDeferred), and again and reason are the wait the failure asks for and
-// its retry reason. Nothing is fetched while the table's ClickHouse is backing
-// off, so a table that stays refused costs the broker nothing until its
-// backoff lets a probe through, and that probe is a fetch of deferred rows.
+// first, until none is left, until ends the read, or a batch cannot be
+// written: then the rows not written stay deferred (keepDeferred), and again
+// and reason are the wait the failure asks for and its retry reason. Nothing
+// is fetched while the table's ClickHouse is backing off, so a table that
+// stays refused costs the broker nothing until its backoff lets a probe
+// through, and that probe is a fetch of deferred rows.
+//
+// The rows are written in batches of the tenant's byte target, as the
+// table's own are (Limits.MaxBatchBytes, tableBatcher.add): a batch is
+// fetched in as many fetches as it takes to reach it, each asking for the
+// rows the target still has room for at the width of the rows read so far,
+// the first for one row, and never for more than the consumer's prefetch. So
+// a batch passes the target by less than a row of that width, however wide
+// the rows are.
 func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName string, t chconn.Target, until time.Time) (state int, again time.Duration, reason string) {
 	table := mq.Topic{Tenant: id, Table: tableName}
-	var settleBy time.Time
+	var (
+		settleBy time.Time
+		batch    []parsedMsg
+		started  time.Time
+		// bytes is the batch's rows' JSON; rows and width count every row
+		// read, for the width the next fetch is sized by.
+		bytes, rows, width int
+	)
 	for {
 		lim, ok := w.limits(id)
-		if t.URL != "" {
-			if !ok {
-				return deferredWaiting, deferredRetry, "unconfigured"
+		if len(batch) == 0 {
+			if t.URL != "" {
+				if !ok {
+					return deferredWaiting, deferredRetry, "unconfigured"
+				}
+				if wait, waiting := w.backoffs.waiting(func() chconn.Target { return t }, tableName, w.clock(), func() time.Duration { return lim.RetryBackoffMax }); waiting {
+					return deferredWaiting, wait, "backoff"
+				}
 			}
-			if wait, waiting := w.backoffs.waiting(func() chconn.Target { return t }, tableName, w.clock(), func() time.Duration { return lim.RetryBackoffMax }); waiting {
-				return deferredWaiting, wait, "backoff"
+			if !w.clock().Before(until) {
+				return deferredWaiting, 0, retryDeferred
 			}
 		}
-		if !w.clock().Before(until) {
-			return deferredWaiting, 0, retryDeferred
+		limit := 1
+		if rows > 0 {
+			each := max(1, width/rows)
+			limit = min(max(1, (lim.MaxBatchBytes-bytes+each-1)/each), max(1, w.consumer.Prefetch))
 		}
-		msgs, drained, err := w.deferrer.FetchDeferred(ctx, table, w.consumer.Prefetch)
-		switch {
-		case errors.Is(err, errDeferredElsewhere):
-			return deferredElsewhere, 0, retryDeferred
-		case err != nil:
+		msgs, drained, err := w.deferrer.FetchDeferred(ctx, table, limit)
+		if err != nil {
+			// What the batch holds goes back first, to stay ahead.
+			w.keepDeferred(ctx, tableName, batch, retryDeferred)
+			if errors.Is(err, errDeferredElsewhere) {
+				return deferredElsewhere, 0, retryDeferred
+			}
 			w.warnDeferred(ctx, "deferred rows could not be read; they stay deferred and are read again", id, tableName, err)
 			return deferredWaiting, deferredRetry, retryDeferred
-		case drained:
-			return deferredDrained, 0, ""
-		case len(msgs) == 0:
-			// Fetched and not settled: the acks of the rows just written
-			// are landing, or another reader has them.
-			if settleBy.IsZero() {
-				settleBy = time.Now().Add(deferredSettle)
-			}
-			if !time.Now().Before(settleBy) {
-				return deferredWaiting, deferredRetry, retryDeferred
-			}
-			time.Sleep(deferredPoll)
-			continue
 		}
-		settleBy = time.Time{}
-		batch := make([]parsedMsg, 0, len(msgs))
-		started := msgs[0].Timestamp
 		for _, m := range msgs {
-			if pm, ok := w.parseMsg(ctx, m); ok {
-				batch = append(batch, pm)
-			}
-			if m.Timestamp.Before(started) {
+			if len(batch) == 0 || m.Timestamp.Before(started) {
 				started = m.Timestamp
 			}
+			if pm, ok := w.parseMsg(ctx, m); ok {
+				batch = append(batch, pm)
+				bytes += len(pm.row)
+				rows, width = rows+1, width+len(pm.row)
+			}
 		}
-		if rows, wait, reason := w.writeBatch(ctx, t, tableName, batch, lim, ok, started, false); len(rows) > 0 {
-			w.keepDeferred(ctx, tableName, rows, reason)
-			return deferredWaiting, wait, reason
+		if len(msgs) > 0 && bytes < lim.MaxBatchBytes && w.clock().Before(until) {
+			continue // room in the batch, and maybe rows to fill it
 		}
+		if len(batch) > 0 {
+			unwritten, wait, reason := w.writeBatch(ctx, t, tableName, batch, lim, ok, started, false)
+			if len(unwritten) > 0 {
+				w.keepDeferred(ctx, tableName, unwritten, reason)
+				return deferredWaiting, wait, reason
+			}
+			batch, bytes, settleBy = nil, 0, time.Time{}
+			continue
+		}
+		if drained {
+			return deferredDrained, 0, ""
+		}
+		if len(msgs) > 0 {
+			continue // none of them readable: parked or dropped (parseMsg)
+		}
+		// Fetched and not settled: the acks of the rows just written are
+		// landing, or another reader has them.
+		if settleBy.IsZero() {
+			settleBy = time.Now().Add(deferredSettle)
+		}
+		if !time.Now().Before(settleBy) {
+			return deferredWaiting, deferredRetry, retryDeferred
+		}
+		time.Sleep(deferredPoll)
 	}
 }
 
@@ -153,6 +186,9 @@ func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName
 // land before the next fetch. reason labels the retry counter, as in
 // retryLater.
 func (w *IngestWorker) keepDeferred(ctx context.Context, tableName string, msgs []parsedMsg, reason string) {
+	if len(msgs) == 0 {
+		return
+	}
 	for _, pm := range msgs {
 		if err := pm.msg.Nak(); err != nil {
 			slog.ErrorContext(ctx, "nak of a deferred row failed; it is fetched again after the ack wait instead", "tenant", pm.tenant, "table", tableName, "error", err)
