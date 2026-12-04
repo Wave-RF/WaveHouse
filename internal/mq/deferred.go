@@ -144,8 +144,8 @@ func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored []boo
 }
 
 // deferredConsumer is the consumer table's deferred rows are read through,
-// created if the server has none: explicit acks, the shard durables' ack wait,
-// and a filter on the table's subjects alone.
+// created if the server has none: explicit acks, the worker's ack wait
+// (mq.ack_wait), and a filter on the table's subjects alone.
 func (e *ExternalNATS) deferredConsumer(ctx context.Context, key string) (jetstream.Consumer, error) {
 	if c, ok := e.deferredConsumers.Load(key); ok {
 		return c.(jetstream.Consumer), nil
