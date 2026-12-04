@@ -265,6 +265,9 @@ func (e *ExternalNATS) FetchDeferred(ctx context.Context, table Topic, limit int
 	for attempt := 0; ; attempt++ {
 		c, err := e.deferredConsumer(ctx, key)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, nil // the caller is out of time
+			}
 			return nil, false, err
 		}
 		msgs, err = e.fetchDeferred(ctx, c, limit)
@@ -296,17 +299,24 @@ func (e *ExternalNATS) FetchDeferred(ctx context.Context, table Topic, limit int
 }
 
 // fetchDeferred takes up to limit rows c has ready for this process, waiting
-// deferredFetchWait for them at most, or until ctx ends if that is sooner. It has none for a process that is not
+// deferredFetchWait for them at most, or what ctx has left if that is less. It has none for a process that is not
 // the consumer's pinned reader, and none for one whose pin has lapsed and
 // gone to another (the client forgets the pin id, so its next fetch asks
 // afresh).
 func (e *ExternalNATS) fetchDeferred(ctx context.Context, c jetstream.Consumer, limit int) ([]*Message, error) {
-	if ctx.Err() != nil {
+	wait := deferredFetchWait
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline))
+	}
+	if ctx.Err() != nil || wait <= 0 {
 		return nil, nil
 	}
-	fetchCtx, cancel := context.WithTimeout(ctx, deferredFetchWait)
-	defer cancel()
-	batch, err := c.Fetch(limit, jetstream.FetchContext(fetchCtx), jetstream.FetchPriorityGroup(natsPriorityGroup))
+	// The server's wait is what ctx bounds, never the client's reading: a
+	// row the server sent is read here even when ctx ends on its way, or it
+	// would be lost until its ack wait, and the rows behind it read first.
+	// The client reads until the server says the pull is over, a second past
+	// its wait at most.
+	batch, err := c.Fetch(limit, jetstream.FetchMaxWait(wait), jetstream.FetchPriorityGroup(natsPriorityGroup))
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +331,7 @@ func (e *ExternalNATS) fetchDeferred(ctx context.Context, c jetstream.Consumer, 
 		msg.accepted = acceptedAt(m)
 		msgs = append(msgs, msg)
 	}
-	if err := batch.Error(); err != nil && len(msgs) == 0 && fetchCtx.Err() == nil &&
+	if err := batch.Error(); err != nil && len(msgs) == 0 &&
 		!errors.Is(err, nats.ErrTimeout) && !errors.Is(err, jetstream.ErrPinIDMismatch) {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ package mq
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -306,6 +307,38 @@ func TestExternalNATS_DeferredRowsHaveOneReader(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"c", "d"}, dataOf(rest))
 	ackAll(t, rest)
+}
+
+// A fetch whose caller has almost no time left loses no row: what the server
+// sent is read, so the table's rows still come oldest first, with none
+// skipped until its ack wait.
+func TestExternalNATS_AFetchNearItsDeadlineLosesNoRow(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	table := Topic{Tenant: "acme", Table: "nearly"}
+	var want []string
+	for i := range 40 {
+		want = append(want, fmt.Sprintf("row-%02d", i))
+		require.NoError(t, e.Publish(t.Context(), table, []byte(want[i])))
+	}
+	msgs := delivered(t, e, len(want))
+	stored, err := e.Defer(t.Context(), msgs)
+	require.NoError(t, err)
+	require.Equal(t, len(want), kept(stored))
+	ackAll(t, msgs)
+
+	var got []string
+	for i := 0; len(got) < len(want) && i < 4000; i++ {
+		// From no time at all to a few round trips.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Duration(i%8)*250*time.Microsecond)
+		rows, _, err := e.FetchDeferred(ctx, table, 3)
+		cancel()
+		require.NoError(t, err)
+		got = append(got, dataOf(rows)...)
+		ackAll(t, rows)
+	}
+	assert.Equal(t, want, got)
 }
 
 // A Defer whose caller has gone starts no publication.
