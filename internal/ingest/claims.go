@@ -166,22 +166,21 @@ type claimingQueue struct {
 	c   coord.Coordinator
 	obs coord.Observer
 	cfg ClaimConfig
-	// loop is the claims of the consumer last started, for taken.
+	// loop is the claims of the consumer last started, for claimOf.
 	loop atomic.Pointer[claimLoop]
 }
 
-// taken is the take of unit this process holds it by, numbered from 1 and
-// new each time it takes the unit, and 0 for a unit it does not hold: one it
-// never took, or is handing on. It is set before the unit delivers its first
-// row here.
-func (q *claimingQueue) taken(unit string) uint64 {
+// claimOf is this process's claim on unit, nil for a unit it does not hold:
+// one it never took, or has released. A unit it is handing on still has
+// one. It is there before the unit delivers its first row here.
+func (q *claimingQueue) claimOf(unit string) *claim {
 	l := q.loop.Load()
 	if l == nil {
-		return 0
+		return nil
 	}
-	n, _ := l.taken.Load(unit)
-	take, _ := n.(uint64)
-	return take
+	cl, _ := l.taken.Load(unit)
+	held, _ := cl.(*claim)
+	return held
 }
 
 // deferringClaims is a claimingQueue over a queue that can defer rows
@@ -199,19 +198,43 @@ func (q *deferringClaims) Defer(ctx context.Context, msgs []*mq.Message) ([]bool
 }
 
 // FetchDeferred is errDeferredElsewhere for a table whose unit this process
-// does not hold.
+// does not hold to read from (claim.reads). The rows it returns count as
+// the unit's own until they settle, so a handover of the unit waits for them
+// as it waits for the rows the unit delivered: the next owner reads the
+// table's deferred rows only after this process has let go of them.
 func (q *deferringClaims) FetchDeferred(ctx context.Context, table mq.Topic, limit int) ([]*mq.Message, bool, error) {
-	if q.taken(q.h.DeferredUnit(table)) == 0 {
+	cl := q.claimOf(q.h.DeferredUnit(table))
+	if !cl.reads() {
 		return nil, false, errDeferredElsewhere
 	}
-	return q.h.FetchDeferred(ctx, table, limit)
+	// Counted across the fetch itself, so a handover that starts meanwhile
+	// waits for what it returns.
+	cl.inflight.Add(1)
+	defer cl.inflight.Add(-1)
+	msgs, drained, err := q.h.FetchDeferred(ctx, table, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	if !cl.reads() {
+		for _, m := range msgs {
+			_ = m.Nak()
+		}
+		return nil, false, errDeferredElsewhere
+	}
+	for _, m := range msgs {
+		cl.inflight.Add(1)
+		letGo := sync.OnceFunc(func() { cl.inflight.Add(-1) })
+		expire := time.AfterFunc(q.cfg.SlotExpiry, letGo)
+		m.OnSettled(func() { expire.Stop(); letGo() })
+	}
+	return msgs, drained, nil
 }
 
 // DeferredTables lists the tables with deferred rows whose units this
-// process holds.
+// process holds to read from.
 func (q *deferringClaims) DeferredTables(ctx context.Context) ([]mq.Topic, error) {
 	tables, err := q.h.DeferredTables(ctx)
-	return slices.DeleteFunc(tables, func(t mq.Topic) bool { return q.taken(q.h.DeferredUnit(t)) == 0 }), err
+	return slices.DeleteFunc(tables, func(t mq.Topic) bool { return !q.claimOf(q.h.DeferredUnit(t)).reads() }), err
 }
 
 func (q *deferringClaims) DeferredUnit(table mq.Topic) string { return q.h.DeferredUnit(table) }
@@ -220,11 +243,17 @@ func (q *deferringClaims) HasDeferred(ctx context.Context, table mq.Topic) (bool
 	return q.h.HasDeferred(ctx, table)
 }
 
-// DeferredEpoch is the take this process holds table's unit by (taken): a
-// table whose unit was taken again since its batcher last looked may have
-// rows another process deferred meanwhile.
+// DeferredEpoch is the take this process holds table's unit by, numbered
+// from 1 and new each time it takes the unit, and 0 for a unit it does not
+// hold. A table whose unit was taken again since its batcher last looked
+// may have rows another process deferred meanwhile. A unit being handed on
+// keeps its take until it is released, so the rows it still holds are
+// checked against the deferred queue like any other.
 func (q *deferringClaims) DeferredEpoch(table mq.Topic) uint64 {
-	return q.taken(q.h.DeferredUnit(table))
+	if cl := q.claimOf(q.h.DeferredUnit(table)); cl != nil {
+		return cl.take
+	}
+	return 0
 }
 
 // CreateConsumer checks every configured unit's durable now, as a consumer
@@ -323,9 +352,9 @@ type claimLoop struct {
 	unbound     map[string]time.Time
 	lastUnowned time.Time
 
-	// taken is each unit held, by the number of its take (claimingQueue.taken),
-	// read off the run goroutine; takes numbers them.
-	taken sync.Map // string → uint64
+	// taken is the claim on each unit held or being handed on
+	// (claimingQueue.claimOf), read off the run goroutine; takes numbers them.
+	taken sync.Map // string → *claim
 	takes atomic.Uint64
 
 	mu        sync.Mutex
@@ -357,10 +386,25 @@ type claim struct {
 	cons     mq.Consumer
 	stopOnce sync.Once
 	stopFn   func()
-	// inflight counts rows delivered and not yet settled.
+	// inflight counts rows delivered and not yet settled, the unit's and the
+	// deferred rows of its tables this process fetched.
 	inflight atomic.Int64
+	// take numbers this hold on the unit (deferringClaims.DeferredEpoch).
+	take uint64
+	// free is set once no other consumer holds the unit (mq.UnitHolder): a
+	// unit is bound as soon as it is assigned, while its previous owner may
+	// still be writing what it holds, deferred rows included. leaving is set
+	// once this process gives the unit up.
+	free, leaving atomic.Bool
 	// halted closes once the unit has stopped fetching.
 	halted chan struct{}
+}
+
+// reads reports whether this process may read the deferred rows of the
+// unit's tables: it holds the unit, no other consumer does, and it is not
+// handing it on. A nil claim reads nothing.
+func (cl *claim) reads() bool {
+	return cl != nil && cl.free.Load() && !cl.leaving.Load()
 }
 
 // stop halts the unit's fetching, keeping its pin, and returns once what it
@@ -427,6 +471,7 @@ func (l *claimLoop) tick() {
 	}
 	l.giveUp(targets)
 	l.take(ctx, targets, len(targets), live)
+	l.freeUnits(ctx)
 	l.prev = assignment
 	l.rankZero.Store(mine && len(live) > 0 && live[0] == l.slot)
 	l.readUnowned()
@@ -509,6 +554,25 @@ func (l *claimLoop) joinMembers(ctx context.Context) {
 	}
 }
 
+// freeUnits marks each unit held that no other consumer holds any longer
+// (claim.free), asking the broker about the ones not marked yet: until then
+// the unit's previous owner may still be writing its tables' deferred rows.
+func (l *claimLoop) freeUnits(ctx context.Context) {
+	for _, cl := range l.owned {
+		if cl.free.Load() {
+			continue
+		}
+		h, ok := cl.cons.(mq.UnitHolder)
+		if !ok {
+			cl.free.Store(true)
+			continue
+		}
+		if free, err := h.Uncontested(ctx); err == nil && free {
+			cl.free.Store(true)
+		}
+	}
+}
+
 // giveUp hands on every unit held that is not a target, and forgets the
 // takeovers of units that are no longer targets.
 func (l *claimLoop) giveUp(targets map[string]bool) {
@@ -523,7 +587,7 @@ func (l *claimLoop) giveUp(targets map[string]bool) {
 		}
 		cl := l.owned[u]
 		delete(l.owned, u)
-		l.taken.Delete(u)
+		cl.leaving.Store(true)
 		l.mu.Lock()
 		l.releasing[u] = cl
 		l.mu.Unlock()
@@ -621,12 +685,15 @@ func (l *claimLoop) open(u string, count int) error {
 	if err != nil {
 		return err
 	}
-	cl := &claim{unit: u, cons: cons, halted: make(chan struct{})}
+	cl := &claim{unit: u, cons: cons, halted: make(chan struct{}), take: l.takes.Add(1)}
+	if _, ok := cons.(mq.UnitHolder); !ok {
+		cl.free.Store(true) // a consumer that cannot say is taken to hold its unit alone
+	}
 	share := l.prefetch
 	if share > 0 {
 		share = max(1, share/max(1, count))
 	}
-	l.taken.Store(u, l.takes.Add(1))
+	l.taken.Store(u, cl)
 	stop, failed, err := cons.Consume(func(m *mq.Message) {
 		cl.inflight.Add(1)
 		l.held.Add(1)
@@ -693,6 +760,7 @@ wait:
 		}
 	}
 	l.release(cl)
+	l.taken.CompareAndDelete(cl.unit, cl)
 	l.mu.Lock()
 	delete(l.releasing, cl.unit)
 	l.mu.Unlock()
@@ -762,6 +830,7 @@ func (l *claimLoop) halt() {
 		<-l.done
 		var halts sync.WaitGroup
 		for _, cl := range l.owned {
+			cl.leaving.Store(true)
 			halts.Go(func() {
 				defer observability.Crash("shard_claims", slog.String("unit", cl.unit))
 				cl.stop()

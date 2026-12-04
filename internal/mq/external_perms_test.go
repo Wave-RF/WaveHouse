@@ -87,13 +87,13 @@ func TestNewNATS_RefusesPermissionsAnEarlierReleaseGenerated(t *testing.T) {
 }
 
 // Boot refuses permissions generated before the deferred stream (#702), which
-// let the wavehouse user neither defer a row nor create the consumer it is
-// read back through. Without the check the broker boots, and the rows of a
+// let the wavehouse user neither defer a row nor create or pull from the
+// consumer it is read back through. Without the check the broker boots, and the rows of a
 // table whose ClickHouse refuses them stay on its shard as they did before.
 func TestNewNATS_RefusesPermissionsWithoutTheHeldStream(t *testing.T) {
 	t.Parallel()
 	current := natsPermissions(NATSTopology{Shards: 8}, "")
-	for name, drop := range map[string]string{"publish": "wh.deferred.>", "consumer": "$JS.API.CONSUMER.CREATE.WH_DEFERRED.>"} {
+	for name, drop := range map[string]string{"publish": "wh.deferred.>", "consumer": "$JS.API.CONSUMER.CREATE.WH_DEFERRED.>", "pull": "$JS.API.CONSUMER.MSG.NEXT.WH_DEFERRED.>"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			earlier := current

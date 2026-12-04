@@ -70,15 +70,21 @@ func tableKey(topic Topic) (string, error) {
 // store, and reports every row it did store, those behind a refused one of
 // their window included. The rows keep the time their partition accepted them
 // and the trace context they were published with. It never creates anything.
+//
+// The bound holds whatever the connection does, as the history's does
+// (historyWriter.record): handing a row to the client can itself block on a
+// socket that has stalled, so the rows are submitted on a goroutine of their
+// own, and a call still held in a publish at the timeout returns without it,
+// reporting no row stored. One the stream did store then comes back from its
+// shard and is deferred again, which the stream drops as a duplicate.
 func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored []bool, err error) {
-	stored = make([]bool, len(msgs))
 	if len(msgs) == 0 {
-		return stored, nil
+		return []bool{}, nil
 	}
 	rows := make([]*nats.Msg, len(msgs))
 	for i, m := range msgs {
 		if m.origin == "" {
-			return stored, fmt.Errorf("defer: message %d on %s did not come off the ingest queue", i, m.topicKey)
+			return make([]bool, len(msgs)), fmt.Errorf("defer: message %d on %s did not come off the ingest queue", i, m.topicKey)
 		}
 		out := nats.NewMsg(e.topo.Prefix + ".deferred." + m.topicKey)
 		out.Data = m.Data
@@ -95,17 +101,65 @@ func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored []boo
 	}
 	spanCtx, end := beginPublish(ctx, publishKindDeferred)
 	defer func() { end(1, err) }()
-	spanCtx, cancel := context.WithTimeout(spanCtx, e.topo.PublishTimeout)
+	hardCtx, stop := context.WithTimeout(spanCtx, e.topo.PublishTimeout)
+	defer stop()
+	submitCtx, cancel := context.WithTimeout(hardCtx, e.topo.PublishTimeout-e.topo.PublishTimeout/recordSlack)
 	defer cancel()
-	deadline, _ := spanCtx.Deadline()
 
-	opts := []jetstream.PublishOpt{jetstream.WithExpectStream(e.deferred), jetstream.WithRetryAttempts(0)}
+	type outcome struct {
+		stored []bool
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		defer observability.Crash("mq_deferred")
+		stored, err := e.submitDeferred(submitCtx, rows)
+		done <- outcome{stored, err}
+	}()
+	select {
+	case o := <-done:
+		stored, err = o.stored, o.err
+	case <-hardCtx.Done():
+		// Still inside a publish: nothing says which rows were stored, so
+		// none is reported as stored, and the submitter keeps its own slice.
+		stored, err = make([]bool, len(msgs)), fmt.Errorf("the deferred write did not return: %w", hardCtx.Err())
+	}
+	if err == nil {
+		return stored, nil
+	}
+	if ctx.Err() != nil {
+		return stored, fmt.Errorf("defer: %w", ctx.Err())
+	}
+	if errors.Is(err, jetstream.ErrAsyncPublishTimeout) {
+		err = fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
 	kept := 0
+	for _, ok := range stored {
+		if ok {
+			kept++
+		}
+	}
+	return stored, fmt.Errorf("defer: %d of %d rows not stored: %w", len(rows)-kept, len(rows), e.publishError(e.deferred, err))
+}
+
+// submitDeferred is Defer's work: it publishes rows in order, a window at a
+// time, waits for each window's answers, and stops after a window with a row
+// the stream did not store, or once ctx is done. It returns which rows were
+// stored, and the first reason one was not.
+func (e *ExternalNATS) submitDeferred(ctx context.Context, rows []*nats.Msg) (stored []bool, err error) {
+	stored = make([]bool, len(rows))
+	deadline, _ := ctx.Deadline()
+	opts := []jetstream.PublishOpt{jetstream.WithExpectStream(e.deferred), jetstream.WithRetryAttempts(0)}
 	for next := 0; next < len(rows) && err == nil; {
 		window := rows[next:min(len(rows), next+deferredWindow)]
 		futures := make([]jetstream.PubAckFuture, 0, len(window))
 		for _, out := range window {
-			f, perr := e.deferredJS.PublishMsgAsync(out, append(opts, jetstream.WithStallWait(max(time.Until(deadline), time.Millisecond)))...)
+			wait := time.Until(deadline)
+			if wait <= 0 {
+				err = context.DeadlineExceeded
+				break
+			}
+			f, perr := e.deferredJS.PublishMsgAsync(out, append(opts, jetstream.WithStallWait(wait))...)
 			if perr != nil {
 				err = perr
 				break
@@ -119,28 +173,18 @@ func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored []boo
 			select {
 			case <-f.Ok():
 			case ferr = <-f.Err():
-			case <-spanCtx.Done():
-				ferr = spanCtx.Err()
+			case <-ctx.Done():
+				ferr = ctx.Err()
 			}
 			if ferr == nil {
 				stored[next+i] = true
-				kept++
 			} else if err == nil {
 				err = ferr
 			}
 		}
 		next += len(window)
 	}
-	if err == nil {
-		return stored, nil
-	}
-	if ctx.Err() != nil {
-		return stored, fmt.Errorf("defer: %w", ctx.Err())
-	}
-	if errors.Is(err, jetstream.ErrAsyncPublishTimeout) {
-		err = fmt.Errorf("%w: %w", ErrUnavailable, err)
-	}
-	return stored, fmt.Errorf("defer: %d of %d rows not stored: %w", len(rows)-kept, len(rows), e.publishError(e.deferred, err))
+	return stored, err
 }
 
 // deferredConsumer is the consumer table's deferred rows are read through,

@@ -663,6 +663,23 @@ func (e *ExternalNATS) release(ctx context.Context, part *consumerPart) error {
 	return nil
 }
 
+// Uncontested implements UnitHolder: no unit's pin is another client's. A
+// unit with no pin is nobody's: its last holder released it, or stopped
+// pulling for the pinned TTL.
+func (c *externalConsumer) Uncontested(ctx context.Context) (bool, error) {
+	for _, part := range c.parts {
+		info, err := part.h.Info(ctx)
+		if err != nil {
+			return false, fmt.Errorf("consumer %s: %w", part.unit.id(), c.e.apiError(err))
+		}
+		pinned, own := pinnedClient(info), part.pin.Load()
+		if pinned != "" && (own == nil || *own != pinned) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (c *externalConsumer) fail(err error) {
 	if c.stopped.Load() || !c.reported.CompareAndSwap(false, true) {
 		return

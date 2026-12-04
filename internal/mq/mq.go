@@ -363,6 +363,16 @@ type Deferrer interface {
 	DeferredUnit(table Topic) string
 }
 
+// UnitHolder is implemented by a consumer of a Sharded broker's units that
+// can say whether another consumer still holds one of them. Uncontested
+// reports that none does: each unit is held by this consumer, or by nobody.
+// A unit is consumed from the moment it is assigned, and delivered only once
+// its previous holder lets go, so until then that holder may still be
+// writing what it received.
+type UnitHolder interface {
+	Uncontested(ctx context.Context) (bool, error)
+}
+
 // Releaser is implemented by a consumer of a Sharded broker's units. Release
 // gives the units up so that their next owner is served at once, rather than
 // once the broker judges this consumer gone: call it after Consume's stop,

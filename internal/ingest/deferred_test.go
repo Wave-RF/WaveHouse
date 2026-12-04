@@ -39,6 +39,8 @@ type deferredQueue struct {
 	// deferErr fails every Defer, fetchErr every FetchDeferred.
 	deferErr, fetchErr error
 	fetches            int
+	// nakErr fails every nak of a fetched row.
+	nakErr error
 	// looks counts the HasDeferred calls, which lookErr fails.
 	looks   int
 	lookErr error
@@ -102,8 +104,14 @@ func (h *deferredQueue) FetchDeferred(_ context.Context, table mq.Topic, limit i
 		}
 		msgs = append(msgs, mq.NewMessage(context.Background(), r.topic, r.data, time.Now(),
 			func(context.Context) error { return ack() }, ack,
-			func() error { h.put(r, false); return nil },
-			mq.WithNakDelay(func(time.Duration) error { h.put(r, true); return nil })))
+			func() error {
+				if h.nakErr != nil {
+					return h.nakErr
+				}
+				h.put(r, false)
+				return nil
+			},
+			mq.WithNakDelay(func(d time.Duration) error { h.put(r, d > 0); return nil })))
 	}
 	return msgs, len(h.rows[table]) == 0, nil
 }
@@ -239,7 +247,7 @@ func deferringWorker(t *testing.T) (w *IngestWorker, h *deferredQueue, rt *testu
 // limits, as the batcher would call it for a batch at its byte target.
 func flushDeferred(w *IngestWorker, table string, msgs []parsedMsg, deferred, read bool) flushOutcome {
 	lim, ok := w.limits(tenant.Default)
-	return w.flushBatch(context.Background(), tenant.Default, table, msgs, lim, ok, w.clock(), triggerSize, false, deferred, read)
+	return w.flushBatch(context.Background(), tenant.Default, table, msgs, lim, ok, w.clock(), triggerSize, false, deferredState{has: deferred, read: read})
 }
 
 func ingestMsgs(t *testing.T, table string, ids ...int) []*testutil.MockMessage {
@@ -540,6 +548,163 @@ func TestFlushBatch_ADeferredBatchOutOfTimeIsNotRereadAtOnce(t *testing.T) {
 	assert.Equal(t, []int{1, 2}, h.deferred(t, "events"), "the rows stay deferred")
 }
 
+// A fetch sized by the rows read so far can bring rows wider than that: the
+// batch still closes at the byte target, and the rows past it open the next,
+// in order, so no INSERT passes the target by more than a row.
+func TestFlushBatch_WiderRowsThanExpectedStillCloseAtTheTarget(t *testing.T) {
+	t.Parallel()
+	w, h, rt, _, wait := deferringWorker(t)
+	w.consumer.Prefetch = 100
+	narrow := rowBytes(t, map[string]any{"id": 1})
+	w.limits = limitsOf(Limits{MaxBatchBytes: 8 * narrow, RetryBackoffMax: testCap})
+	// One narrow row, then rows eight times as wide: the second fetch asks
+	// for seven more, sized by the first.
+	h.seed(t, "events", 1, 10000001, 10000002, 10000003, 10000004)
+
+	out := flushDeferred(w, "events", nil, true, true)
+	wait()
+	assert.False(t, out.deferred)
+	var written []int
+	for _, ids := range insertedIDs(rt) {
+		assert.LessOrEqual(t, len(ids), 5, "%v", ids)
+		written = append(written, ids...)
+	}
+	assert.Equal(t, []int{1, 10000001, 10000002, 10000003, 10000004}, written, "in order across the batches")
+	assert.Greater(t, len(insertedIDs(rt)), 1, "the wide rows did not all ride the first batch: %v", insertedIDs(rt))
+}
+
+// Deferred rows are written in the order they were accepted even when their
+// column list changes and changes back: one INSERT per run of rows that
+// share a list, where a batch off a shard is grouped by list.
+func TestFlushBatch_DeferredRowsKeepTheirOrderAcrossColumnLists(t *testing.T) {
+	t.Parallel()
+	w, h, rt, _, wait := deferringWorker(t)
+	for i, cols := range [][]string{{"id"}, {"id", "extra"}, {"id"}} {
+		m := &testutil.MockMessage{
+			MsgTopic: mq.Topic{Tenant: tenant.Default, Table: "events"},
+			MsgData:  makeEnvelopeCols(t, "events", "", cols, map[string]any{"id": i + 1, "extra": 0}),
+		}
+		_, err := h.Defer(context.Background(), []*mq.Message{m.Message()})
+		require.NoError(t, err)
+	}
+
+	out := flushDeferred(w, "events", nil, true, true)
+	wait()
+	assert.False(t, out.deferred)
+	require.Len(t, rt.Captured(), 3, "a run per change of column list")
+	for i, req := range rt.Captured() {
+		assert.True(t, strings.HasPrefix(string(req.Body), "["+string(rune('1'+i))), "INSERT %d carries row %d: %s", i, i+1, req.Body)
+	}
+}
+
+func TestRunsByColumns(t *testing.T) {
+	t.Parallel()
+	row := func(sig string) parsedMsg { return parsedMsg{colSig: sig} }
+	sigs := func(groups [][]parsedMsg) (out []string) {
+		for _, g := range groups {
+			s := ""
+			for _, pm := range g {
+				s += pm.colSig
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+	assert.Empty(t, runsByColumns(nil))
+	assert.Equal(t, []string{"aaa"}, sigs(runsByColumns([]parsedMsg{row("a"), row("a"), row("a")})))
+	assert.Equal(t, []string{"aa", "b", "a"}, sigs(runsByColumns([]parsedMsg{row("a"), row("a"), row("b"), row("a")})))
+}
+
+// A deferred row whose hand-back failed comes back only once its ack wait is
+// out, so its table is not read before then: a read sooner would be given
+// the rows behind it.
+func TestFlushBatch_AFailedHandBackKeepsTheTableUnreadForTheAckWait(t *testing.T) {
+	t.Parallel()
+	w, h, _, down, wait := deferringWorker(t)
+	h.seed(t, "events", 1, 2)
+	h.nakErr = errors.New("no connection")
+	down.Store(true)
+
+	out := flushDeferred(w, "events", nil, true, true)
+	wait()
+	assert.True(t, out.deferred)
+	assert.GreaterOrEqual(t, out.again, w.consumer.AckWait)
+}
+
+// A flush a batch's own trigger starts keeps the wait the last flush asked
+// for before the table's deferred rows are read again, as the drain timer
+// does: it moves its batch behind them unread.
+func TestFlushBatch_NoReadBeforeTheLastFlushAllowsIt(t *testing.T) {
+	t.Parallel()
+	w, h, rt, _, wait := deferringWorker(t)
+	h.seed(t, "events", 1)
+	msgs := ingestMsgs(t, "events", 2)
+	lim, ok := w.limits(tenant.Default)
+
+	out := w.flushBatch(context.Background(), tenant.Default, "events", parseAll(t, w, msgs...), lim, ok, w.clock(), triggerSize, false,
+		deferredState{has: true, read: true, after: w.clock().Add(time.Minute)})
+	wait()
+	assert.True(t, out.deferred)
+	assert.InDelta(t, time.Minute, out.again, float64(time.Second))
+	assert.Zero(t, h.fetched())
+	assert.Zero(t, rt.Hits())
+	assert.Equal(t, []int{1, 2}, h.deferred(t, "events"))
+}
+
+// Over shard claims, the rows of a table whose unit this process does not
+// hold are never written ahead of what the unit's owner may have deferred:
+// they are moved to the deferred queue, for that owner.
+func TestTableBatcher_RowsOfAUnitHeldElsewhereAreDeferred(t *testing.T) {
+	t.Parallel()
+	rt := okRoundTripper()
+	b, w, wait := newTestBatcher(t, rt)
+	h := newDeferredQueue()
+	h.fetchErr = errDeferredElsewhere
+	w.deferrer = epochDeferrer{deferredQueue: h}
+
+	row := newIngestMsg(t, "events", "", map[string]any{"id": 1})
+	b.add(context.Background(), parseAll(t, w, row)[0])
+	b.requestFlush(context.Background(), triggerTimer, false)
+	<-b.flushing
+	b.onFlushDone(context.Background())
+	wait()
+	assert.Zero(t, rt.Hits(), "not inserted here")
+	assert.Equal(t, []int{1}, h.deferred(t, "events"))
+	assert.True(t, row.DoubleAcked.Load())
+	assert.False(t, b.deferred, "and not this process's to read back")
+}
+
+// epochDeferrer is a deferredQueue under shard claims that hold no unit.
+type epochDeferrer struct{ *deferredQueue }
+
+func (epochDeferrer) DeferredEpoch(mq.Topic) uint64 { return 0 }
+
+// A stop looks for deferred rows too, when the table never flushed under
+// this process's take of its unit: its remainder goes behind them.
+func TestTableBatcher_AStopLooksForDeferredRowsBeforeItsRemainder(t *testing.T) {
+	t.Parallel()
+	rt := okRoundTripper()
+	b, w, wait := newTestBatcher(t, rt)
+	h := newDeferredQueue()
+	w.deferrer = h
+	h.seed(t, "events", 1)
+
+	row := newIngestMsg(t, "events", "", map[string]any{"id": 2})
+	b.add(context.Background(), parseAll(t, w, row)[0])
+	b.drainAndExit(context.Background())
+	wait()
+	assert.Zero(t, rt.Hits(), "a stop writes nothing ahead of deferred rows, and reads none back")
+	assert.Equal(t, []int{1, 2}, h.deferred(t, "events"))
+
+	// With none deferred, the remainder is written as before.
+	other, w2, wait2 := newTestBatcher(t, rt)
+	w2.deferrer = newDeferredQueue()
+	other.add(context.Background(), parseAll(t, w2, newIngestMsg(t, "events", "", map[string]any{"id": 3}))[0])
+	other.drainAndExit(context.Background())
+	wait2()
+	assert.Equal(t, int32(1), rt.Hits())
+}
+
 // A stop reads no deferred row back: the table's remainder is moved behind
 // them, so the next owner writes the table in order.
 func TestFlushBatch_AStopReadsNothingBack(t *testing.T) {
@@ -833,4 +998,54 @@ func TestClaims_DeferredRowsAreTheirUnitsOwners(t *testing.T) {
 	require.NoError(t, err)
 	_, ok := plain.(mq.Deferrer)
 	assert.False(t, ok, "a queue with no deferred side has none under claims")
+}
+
+// A unit is bound as soon as it is assigned, while its previous owner may
+// still be writing what it holds: its tables' deferred rows are read only
+// once no other consumer holds the unit. The rows fetched then count as the
+// unit's own until they settle, so a handover of the unit waits for them.
+func TestClaims_DeferredRowsWaitForTheUnitAndCountInItsHandover(t *testing.T) {
+	t.Parallel()
+	f, c := newFakeShards(1), coord.NewLocal()
+	h := newDeferredQueue()
+	unit := f.units[0]
+	h.seed(t, unit, 1, 2)
+	var contested atomic.Bool
+	contested.Store(true)
+	q, err := ClaimShards(&deferringProc{fakeProc: &fakeProc{f: f, name: "a", contested: &contested}, unitDeferred: unitDeferred{h}}, c, fastClaims(ClaimConfig{}))
+	require.NoError(t, err)
+	holder := q.(mq.Deferrer)
+	cons, err := q.CreateConsumer(t.Context(), mq.ConsumerConfig{Durable: BufferConsumerName})
+	require.NoError(t, err)
+	stop, _, err := cons.Consume(func(m *mq.Message) { _ = m.Ack() }, 100)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	table := mq.Topic{Tenant: tenant.Default, Table: unit}
+	epoch := holder.(interface{ DeferredEpoch(mq.Topic) uint64 }).DeferredEpoch
+	require.Eventually(t, func() bool { return epoch(table) != 0 }, 5*time.Second, 10*time.Millisecond, "the unit is taken")
+
+	_, _, err = holder.FetchDeferred(t.Context(), table, 10)
+	require.ErrorIs(t, err, errDeferredElsewhere, "another consumer still holds the unit")
+	tables, err := holder.DeferredTables(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, tables)
+
+	contested.Store(false)
+	var msgs []*mq.Message
+	require.Eventually(t, func() bool {
+		msgs, _, err = holder.FetchDeferred(t.Context(), table, 10)
+		return err == nil && len(msgs) == 2
+	}, 5*time.Second, 10*time.Millisecond, "read once the unit is this process's alone")
+	cl := q.(*deferringClaims).claimOf(unit)
+	assert.Equal(t, int64(2), cl.inflight.Load(), "fetched and unsettled, they hold the unit's handover")
+	require.NoError(t, msgs[0].Ack())
+	require.NoError(t, msgs[1].Nak())
+	assert.Zero(t, cl.inflight.Load())
+
+	// Given up, the unit's tables are read no more, while its take still
+	// numbers the rows it holds.
+	cl.leaving.Store(true)
+	_, _, err = holder.FetchDeferred(t.Context(), table, 10)
+	require.ErrorIs(t, err, errDeferredElsewhere)
+	assert.NotZero(t, epoch(table))
 }

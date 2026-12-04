@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,6 +35,17 @@ func newDeferredCounter(m metric.Meter) (metric.Int64Counter, error) {
 		"wavehouse_ingest_deferred_rows_total",
 		metric.WithDescription("Rows the ingest worker moved off their shard to their table's deferred queue, to wait there for a ClickHouse that could not take them or for ingest limits to be adopted"),
 	)
+}
+
+// deferredState is what a flush is told of its table's deferred rows.
+type deferredState struct {
+	// has is a table with rows on the deferred queue, or one that may have.
+	has bool
+	// read is whether the flush may read them back; a stop's may not.
+	read bool
+	// after is when they may next be read (flushOutcome.again): until then
+	// the flush moves its batch behind them unread.
+	after time.Time
 }
 
 // flushOutcome is what a flush left of its table on the deferred queue.
@@ -62,9 +74,10 @@ const (
 	deferredSettle = 500 * time.Millisecond
 	deferredPoll   = 25 * time.Millisecond
 	// deferredHandBack is how long a table's deferred rows are left alone
-	// after some were handed back with no backoff behind them: a hand-back is
-	// not awaited, and a fetch that reached the queue ahead of it would be
-	// given the rows behind them. A backoff's least wait.
+	// after some were handed back with no backoff behind them (the flush ran
+	// out of time, or the read did with rows in hand): a hand-back is not
+	// awaited, and a fetch that reached the queue ahead of it would be given
+	// the rows behind them. A backoff's least wait.
 	deferredHandBack = retryBase / 2
 	// deferredScanEvery is how often the worker lists the tables with deferred
 	// rows.
@@ -92,28 +105,40 @@ const (
 // and reason are the wait the failure asks for and its retry reason. Nothing
 // is fetched while the table's ClickHouse is backing off, so a table that
 // stays refused costs the broker nothing until its backoff lets a probe
-// through, and that probe is a fetch of deferred rows.
+// through, and that probe is a fetch of deferred rows. limit, when set, is
+// when the read's INSERTs end at the latest (writeBatch).
 //
 // The rows are written in batches of the tenant's byte target, as the
-// table's own are (Limits.MaxBatchBytes, tableBatcher.add): a batch is
-// fetched in as many fetches as it takes to reach it, each asking for the
-// rows the target still has room for at the width of the rows read so far,
-// the first for one row, and never for more than the consumer's prefetch. So
-// a batch passes the target by less than a row of that width, however wide
-// the rows are.
-func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName string, t chconn.Target, until time.Time) (state int, again time.Duration, reason string) {
+// table's own are (Limits.MaxBatchBytes, tableBatcher.add): a batch takes
+// rows until their JSON reaches it, so it passes it by less than one row.
+// Each fetch asks for the rows the target still has room for at the width of
+// the rows read so far, the first for one row, and never for more than the
+// consumer's prefetch; rows fetched past the target, wider than that guess,
+// open the next batch.
+func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName string, t chconn.Target, until, limit time.Time) (state int, again time.Duration, reason string) {
 	table := mq.Topic{Tenant: id, Table: tableName}
 	var (
 		settleBy time.Time
-		batch    []parsedMsg
-		started  time.Time
-		// bytes is the batch's rows' JSON; rows and width count every row
-		// read, for the width the next fetch is sized by.
+		// fetched is the rows read and in no batch yet, batch the one being
+		// filled, of bytes of row JSON, whose oldest row was received at
+		// started; rows and width count every row read, for the width the
+		// next fetch is sized by.
+		fetched, batch     []parsedMsg
+		started            time.Time
 		bytes, rows, width int
 	)
+	// keep hands everything read and not written back, in order.
+	keep := func(unwritten []parsedMsg, wait time.Duration, reason string) (int, time.Duration, string) {
+		if w.keepDeferred(ctx, tableName, slices.Concat(unwritten, fetched), reason) {
+			// A row whose hand-back failed comes back only once its ack wait
+			// is out, and the rows behind it must not be read before it.
+			wait = max(wait, w.consumer.AckWait)
+		}
+		return deferredWaiting, wait, reason
+	}
 	for {
 		lim, ok := w.limits(id)
-		if len(batch) == 0 {
+		if len(batch) == 0 && len(fetched) == 0 {
 			if t.URL != "" {
 				if !ok {
 					return deferredWaiting, deferredRetry, "unconfigured"
@@ -126,53 +151,65 @@ func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName
 				return deferredWaiting, 0, retryDeferred
 			}
 		}
-		limit := 1
-		if rows > 0 {
-			each := max(1, width/rows)
-			limit = min(max(1, (lim.MaxBatchBytes-bytes+each-1)/each), max(1, w.consumer.Prefetch))
-		}
-		msgs, drained, err := w.deferrer.FetchDeferred(ctx, table, limit)
-		if err != nil {
-			// What the batch holds goes back first, to stay ahead.
-			w.keepDeferred(ctx, tableName, batch, retryDeferred)
-			if errors.Is(err, errDeferredElsewhere) {
-				return deferredElsewhere, 0, retryDeferred
+		drained, fetchedNow := false, 0
+		if len(fetched) == 0 {
+			n := 1
+			if rows > 0 {
+				each := max(1, width/rows)
+				n = min(max(1, (lim.MaxBatchBytes-bytes+each-1)/each), max(1, w.consumer.Prefetch))
 			}
-			w.warnDeferred(ctx, "deferred rows could not be read; they stay deferred and are read again", id, tableName, err)
-			return deferredWaiting, deferredRetry, retryDeferred
-		}
-		for _, m := range msgs {
-			if len(batch) == 0 || m.Timestamp.Before(started) {
-				started = m.Timestamp
+			msgs, none, err := w.deferrer.FetchDeferred(ctx, table, n)
+			if err != nil {
+				// What the batch holds goes back first, to stay ahead.
+				state, wait, _ := keep(batch, deferredRetry, retryDeferred)
+				if errors.Is(err, errDeferredElsewhere) {
+					return deferredElsewhere, 0, retryDeferred
+				}
+				w.warnDeferred(ctx, "deferred rows could not be read; they stay deferred and are read again", id, tableName, err)
+				return state, wait, retryDeferred
 			}
-			if pm, ok := w.parseMsg(ctx, m); ok {
-				batch = append(batch, pm)
-				bytes += len(pm.row)
-				rows, width = rows+1, width+len(pm.row)
+			drained, fetchedNow = none, len(msgs)
+			for _, m := range msgs {
+				if pm, ok := w.parseMsg(ctx, m); ok {
+					fetched = append(fetched, pm)
+					rows, width = rows+1, width+len(pm.row)
+				}
 			}
 		}
-		if len(msgs) > 0 && bytes < lim.MaxBatchBytes && w.clock().Before(until) {
+		// Into the batch, up to the target: one row at least.
+		for len(fetched) > 0 && (len(batch) == 0 || bytes < lim.MaxBatchBytes) {
+			pm := fetched[0]
+			fetched = fetched[1:]
+			if at := pm.msg.Timestamp; len(batch) == 0 || at.Before(started) {
+				started = at
+			}
+			batch = append(batch, pm)
+			bytes += len(pm.row)
+		}
+		if fetchedNow > 0 && len(fetched) == 0 && bytes < lim.MaxBatchBytes && w.clock().Before(until) {
 			continue // room in the batch, and maybe rows to fill it
 		}
 		if len(batch) > 0 {
-			unwritten, wait, reason := w.writeBatch(ctx, t, tableName, batch, lim, ok, started, false)
+			unwritten, wait, reason := w.writeBatch(ctx, t, tableName, batch, lim, ok, started, false, limit, true)
+			batch, bytes, settleBy = nil, 0, time.Time{}
 			if len(unwritten) > 0 {
-				w.keepDeferred(ctx, tableName, unwritten, reason)
-				return deferredWaiting, wait, reason
+				return keep(unwritten, wait, reason)
 			}
 			if reason == retryDeadline {
 				// The flush handed the rows it ran out of time for back
 				// itself, with no backoff to keep the next fetch away
 				// until that has landed.
-				return deferredWaiting, deferredHandBack, reason
+				return keep(nil, deferredHandBack, reason)
 			}
-			batch, bytes, settleBy = nil, 0, time.Time{}
+			if len(fetched) > 0 && !w.clock().Before(until) {
+				return keep(nil, deferredHandBack, retryDeferred)
+			}
 			continue
 		}
 		if drained {
 			return deferredDrained, 0, ""
 		}
-		if len(msgs) > 0 {
+		if fetchedNow > 0 {
 			continue // none of them readable: parked or dropped (parseMsg)
 		}
 		// Fetched and not settled: the acks of the rows just written are
@@ -193,39 +230,43 @@ func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName
 // rows come first. The backoff decides when that is (readDeferred), where a
 // delay on the rows themselves would let a read that came sooner fetch the
 // newer rows first and write the table out of order. The nak is not awaited:
-// the backoff's wait, half a second at least, is what lets it land before the
-// next fetch, and deferredHandBack where no backoff opened. reason labels the
-// retry counter, as in retryLater.
-func (w *IngestWorker) keepDeferred(ctx context.Context, tableName string, msgs []parsedMsg, reason string) {
+// the wait before the table's next read, half a second at least
+// (deferredHandBack, or a backoff's), is what lets it land first. It reports
+// whether a nak failed: that row is fetched again only once its ack wait is
+// out. reason labels the retry counter, as in retryLater.
+func (w *IngestWorker) keepDeferred(ctx context.Context, tableName string, msgs []parsedMsg, reason string) (failed bool) {
 	if len(msgs) == 0 {
-		return
+		return false
 	}
 	for _, pm := range msgs {
 		if err := pm.msg.Nak(); err != nil {
-			slog.ErrorContext(ctx, "nak of a deferred row failed; it is fetched again after the ack wait instead", "tenant", pm.tenant, "table", tableName, "error", err)
+			failed = true
+			slog.ErrorContext(ctx, "nak of a deferred row failed; it is fetched again after the ack wait, and its table is not read until then", "tenant", pm.tenant, "table", tableName, "error", err)
 		}
 	}
 	retryCounter.Add(ctx, int64(len(msgs)), observability.MetricAttrs(ctx,
 		attribute.String("table", tableName),
 		attribute.String("reason", reason),
 	))
+	return failed
 }
 
 // deferredEpoch numbers this process's hold on tenant id's table's delivery
-// unit: over shard claims, the take of the unit (0 while this process does
-// not hold it), and 1 over any other queue that defers, whose rows this
-// process receives for as long as it runs. A table's batcher looks for
-// deferred rows once per epoch (hasDeferred), before its first flush under
-// it: rows a process that held the unit before deferred, which the scan has
-// not listed yet, would otherwise be written after the batch's.
-func (w *IngestWorker) deferredEpoch(id tenant.ID, tableName string) uint64 {
+// unit: over shard claims (claimed), the take of the unit, and 0 for a unit
+// this process does not hold; 1 over any other queue that defers, whose
+// rows this process receives for as long as it runs; 0 over one that does
+// not. A table's batcher looks for deferred rows once per epoch
+// (hasDeferred), before its first flush under it: rows a process that held
+// the unit before deferred, which the scan has not listed yet, would
+// otherwise be written after the batch's.
+func (w *IngestWorker) deferredEpoch(id tenant.ID, tableName string) (epoch uint64, claimed bool) {
 	if w.deferrer == nil {
-		return 0
+		return 0, false
 	}
 	if e, ok := w.deferrer.(interface{ DeferredEpoch(mq.Topic) uint64 }); ok {
-		return e.DeferredEpoch(mq.Topic{Tenant: id, Table: tableName})
+		return e.DeferredEpoch(mq.Topic{Tenant: id, Table: tableName}), true
 	}
-	return 1
+	return 1, false
 }
 
 // hasDeferred reports whether tenant id's table has rows on the deferred

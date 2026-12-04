@@ -676,7 +676,11 @@ type tableBatcher struct {
 	// epoch is the take of the table's unit (deferredEpoch) the table's
 	// deferred rows were last looked for under, 0 for never.
 	epoch uint64
-	drain *time.Timer
+	// readAfter is when the table's deferred rows may next be read: what the
+	// last flush asked for (flushOutcome.again), which the drain timer keeps
+	// and a flush a batch's trigger starts must keep too.
+	readAfter time.Time
+	drain     *time.Timer
 
 	// queued is the trigger of a flush asked for while another was in
 	// flight, latched so onFlushDone starts it as soon as that flush
@@ -801,22 +805,36 @@ func (b *tableBatcher) requestFlush(ctx context.Context, trigger string, waited 
 // start runs one flush of rows on a goroutine of its own, the table's only
 // one until it reports (flushing).
 func (b *tableBatcher) start(ctx context.Context, rows []parsedMsg, lim Limits, ok bool, started time.Time, trigger string, waited bool) {
-	done, out, deferred := make(chan struct{}), new(flushOutcome), b.deferred
+	done, out := make(chan struct{}), new(flushOutcome)
 	b.flushing, b.outcome, b.adopted = done, out, false
-	// The table's first flush since this process took its unit: another
-	// process may have deferred rows of it meanwhile, so the flush looks.
-	look := false
-	if epoch := b.w.deferredEpoch(b.tenant, b.table); epoch != 0 && epoch != b.epoch {
-		b.epoch, look = epoch, !deferred
-	}
+	d, look := b.deferredNow()
+	d.read = true
 	go func() {
 		defer observability.Crash("ingest_worker", slog.String("tenant", b.tenant.String()), slog.String("table", b.table))
 		if look {
-			deferred = b.w.hasDeferred(ctx, b.tenant, b.table)
+			d.has = b.w.hasDeferred(ctx, b.tenant, b.table)
 		}
-		*out = b.w.flushBatch(ctx, b.tenant, b.table, rows, lim, ok, started, trigger, waited, deferred, true)
+		*out = b.w.flushBatch(ctx, b.tenant, b.table, rows, lim, ok, started, trigger, waited, d)
 		close(done)
 	}()
+}
+
+// deferredNow is what the table's next flush is told of its deferred rows
+// (deferredState), and whether the flush has to look for them first: it is
+// the table's first under this process's present take of its unit
+// (deferredEpoch), so another process may have deferred rows of it since
+// this one last knew. A table whose unit this process does not hold, over
+// shard claims, is taken to have some: its flush reads none, and moves its
+// batch behind whatever the unit's owner has deferred.
+func (b *tableBatcher) deferredNow() (d deferredState, look bool) {
+	d = deferredState{has: b.deferred, after: b.readAfter}
+	switch epoch, claimed := b.w.deferredEpoch(b.tenant, b.table); {
+	case claimed && epoch == 0:
+		d.has = true
+	case epoch != 0 && epoch != b.epoch:
+		b.epoch, look = epoch, !d.has
+	}
+	return d, look
 }
 
 // requestDrain is the drain timer's: a flush of no batch, which only reads
@@ -851,7 +869,11 @@ func (b *tableBatcher) settle() {
 	b.flushing, b.outcome = nil, nil
 	b.deferred, b.adopted = out.deferred || b.adopted, false
 	b.drain.Stop()
+	b.readAfter = time.Time{}
 	if b.deferred {
+		// No flush reads the table's deferred rows before the drain timer
+		// would: a batch's own trigger may fire sooner.
+		b.readAfter = b.w.clock().Add(out.again)
 		b.drain.Reset(out.again)
 	}
 }
@@ -888,7 +910,11 @@ func (b *tableBatcher) drainAndExit(ctx context.Context) {
 		}
 		// A table with deferred rows has its remainder moved behind them, not
 		// written ahead of them, and a stop reads none of them back.
-		b.w.flushBatch(ctx, b.tenant, b.table, b.batch, b.limits, b.ok, b.started, trigger, waited, b.deferred, false)
+		d, look := b.deferredNow()
+		if look {
+			d.has = b.w.hasDeferred(ctx, b.tenant, b.table)
+		}
+		b.w.flushBatch(ctx, b.tenant, b.table, b.batch, b.limits, b.ok, b.started, trigger, waited, d)
 	}
 }
 
@@ -925,6 +951,27 @@ func (w *IngestWorker) tableLoop(ctx context.Context, id tenant.ID, table string
 			b.onFlushDone(ctx)
 		}
 	}
+}
+
+// runsByColumns splits a batch into its runs of adjacent rows that share a
+// column list, in order: one group for a batch whose rows all agree, like
+// groupByColumns, and for one whose list changes and changes back, a group
+// per change, so no row is written ahead of one before it.
+func runsByColumns(msgs []parsedMsg) [][]parsedMsg {
+	var (
+		groups [][]parsedMsg
+		run    []parsedMsg
+	)
+	for _, pm := range msgs {
+		if len(run) > 0 && pm.colSig != run[0].colSig {
+			groups, run = append(groups, run), nil
+		}
+		run = append(run, pm)
+	}
+	if len(run) > 0 {
+		groups = append(groups, run)
+	}
+	return groups
 }
 
 // firstDuplicate returns the first column name that appears twice, if any.
@@ -1015,7 +1062,7 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 	if len(msgs) == 0 {
 		return
 	}
-	w.flushBatch(ctx, msgs[0].tenant, tableName, msgs, lim, ok, started, trigger, waited, false, true)
+	w.flushBatch(ctx, msgs[0].tenant, tableName, msgs, lim, ok, started, trigger, waited, deferredState{read: true})
 }
 
 // flushBatch writes one batch of tenant id's table (writeBatch). The rows it
@@ -1023,11 +1070,12 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 // table's deferred queue, over a queue that has one (deferRows), and otherwise
 // handed back for a delayed redelivery.
 //
-// deferred is a table with rows on the deferred queue already. They were
+// d.has is a table with rows on the deferred queue already. They were
 // accepted before the batch's, so they are read back and written first
 // (readDeferred), and the batch is written only once none is left: a batch
-// that could not wait for that is moved behind them. read false, a stop, reads
-// none back. A flush of no batch only reads them back
+// that could not wait for that is moved behind them. A flush that may not
+// read them (d.read false, a stop; or before d.after) moves its batch behind
+// them at once. A flush of no batch only reads them back
 // (tableBatcher.requestDrain).
 //
 // lim is the batch's tenant's limits as the batcher read them at the batch's
@@ -1041,8 +1089,8 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 // included — may flush concurrently. trigger is what asked for the flush and
 // waited whether its batch waited behind the table's previous flush, counted
 // per table (countFlush).
-func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName string, msgs []parsedMsg, lim Limits, ok bool, started time.Time, trigger string, waited, deferred, read bool) flushOutcome {
-	if len(msgs) == 0 && !deferred {
+func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName string, msgs []parsedMsg, lim Limits, ok bool, started time.Time, trigger string, waited bool, d deferredState) flushOutcome {
+	if len(msgs) == 0 && !d.has {
 		return flushOutcome{}
 	}
 	// Every measurement of the batch is about its tenant, and is labeled
@@ -1052,24 +1100,32 @@ func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName s
 	if len(msgs) > 0 {
 		countFlush(ctx, tableName, trigger, waited)
 	}
-	if deferred {
-		until := w.clock()
-		if read {
+	if d.has {
+		now := w.clock()
+		if wait := d.after.Sub(now); d.read && wait > 0 {
+			w.deferRows(ctx, tableName, msgs, wait, retryDeferred)
+			return flushOutcome{deferred: true, again: wait}
+		}
+		// A read ends in time for the batch to be settled inside its own ack
+		// wait: no fetch once one INSERT of the batch's would no longer fit,
+		// and no INSERT of deferred rows past the batch's deadline.
+		until, limit := now, time.Time{}
+		if d.read {
 			until = until.Add(deferredReadFor)
 			if len(msgs) > 0 {
-				// Leaving the batch the time one INSERT of its own may take.
-				if limit := w.flushDeadline(started).Add(-lim.InsertTimeout); limit.Before(until) {
-					until = limit
+				limit = w.flushDeadline(started)
+				if last := limit.Add(-lim.InsertTimeout); last.Before(until) {
+					until = last
 				}
 			}
 		}
-		state, again, reason := w.readDeferred(ctx, id, tableName, t, until)
+		state, again, reason := w.readDeferred(ctx, id, tableName, t, until, limit)
 		if state != deferredDrained {
 			w.deferRows(ctx, tableName, msgs, again, reason)
 			return flushOutcome{deferred: state != deferredElsewhere, again: again}
 		}
 	}
-	rows, wait, reason := w.writeBatch(ctx, t, tableName, msgs, lim, ok, started, waited)
+	rows, wait, reason := w.writeBatch(ctx, t, tableName, msgs, lim, ok, started, waited, time.Time{}, false)
 	if len(rows) > 0 && w.deferRows(ctx, tableName, rows, wait, reason) {
 		return flushOutcome{deferred: true, again: wait}
 	}
@@ -1104,7 +1160,13 @@ func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName s
 // flush had not written when its batch's ack wait was nearly out are handed
 // back here, at once, and not returned (flushDeadline): they are not
 // waiting for ClickHouse. reason is then retryDeadline, with no row.
-func (w *IngestWorker) writeBatch(ctx context.Context, t chconn.Target, tableName string, msgs []parsedMsg, lim Limits, ok bool, started time.Time, waited bool) (unwritten []parsedMsg, wait time.Duration, reason string) {
+//
+// limit, when set, ends the flush's INSERTs sooner than the batch's own ack
+// wait would. ordered writes the batch's rows in the order given, one INSERT
+// per run of rows with one column list (runsByColumns), where a batch off a
+// delivery unit is grouped by column list whatever the rows' order: the
+// rows read back from the deferred queue are written oldest first.
+func (w *IngestWorker) writeBatch(ctx context.Context, t chconn.Target, tableName string, msgs []parsedMsg, lim Limits, ok bool, started time.Time, waited bool, limit time.Time, ordered bool) (unwritten []parsedMsg, wait time.Duration, reason string) {
 	if len(msgs) == 0 {
 		return nil, 0, ""
 	}
@@ -1142,7 +1204,13 @@ func (w *IngestWorker) writeBatch(ctx context.Context, t chconn.Target, tableNam
 	// cannot share a statement. In steady state a table has exactly one
 	// signature and this is a single group.
 	deadline := w.flushDeadline(started)
+	if !limit.IsZero() && limit.Before(deadline) {
+		deadline = limit
+	}
 	groups := groupByColumns(msgs)
+	if ordered {
+		groups = runsByColumns(msgs)
+	}
 	for i, group := range groups {
 		unsettled, err := w.flushGroup(ctx, tableName, group, lim.InsertTimeout, deadline)
 		if err == nil {

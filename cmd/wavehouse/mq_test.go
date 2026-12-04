@@ -49,6 +49,7 @@ func TestRunMQ_ExitCodes(t *testing.T) {
 		"zero ack pending":  {[]string{"manifests", "--max-ack-pending", "0"}, 2},
 		"bad consumer":      {[]string{"manifests", "--ingest-consumer", "a.b"}, 1},
 		"bad history":       {[]string{"manifests", "--history-stream", "A B"}, 1},
+		"history collides":  {[]string{"manifests", "--history-stream", "WH_DEFERRED"}, 1},
 		"bad js domain":     {[]string{"permissions", "--js-domain", "a.b"}, 1},
 	}
 	for name, tc := range cases {

@@ -132,6 +132,11 @@ func (t NATSTopology) validate() error {
 	if !natsBucketName.MatchString(t.HistoryStream) {
 		return fmt.Errorf("history stream %q must be a name of [a-zA-Z0-9_-]", t.HistoryStream)
 	}
+	// The deferred stream's name is the topology's own, and one name is one
+	// stream.
+	if t.HistoryStream == t.streamName("DEFERRED") {
+		return fmt.Errorf("history stream %q is the deferred stream's name; name the history another", t.HistoryStream)
+	}
 	if !natsBucketName.MatchString(t.coordBucket()) {
 		return fmt.Errorf("coord bucket %q must be a KV bucket name of [a-zA-Z0-9_-]", t.coordBucket())
 	}
