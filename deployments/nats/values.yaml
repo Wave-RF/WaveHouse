@@ -7,8 +7,9 @@
 #              subscribe to the live subject the partitions republish to,
 #              consume, unpin and reset its shard durables, read a stream's
 #              messages without a consumer, create, consume and delete its
-#              own consumers on the history and deferred streams, read and write
-#              the lease keys in the coord bucket, and cannot create, change,
+#              own consumers on the history stream, create, consume and ack its
+#              own consumers on the deferred stream, read and write the lease
+#              keys in the coord bucket, and cannot create, change,
 #              purge or delete a stream or bucket, or create a consumer on an
 #              ingest partition.
 # Passwords come from Secrets through the container env; `<< $VAR >>` is the

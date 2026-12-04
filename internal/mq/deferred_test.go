@@ -368,12 +368,21 @@ func TestDeferredHeld(t *testing.T) {
 		return &jetstream.ConsumerInfo{NumAckPending: pending, TimeStamp: now, Delivered: jetstream.SequenceInfo{Last: last}}
 	}
 	const wait = 65 * time.Second
-	assert.False(t, deferredHeld(info(0, at(time.Second)), wait), "nothing given out")
-	assert.False(t, deferredHeld(info(3, nil), wait), "nothing ever delivered")
-	assert.True(t, deferredHeld(info(3, at(time.Second)), wait), "a row given out a second ago may be a reader's still")
-	assert.True(t, deferredHeld(info(1, at(wait-time.Second)), wait))
-	assert.False(t, deferredHeld(info(3, at(wait)), wait), "every row given out is due again")
-	assert.False(t, deferredHeld(info(3, at(time.Hour)), wait), "a long backoff's own handed-back rows hold nothing")
+	held := func(i *jetstream.ConsumerInfo) bool { return (&deferredRead{}).held(i, wait, now) }
+	assert.False(t, held(info(0, at(time.Second))), "nothing given out")
+	assert.True(t, held(info(3, at(time.Second))), "a row given out a second ago may be a reader's still")
+	assert.True(t, held(info(1, at(wait-time.Second))))
+	assert.False(t, held(info(3, at(wait))), "every row given out is due again")
+	assert.False(t, held(info(3, at(time.Hour))), "a long backoff's own handed-back rows hold nothing")
+
+	// A restarted server knows the rows given out and not when: they are
+	// waited for from when they were first seen, once.
+	r := &deferredRead{}
+	assert.True(t, r.held(info(3, nil), wait, now))
+	assert.True(t, r.held(info(3, nil), wait, now.Add(wait-time.Second)))
+	assert.False(t, r.held(info(3, nil), wait, now.Add(wait)), "due by now, whenever they were given out")
+	assert.True(t, r.held(info(3, nil), wait, now.Add(2*wait)), "rows found so again are waited for afresh")
+	assert.False(t, r.held(info(0, nil), wait, now.Add(2*wait)))
 }
 
 // Naming a deferred write's failure may ask the server about the stream, and
