@@ -383,6 +383,14 @@ func TestDeferredHeld(t *testing.T) {
 	assert.False(t, r.held(info(3, nil), wait, now.Add(wait)), "due by now, whenever they were given out")
 	assert.True(t, r.held(info(3, nil), wait, now.Add(2*wait)), "rows found so again are waited for afresh")
 	assert.False(t, r.held(info(0, nil), wait, now.Add(2*wait)))
+
+	// A sight long after the last is of other rows: the wait starts again,
+	// where an old first sight would let them be read at once.
+	r = &deferredRead{}
+	assert.True(t, r.held(info(3, nil), wait, now))
+	assert.True(t, r.held(info(3, nil), wait, now.Add(3*wait)))
+	assert.True(t, r.held(info(3, nil), wait, now.Add(4*wait-time.Second)), "counted from the new first sight")
+	assert.False(t, r.held(info(3, nil), wait, now.Add(4*wait)))
 }
 
 // Naming a deferred write's failure may ask the server about the stream, and

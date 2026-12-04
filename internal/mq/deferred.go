@@ -362,8 +362,9 @@ type deferredRead struct {
 	// rows is when this process was last given rows of the table.
 	rows time.Time
 	// undated is when it first found rows given out with no time of the
-	// last delivery to go by, zero when it last found none such (held).
-	undated time.Time
+	// last delivery to go by, zero when it last found none such (held),
+	// and undatedSeen when it last found them so.
+	undated, undatedSeen time.Time
 }
 
 // held reports whether a process that is not the consumer's reader of late
@@ -389,10 +390,14 @@ func (r *deferredRead) held(info *jetstream.ConsumerInfo, wait time.Duration, no
 	case last != nil:
 		r.undated = time.Time{}
 		return info.TimeStamp.Sub(*last) < wait
-	case r.undated.IsZero():
-		r.undated = now
+	case r.undated.IsZero() || now.Sub(r.undatedSeen) >= wait:
+		// The first sight of them, or the first in so long that the rows
+		// seen before are not these: a wait in progress looks every few
+		// seconds.
+		r.undated, r.undatedSeen = now, now
 		return true
 	case now.Sub(r.undated) < wait:
+		r.undatedSeen = now
 		return true
 	}
 	r.undated = time.Time{}
