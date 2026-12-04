@@ -309,7 +309,7 @@ func (v *topologyVerifier) add(sev FindingSeverity, object, field, format string
 // server unreachable, a request refused); a missing stream or consumer is a
 // finding. With perms, the publishes the server refused js's connection, it
 // also probes that the connecting user may pull from and unpin every shard
-// durable, read every partition's waiting rows, record on the history, hold
+// durable, read every partition's waiting rows, record on the history, defer
 // a row on the deferred stream and create the consumer it is read back through,
 // and subscribe to the live subject (probePermissions).
 func verifyNATSTopology(ctx context.Context, js jetstream.JetStream, t NATSTopology, perms *natsPermissionWatch) ([]Finding, error) {

@@ -123,9 +123,12 @@ func TestShardClaims_RefusingClickHouseDoesNotStallItsShard(t *testing.T) {
 		rows, limit, up.Table, more, time.Since(began).Round(10*time.Millisecond))
 	assert.True(t, inOrder(log.table(up.Table), 11+more))
 	assert.Empty(t, log.table(down.Table), "the refusing ClickHouse has taken nothing")
-	assert.Equal(t, uint64(rows), deferred(), "every refused row was moved to the deferred stream")
-	_, _, unsettled := unitState(t, srv, unit)
-	assert.Less(t, unsettled, limit, "and none of them holds a place under the shard's max_ack_pending")
+	// The worker may still be moving the last refused batch.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, uint64(rows), deferred(), "every refused row is moved to the deferred stream")
+		_, _, unsettled := unitState(t, srv, unit)
+		assert.Zero(c, unsettled, "and none of them holds a place under the shard's max_ack_pending")
+	}, wait, 50*time.Millisecond)
 
 	refusing.Store(false)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {

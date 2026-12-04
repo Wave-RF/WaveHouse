@@ -230,7 +230,7 @@ func ingestMsgs(t *testing.T, table string, ids ...int) []*testutil.MockMessage 
 // ClickHouse cannot take are moved to the table's deferred queue, in order, and
 // acked off their delivery unit, where a delayed nak would have kept each
 // one's place under the unit's max_ack_pending. Nothing is dead-lettered.
-func TestFlushBatch_AnOutageHoldsTheBatch(t *testing.T) {
+func TestFlushBatch_AnOutageDefersTheBatch(t *testing.T) {
 	t.Parallel()
 	w, h, rt, down, wait := deferringWorker(t)
 	down.Store(true)
@@ -252,7 +252,7 @@ func TestFlushBatch_AnOutageHoldsTheBatch(t *testing.T) {
 
 // A deferred queue that takes only some of the rows: those are acked, and the
 // rest go back to their unit for the backoff, as every row did before.
-func TestFlushBatch_AFullHeldQueueHandsTheRestBack(t *testing.T) { //nolint:paralleltest // captures the default logger
+func TestFlushBatch_AFullDeferredQueueHandsTheRestBack(t *testing.T) { //nolint:paralleltest // captures the default logger
 	logs := logtest.Capture(t, slog.LevelWarn)
 	w, h, _, down, wait := deferringWorker(t)
 	down.Store(true)
@@ -285,7 +285,7 @@ func TestFlushBatch_AFullHeldQueueHandsTheRestBack(t *testing.T) { //nolint:para
 // A table with deferred rows has them written first, a fetch at a time, and its
 // own batch after them, in the order the rows were accepted. Once none is
 // left the table is no longer deferred.
-func TestFlushBatch_ReadsHeldRowsBackAheadOfTheBatch(t *testing.T) {
+func TestFlushBatch_ReadsDeferredRowsBackAheadOfTheBatch(t *testing.T) {
 	t.Parallel()
 	w, h, rt, _, wait := deferringWorker(t)
 	w.consumer.Prefetch = 2
@@ -353,7 +353,7 @@ func TestFlushBatch_NothingIsFetchedWhileThePoolBacksOff(t *testing.T) {
 
 // Deferred rows whose INSERT fails stay deferred, handed back for the backoff,
 // and the flush's own batch is moved behind them.
-func TestFlushBatch_AHeldBatchThatFailsStaysHeld(t *testing.T) {
+func TestFlushBatch_ADeferredBatchThatFailsStaysDeferred(t *testing.T) {
 	t.Parallel()
 	w, h, rt, down, wait := deferringWorker(t)
 	clock := time.Unix(1_000, 0)
@@ -427,7 +427,7 @@ func TestFlushBatch_AStopReadsNothingBack(t *testing.T) {
 // A table whose unit another process holds now: its deferred rows are that
 // process's to read, so this one stops reading them, and moves what it still
 // has of the table behind them.
-func TestFlushBatch_HeldRowsOfAnotherProcessAreLeftAlone(t *testing.T) {
+func TestFlushBatch_DeferredRowsOfAnotherProcessAreLeftAlone(t *testing.T) {
 	t.Parallel()
 	w, h, rt, _, wait := deferringWorker(t)
 	h.seed(t, "events", 1)
@@ -464,7 +464,7 @@ func TestFlushBatch_AFetchThatFailsIsTriedAgain(t *testing.T) { //nolint:paralle
 // A served tenant with no ingest limits adopted cannot have a batch sized or
 // timed, deferred or not: its rows are deferred, and read back once a reload
 // adopts limits.
-func TestFlushBatch_ATenantWithNoLimitsIsHeld(t *testing.T) {
+func TestFlushBatch_ATenantWithNoLimitsIsDeferred(t *testing.T) {
 	t.Parallel()
 	w, h, rt, _, wait := deferringWorker(t)
 	lim, _ := w.limits(tenant.Default)
@@ -491,7 +491,7 @@ func TestFlushBatch_ATenantWithNoLimitsIsHeld(t *testing.T) {
 
 // The deferred rows of a tenant no longer served meet its dead-letter switch,
 // as the rows waiting on its unit do.
-func TestFlushBatch_HeldRowsOfATenantWithNoPoolAreParked(t *testing.T) {
+func TestFlushBatch_DeferredRowsOfATenantWithNoPoolAreParked(t *testing.T) {
 	t.Parallel()
 	w, h, rt, _, wait := deferringWorker(t)
 	h.seed(t, "events", 1)
@@ -510,7 +510,7 @@ func TestFlushBatch_HeldRowsOfATenantWithNoPoolAreParked(t *testing.T) {
 // Over a queue with a deferred side a row that arrives while its pool backs off
 // is batched, not handed back one by one, and so is the row of a served
 // tenant with no limits: the batch's flush defers them in one round trip.
-func TestTableBatcher_Add_BatchesWhatItsFlushWillHold(t *testing.T) {
+func TestTableBatcher_Add_BatchesWhatItsFlushWillDefer(t *testing.T) {
 	t.Parallel()
 	b, w, wait := newTestBatcher(t, okRoundTripper())
 	h := newDeferredQueue()
@@ -545,7 +545,7 @@ func TestTableBatcher_Add_BatchesWhatItsFlushWillHold(t *testing.T) {
 
 // A table's loop reads its deferred rows back with no row of its own arriving:
 // told the table has some (adopt), and again whenever a flush leaves some.
-func TestTableLoop_ReadsAnAdoptedTablesHeldRows(t *testing.T) {
+func TestTableLoop_ReadsAnAdoptedTablesDeferredRows(t *testing.T) {
 	t.Parallel()
 	w, h, rt, _, wait := deferringWorker(t)
 	w.limits = limitsOf(Limits{MaxBatchBytes: 1 << 20, MaxBatchWait: time.Hour, RetryBackoffMax: testCap})
@@ -585,7 +585,7 @@ func TestTableBatcher_AnAdoptDuringAFlushIsKept(t *testing.T) {
 // A worker lists the tables with deferred rows when it starts, so a table
 // deferred by a process that is gone is written with no new row of its own to
 // say it is there.
-func TestIngestWorker_WritesTheHeldRowsItFinds(t *testing.T) {
+func TestIngestWorker_WritesTheDeferredRowsItFinds(t *testing.T) {
 	t.Parallel()
 	var inserts atomic.Int32
 	ch := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { inserts.Add(1) }))
@@ -637,7 +637,7 @@ func (unitDeferred) DeferredUnit(table mq.Topic) string { return table.Table }
 // holds the table's unit, and by no other: each process lists and fetches
 // only its own units' tables, while any of them may defer a row. A queue
 // with no deferred side stays one under claims.
-func TestClaims_HeldRowsAreTheirUnitsOwners(t *testing.T) {
+func TestClaims_DeferredRowsAreTheirUnitsOwners(t *testing.T) {
 	t.Parallel()
 	f, c := newFakeShards(4), coord.NewLocal()
 	h := newDeferredQueue()

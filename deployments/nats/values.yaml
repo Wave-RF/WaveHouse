@@ -22,8 +22,8 @@
 # --js-domain <D> when mq.nats.js_domain is set). A test keeps them in step
 # with WaveHouse, and the conformance tests connect with them verbatim.
 # WaveHouse refuses to boot when they do not let it pull every shard's
-# durable, read every partition's waiting rows, record on the history, hold a
-# row on the deferred stream and read it back, or subscribe to the live subject.
+# durable, read every partition's waiting rows, record on the history, defer a
+# row to the deferred stream and read it back, or subscribe to the live subject.
 #
 # The reads without a consumer ($JS.API.DIRECT.GET.* and
 # $JS.API.STREAM.MSG.GET.*, which an SSE replay reads a partition's waiting

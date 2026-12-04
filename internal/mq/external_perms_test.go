@@ -87,7 +87,7 @@ func TestNewNATS_RefusesPermissionsAnEarlierReleaseGenerated(t *testing.T) {
 }
 
 // Boot refuses permissions generated before the deferred stream (#702), which
-// let the wavehouse user neither hold a row nor create the consumer it is
+// let the wavehouse user neither defer a row nor create the consumer it is
 // read back through. Without the check the broker boots, and the rows of a
 // table whose ClickHouse refuses them stay on its shard as they did before.
 func TestNewNATS_RefusesPermissionsWithoutTheHeldStream(t *testing.T) {

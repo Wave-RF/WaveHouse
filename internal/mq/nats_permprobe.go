@@ -160,7 +160,7 @@ const natsProbeToken = "$probe"
 
 // probePermissions adds a required finding for each thing the connecting user
 // may not do that WaveHouse does: pull from or unpin a shard durable, read a
-// partition's waiting rows, record a row on the history, hold a row on the
+// partition's waiting rows, record a row on the history, defer a row to the
 // deferred stream or create the consumer it is read back through, or subscribe
 // to the live subject. A user's permissions name every shard's durable, so a
 // set generated for fewer shards than the topology has leaves the others' rows

@@ -90,7 +90,7 @@ func cutUnit(unit string) (stream, durable string, ok bool) {
 // handed back with a delay keeps counting. It is read back in the order it
 // was accepted, with the time its partition accepted it, and once every row
 // of the table is written the table's consumer is gone.
-func TestExternalNATS_HeldRowsLeaveTheirShard(t *testing.T) {
+func TestExternalNATS_DeferredRowsLeaveTheirShard(t *testing.T) {
 	t.Parallel()
 	f := shippedFixture(t)
 	e := f.broker(t, nil)
@@ -267,7 +267,7 @@ func TestExternalNATS_DeferringARedeliveryStoresOnce(t *testing.T) {
 // A table at its share of the deferred stream is refused, as ErrQueueFull, with
 // the rows stored before it counted: the caller acks those and leaves the
 // rest on their shard.
-func TestExternalNATS_HoldStopsAtAFullTable(t *testing.T) {
+func TestExternalNATS_DeferStopsAtAFullTable(t *testing.T) {
 	t.Parallel()
 	f := newNATSFixture(t)
 	tp := shippedTopology(t)
@@ -326,7 +326,7 @@ func TestExternalNATS_FetchDeferredRemakesAConsumerThatIsGone(t *testing.T) {
 // unwritten, like one waiting on its partition, and a replay since a time
 // sends it by the time its partition accepted it, not the later time it was
 // deferred.
-func TestExternalNATS_ReplayReadsHeldRows(t *testing.T) {
+func TestExternalNATS_ReplayReadsDeferredRows(t *testing.T) {
 	t.Parallel()
 	f := shippedFixture(t)
 	e := f.broker(t, nil)
