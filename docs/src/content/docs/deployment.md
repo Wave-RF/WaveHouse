@@ -358,7 +358,7 @@ Size the orchestrator's kill grace at `server.shutdown_timeout` plus 8s: at the 
 
 ## External NATS
 
-With `mq.backend: nats`, WaveHouse's message queue is a NATS JetStream cluster you run, shared by every WaveHouse process that points at it. This is what makes more than one replica, or a [split by role](#one-deployment-per-role), possible. **WaveHouse never creates, changes, purges or deletes a stream, a durable consumer or a KV bucket there.** You create them, WaveHouse checks them at boot, and it refuses to start until they are right. The only objects WaveHouse creates are consumers that the server removes on its own when they are idle: short-lived ones on the history stream, for SSE replays, and one per table on the deferred stream, while that table has rows there.
+With `mq.backend: nats`, WaveHouse's message queue is a NATS JetStream cluster you run, shared by every WaveHouse process that points at it. This is what makes more than one replica, or a [split by role](#one-deployment-per-role), possible. **WaveHouse never creates, changes, purges or deletes a stream, a shard durable or a KV bucket there.** You create them, WaveHouse checks them at boot, and it refuses to start until they are right. The only objects WaveHouse creates are consumers that the server removes on its own when they are idle: short-lived ones on the history stream, for SSE replays, and one per table on the deferred stream, while that table has rows there.
 
 ### What WaveHouse needs
 

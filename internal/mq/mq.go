@@ -342,9 +342,11 @@ type Deferrer interface {
 	// FetchDeferred returns up to limit of the messages deferred for table
 	// (its Tenant and Table; every scope), oldest first, without waiting for
 	// any. Each is settled like a Consumer's: an ack takes it off the deferred
-	// queue, a nak leaves it there to be fetched again, no sooner than its
-	// delay. With none to return, drained reports whether the table has none
-	// deferred at all, fetched and unsettled ones included.
+	// queue, and a nak leaves it there to be fetched again, ahead of the
+	// table's messages not fetched yet, or, with a delay, no sooner than
+	// that and behind whatever is fetched meanwhile. With none to return,
+	// drained reports whether the table has none deferred at all, fetched
+	// and unsettled ones included.
 	FetchDeferred(ctx context.Context, table Topic, limit int) (msgs []*Message, drained bool, err error)
 	// DeferredTables lists every table with messages on the deferred queue,
 	// each as a Topic of no scope.

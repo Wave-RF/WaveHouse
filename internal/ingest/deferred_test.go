@@ -380,6 +380,33 @@ func TestFlushBatch_AHeldBatchThatFailsStaysHeld(t *testing.T) {
 	assert.Equal(t, []int{1, 2, 3}, insertedIDs(rt)[len(insertedIDs(rt))-1])
 }
 
+// Deferred rows whose INSERT failed are handed back with no delay, so the
+// next read fetches them first, however soon the backoff lets it through:
+// with a delay of their own they would still be away when a read that came
+// before it ended fetched the rows behind them, and wrote those first.
+func TestFlushBatch_AFailedReadIsReadAgainFromItsOldestRow(t *testing.T) {
+	t.Parallel()
+	w, h, rt, down, wait := deferringWorker(t)
+	w.consumer.Prefetch = 2
+	clock := time.Unix(1_000, 0)
+	w.now = func() time.Time { return clock }
+	h.seed(t, "events", 1, 2, 3, 4, 5)
+	down.Store(true)
+
+	require.True(t, flushDeferred(w, "events", nil, true, true).deferred)
+	wait()
+	require.Equal(t, [][]int{{1, 2}}, insertedIDs(rt), "the first fetch, refused")
+
+	// The window ends and ClickHouse is back. Nothing made the handed-back
+	// rows due: they were never away.
+	clock = clock.Add(testCap)
+	down.Store(false)
+	out := flushDeferred(w, "events", nil, true, true)
+	wait()
+	assert.False(t, out.deferred)
+	assert.Equal(t, [][]int{{1, 2}, {1, 2}, {3, 4}, {5}}, insertedIDs(rt))
+}
+
 // A stop reads no deferred row back: the table's remainder is moved behind
 // them, so the next owner writes the table in order.
 func TestFlushBatch_AStopReadsNothingBack(t *testing.T) {

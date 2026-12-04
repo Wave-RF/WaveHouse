@@ -204,6 +204,41 @@ func TestExternalNATS_DeferredTablesAreReadApart(t *testing.T) {
 	assert.Equal(t, uint64(2), f.streamMsgs(t, "WH_DEFERRED"))
 }
 
+// A deferred row fetched and handed back with no delay is the next one
+// fetched, ahead of the table's rows not fetched yet: a table whose write
+// failed is read again from its oldest row, whenever that is.
+func TestExternalNATS_ADeferredRowHandedBackIsFetchedFirst(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	table := Topic{Tenant: "acme", Table: "order"}
+	for _, d := range []string{"a", "b", "c", "d"} {
+		require.NoError(t, e.Publish(t.Context(), table, []byte(d)))
+	}
+	msgs := delivered(t, e, 4)
+	stored, err := e.Defer(t.Context(), msgs)
+	require.NoError(t, err)
+	require.Equal(t, 4, stored)
+	ackAll(t, msgs)
+
+	first, _, err := e.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "b"}, dataOf(first))
+	for _, m := range first {
+		require.NoError(t, m.Nak())
+	}
+	// A nak is not awaited. The worker's next read of the table is a backoff
+	// away, at least half a second, which is what this waits.
+	time.Sleep(500 * time.Millisecond)
+	again, _, err := e.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "b"}, dataOf(again), "the rows handed back, not the ones behind them")
+	ackAll(t, again)
+	rest, _, err := e.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c", "d"}, dataOf(rest))
+}
+
 // A row deferred again before its ack landed, as its redelivery from the shard
 // would be, is stored once.
 func TestExternalNATS_DeferringARedeliveryStoresOnce(t *testing.T) {

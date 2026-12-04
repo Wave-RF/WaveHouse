@@ -83,12 +83,11 @@ const (
 
 // readDeferred writes the rows on tenant id's table's deferred queue, oldest
 // first, a fetch at a time, until none is left, until ends the read, or a
-// batch cannot be written: then the rows not written stay deferred, handed
-// back for the wait the failure asks for, and again and reason are that wait
-// and its retry reason. Nothing is fetched while the table's ClickHouse is
-// backing off, so a table that stays refused costs the broker nothing until
-// its backoff lets a probe through, and that probe is a fetch of deferred
-// rows.
+// batch cannot be written: then the rows not written stay deferred
+// (keepDeferred), and again and reason are the wait the failure asks for and
+// its retry reason. Nothing is fetched while the table's ClickHouse is backing
+// off, so a table that stays refused costs the broker nothing until its
+// backoff lets a probe through, and that probe is a fetch of deferred rows.
 func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName string, t chconn.Target, until time.Time) (state int, again time.Duration, reason string) {
 	table := mq.Topic{Tenant: id, Table: tableName}
 	var settleBy time.Time
@@ -138,10 +137,31 @@ func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName
 			}
 		}
 		if rows, wait, reason := w.writeBatch(ctx, t, tableName, batch, lim, ok, started, false); len(rows) > 0 {
-			w.retryLater(ctx, tableName, rows, wait, reason)
+			w.keepDeferred(ctx, tableName, rows, reason)
 			return deferredWaiting, wait, reason
 		}
 	}
+}
+
+// keepDeferred hands rows read from the deferred queue, and not written, back
+// to it, with no delay: the queue then returns them ahead of the table's
+// rows it has not handed out yet, so whenever the table is next read, its
+// oldest rows come first. The backoff decides when that is (readDeferred),
+// where a delay on the rows themselves would let a read that came sooner
+// fetch the newer rows first and write the table out of order. The nak is
+// not awaited: the backoff's wait, half a second at least, is what lets it
+// land before the next fetch. reason labels the retry counter, as in
+// retryLater.
+func (w *IngestWorker) keepDeferred(ctx context.Context, tableName string, msgs []parsedMsg, reason string) {
+	for _, pm := range msgs {
+		if err := pm.msg.Nak(); err != nil {
+			slog.ErrorContext(ctx, "nak of a deferred row failed; it is fetched again after the ack wait instead", "tenant", pm.tenant, "table", tableName, "error", err)
+		}
+	}
+	retryCounter.Add(ctx, int64(len(msgs)), observability.MetricAttrs(ctx,
+		attribute.String("table", tableName),
+		attribute.String("reason", reason),
+	))
 }
 
 // errDeferredElsewhere is FetchDeferred's answer for a table whose unit this

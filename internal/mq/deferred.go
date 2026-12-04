@@ -43,9 +43,8 @@ const (
 	// by the next fetch, with every row of the table to deliver.
 	deferredInactiveThreshold = 2 * time.Hour
 	// deferredMaxAckPending caps the rows of one table fetched and not yet
-	// settled. Its reader fetches a batch, writes it and settles it before
-	// the next, so only a table whose batches keep being handed back reaches
-	// it, and then stops being fetched ahead of the rows waiting to return.
+	// settled. Its reader fetches a batch and settles it, written or handed
+	// back, before the next, so it is a backstop no reader reaches.
 	deferredMaxAckPending = 10_000
 	// deferredWindow is how many rows of one Defer are in flight at once.
 	deferredWindow = 256
