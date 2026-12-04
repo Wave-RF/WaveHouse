@@ -37,6 +37,9 @@ type deferredQueue struct {
 	// deferErr fails every Defer, fetchErr every FetchDeferred.
 	deferErr, fetchErr error
 	fetches            int
+	// looks counts the HasDeferred calls, which lookErr fails.
+	looks   int
+	lookErr error
 }
 
 type deferredRow struct {
@@ -132,6 +135,19 @@ func (h *deferredQueue) DeferredTables(context.Context) ([]mq.Topic, error) {
 }
 
 func (h *deferredQueue) DeferredUnit(mq.Topic) string { return "" }
+
+func (h *deferredQueue) HasDeferred(_ context.Context, table mq.Topic) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.looks++
+	return len(h.rows[table]) > 0, h.lookErr
+}
+
+func (h *deferredQueue) looked() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.looks
+}
 
 // deferred is the ids of the rows deferred for the default tenant's table, in
 // order.
@@ -405,6 +421,45 @@ func TestFlushBatch_AFailedReadIsReadAgainFromItsOldestRow(t *testing.T) {
 	wait()
 	assert.False(t, out.deferred)
 	assert.Equal(t, [][]int{{1, 2}, {1, 2}, {3, 4}, {5}}, insertedIDs(rt))
+}
+
+// A table's first flush looks for rows deferred before this process had the
+// table (by a process that is gone, or before a restart), and writes them
+// ahead of its own batch: the worker's listing may not have run yet. It
+// looks once, not at every flush.
+func TestTableBatcher_TheFirstFlushLooksForDeferredRows(t *testing.T) {
+	t.Parallel()
+	rt := okRoundTripper()
+	b, w, wait := newTestBatcher(t, rt)
+	h := newDeferredQueue()
+	w.deferrer = h
+	h.seed(t, "events", 1, 2)
+
+	flushOne := func(id int) {
+		b.add(context.Background(), parseAll(t, w, newIngestMsg(t, "events", "", map[string]any{"id": id}))[0])
+		b.requestFlush(context.Background(), triggerTimer, false)
+		<-b.flushing
+		b.onFlushDone(context.Background())
+		wait()
+	}
+	flushOne(3)
+	assert.Equal(t, [][]int{{1, 2}, {3}}, insertedIDs(rt), "the rows deferred before, then the batch")
+	assert.False(t, b.deferred)
+	flushOne(4)
+	assert.Equal(t, 1, h.looked(), "one look a table, not one a flush")
+
+	// A queue that cannot say is taken to have some, and the read finds out.
+	other, w2, wait2 := newTestBatcher(t, okRoundTripper())
+	h2 := newDeferredQueue()
+	h2.lookErr = errors.New("no answer")
+	w2.deferrer = h2
+	other.add(context.Background(), parseAll(t, w2, newIngestMsg(t, "events", "", map[string]any{"id": 1}))[0])
+	other.requestFlush(context.Background(), triggerTimer, false)
+	<-other.flushing
+	other.onFlushDone(context.Background())
+	wait2()
+	assert.Equal(t, 1, h2.fetched(), "the flush read the table's deferred rows to find out")
+	assert.False(t, other.deferred)
 }
 
 // A stop reads no deferred row back: the table's remainder is moved behind
@@ -686,6 +741,12 @@ func TestClaims_DeferredRowsAreTheirUnitsOwners(t *testing.T) {
 	_, _, err = a.FetchDeferred(t.Context(), theirs, 10)
 	require.ErrorIs(t, err, errDeferredElsewhere)
 	assert.Equal(t, bs[0], a.DeferredUnit(theirs))
+	epoch := a.(interface{ DeferredEpoch(mq.Topic) uint64 }).DeferredEpoch
+	assert.NotZero(t, epoch(mine), "a table of a unit this process took has a take to look for deferred rows under")
+	assert.Zero(t, epoch(theirs), "one of another process's unit has none")
+	has, err := a.HasDeferred(t.Context(), theirs)
+	require.NoError(t, err)
+	assert.True(t, has)
 	stored, err := a.Defer(t.Context(), []*mq.Message{newIngestMsg(t, bs[0], "", map[string]any{"id": 2}).Message()})
 	require.NoError(t, err)
 	assert.Equal(t, 1, stored, "a row of a unit handed on is still deferred, for its owner")

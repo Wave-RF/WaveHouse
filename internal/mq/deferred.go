@@ -245,6 +245,32 @@ func (e *ExternalNATS) dropDeferredConsumer(key string, c jetstream.Consumer) {
 	_ = e.js.DeleteConsumer(ctx, e.deferred, deferredConsumerName(key))
 }
 
+// HasDeferred implements Deferrer: whether the stream holds a row on either
+// of the table's subjects, by two reads of its state that create nothing.
+func (e *ExternalNATS) HasDeferred(ctx context.Context, table Topic) (bool, error) {
+	key, err := tableKey(table)
+	if err != nil {
+		return false, err
+	}
+	s, err := e.js.Stream(ctx, e.deferred)
+	if err != nil {
+		return false, fmt.Errorf("deferred stream %s: %w", e.deferred, e.apiError(err))
+	}
+	if s.CachedInfo().State.Msgs == 0 {
+		return false, nil
+	}
+	for _, filter := range natsDeferredFilters(e.topo.Prefix, key) {
+		info, err := s.Info(ctx, jetstream.WithSubjectFilter(filter))
+		if err != nil {
+			return false, fmt.Errorf("deferred stream %s: %w", e.deferred, e.apiError(err))
+		}
+		if len(info.State.Subjects) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // DeferredTables implements Deferrer: the tables of the subjects the deferred
 // stream has rows on, by one read of the stream's state.
 func (e *ExternalNATS) DeferredTables(ctx context.Context) ([]Topic, error) {

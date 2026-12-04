@@ -166,23 +166,22 @@ type claimingQueue struct {
 	c   coord.Coordinator
 	obs coord.Observer
 	cfg ClaimConfig
-	// loop is the claims of the consumer last started, for owns.
+	// loop is the claims of the consumer last started, for taken.
 	loop atomic.Pointer[claimLoop]
 }
 
-// owns reports whether this process held unit as of the claims' last tick.
-// A unit it is handing on is no longer its own.
-func (q *claimingQueue) owns(unit string) bool {
+// taken is the take of unit this process holds it by, numbered from 1 and
+// new each time it takes the unit, and 0 for a unit it does not hold: one it
+// never took, or is handing on. It is set before the unit delivers its first
+// row here.
+func (q *claimingQueue) taken(unit string) uint64 {
 	l := q.loop.Load()
 	if l == nil {
-		return false
+		return 0
 	}
-	units := l.ownedUnits.Load()
-	if units == nil {
-		return false
-	}
-	_, ok := slices.BinarySearch(*units, unit)
-	return ok
+	n, _ := l.taken.Load(unit)
+	take, _ := n.(uint64)
+	return take
 }
 
 // deferringClaims is a claimingQueue over a queue that can defer rows
@@ -202,7 +201,7 @@ func (q *deferringClaims) Defer(ctx context.Context, msgs []*mq.Message) (int, e
 // FetchDeferred is errDeferredElsewhere for a table whose unit this process
 // does not hold.
 func (q *deferringClaims) FetchDeferred(ctx context.Context, table mq.Topic, limit int) ([]*mq.Message, bool, error) {
-	if !q.owns(q.h.DeferredUnit(table)) {
+	if q.taken(q.h.DeferredUnit(table)) == 0 {
 		return nil, false, errDeferredElsewhere
 	}
 	return q.h.FetchDeferred(ctx, table, limit)
@@ -212,10 +211,21 @@ func (q *deferringClaims) FetchDeferred(ctx context.Context, table mq.Topic, lim
 // process holds.
 func (q *deferringClaims) DeferredTables(ctx context.Context) ([]mq.Topic, error) {
 	tables, err := q.h.DeferredTables(ctx)
-	return slices.DeleteFunc(tables, func(t mq.Topic) bool { return !q.owns(q.h.DeferredUnit(t)) }), err
+	return slices.DeleteFunc(tables, func(t mq.Topic) bool { return q.taken(q.h.DeferredUnit(t)) == 0 }), err
 }
 
 func (q *deferringClaims) DeferredUnit(table mq.Topic) string { return q.h.DeferredUnit(table) }
+
+func (q *deferringClaims) HasDeferred(ctx context.Context, table mq.Topic) (bool, error) {
+	return q.h.HasDeferred(ctx, table)
+}
+
+// DeferredEpoch is the take this process holds table's unit by (taken): a
+// table whose unit was taken again since its batcher last looked may have
+// rows another process deferred meanwhile.
+func (q *deferringClaims) DeferredEpoch(table mq.Topic) uint64 {
+	return q.taken(q.h.DeferredUnit(table))
+}
 
 // CreateConsumer checks every configured unit's durable now, as a consumer
 // of all of them would, so a missing one still refuses boot; units are bound
@@ -312,6 +322,11 @@ type claimLoop struct {
 	// when.
 	unbound     map[string]time.Time
 	lastUnowned time.Time
+
+	// taken is each unit held, by the number of its take (claimingQueue.taken),
+	// read off the run goroutine; takes numbers them.
+	taken sync.Map // string → uint64
+	takes atomic.Uint64
 
 	mu        sync.Mutex
 	releasing map[string]*claim
@@ -508,6 +523,7 @@ func (l *claimLoop) giveUp(targets map[string]bool) {
 		}
 		cl := l.owned[u]
 		delete(l.owned, u)
+		l.taken.Delete(u)
 		l.mu.Lock()
 		l.releasing[u] = cl
 		l.mu.Unlock()
@@ -610,6 +626,7 @@ func (l *claimLoop) open(u string, count int) error {
 	if share > 0 {
 		share = max(1, share/max(1, count))
 	}
+	l.taken.Store(u, l.takes.Add(1))
 	stop, failed, err := cons.Consume(func(m *mq.Message) {
 		cl.inflight.Add(1)
 		l.held.Add(1)
@@ -625,6 +642,7 @@ func (l *claimLoop) open(u string, count int) error {
 		l.handler(m)
 	}, share)
 	if err != nil {
+		l.taken.Delete(u)
 		return err
 	}
 	cl.stopFn = stop
@@ -784,6 +802,7 @@ func (l *claimLoop) stop() {
 		}
 		releases.Wait()
 		clear(l.owned)
+		l.taken.Clear()
 		l.snapshotOwned()
 		if l.member != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), releaseWait)

@@ -673,7 +673,10 @@ type tableBatcher struct {
 	// batch asks for one. adopted is an adopt that arrived while a flush was
 	// in flight, which that flush's outcome must not undo.
 	deferred, adopted bool
-	drain             *time.Timer
+	// epoch is the take of the table's unit (deferredEpoch) the table's
+	// deferred rows were last looked for under, 0 for never.
+	epoch uint64
+	drain *time.Timer
 
 	// queued is the trigger of a flush asked for while another was in
 	// flight, latched so onFlushDone starts it as soon as that flush
@@ -800,8 +803,17 @@ func (b *tableBatcher) requestFlush(ctx context.Context, trigger string, waited 
 func (b *tableBatcher) start(ctx context.Context, rows []parsedMsg, lim Limits, ok bool, started time.Time, trigger string, waited bool) {
 	done, out, deferred := make(chan struct{}), new(flushOutcome), b.deferred
 	b.flushing, b.outcome, b.adopted = done, out, false
+	// The table's first flush since this process took its unit: another
+	// process may have deferred rows of it meanwhile, so the flush looks.
+	look := false
+	if epoch := b.w.deferredEpoch(b.tenant, b.table); epoch != 0 && epoch != b.epoch {
+		b.epoch, look = epoch, !deferred
+	}
 	go func() {
 		defer observability.Crash("ingest_worker", slog.String("tenant", b.tenant.String()), slog.String("table", b.table))
+		if look {
+			deferred = b.w.hasDeferred(ctx, b.tenant, b.table)
+		}
 		*out = b.w.flushBatch(ctx, b.tenant, b.table, rows, lim, ok, started, trigger, waited, deferred, true)
 		close(done)
 	}()

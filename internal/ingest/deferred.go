@@ -164,6 +164,35 @@ func (w *IngestWorker) keepDeferred(ctx context.Context, tableName string, msgs 
 	))
 }
 
+// deferredEpoch numbers this process's hold on tenant id's table's delivery
+// unit: over shard claims, the take of the unit (0 while this process does
+// not hold it), and 1 over any other queue that defers, whose rows this
+// process receives for as long as it runs. A table's batcher looks for
+// deferred rows once per epoch (hasDeferred), before its first flush under
+// it: rows a process that held the unit before deferred, which the scan has
+// not listed yet, would otherwise be written after the batch's.
+func (w *IngestWorker) deferredEpoch(id tenant.ID, tableName string) uint64 {
+	if w.deferrer == nil {
+		return 0
+	}
+	if e, ok := w.deferrer.(interface{ DeferredEpoch(mq.Topic) uint64 }); ok {
+		return e.DeferredEpoch(mq.Topic{Tenant: id, Table: tableName})
+	}
+	return 1
+}
+
+// hasDeferred reports whether tenant id's table has rows on the deferred
+// queue. A queue that cannot say is taken to have some: the flush then reads
+// the table's deferred rows, and learns it from that.
+func (w *IngestWorker) hasDeferred(ctx context.Context, id tenant.ID, tableName string) bool {
+	has, err := w.deferrer.HasDeferred(ctx, mq.Topic{Tenant: id, Table: tableName})
+	if err != nil {
+		w.warnDeferred(ctx, "a table's deferred rows could not be looked for; its flush reads them instead", id, tableName, err)
+		return true
+	}
+	return has
+}
+
 // errDeferredElsewhere is FetchDeferred's answer for a table whose unit this
 // process does not hold (shard claims): its deferred rows are the unit's
 // owner's to read.

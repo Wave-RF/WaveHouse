@@ -348,6 +348,9 @@ type Deferrer interface {
 	// drained reports whether the table has none deferred at all, fetched
 	// and unsettled ones included.
 	FetchDeferred(ctx context.Context, table Topic, limit int) (msgs []*Message, drained bool, err error)
+	// HasDeferred reports whether table has any message on the deferred
+	// queue, fetched or not, without fetching one.
+	HasDeferred(ctx context.Context, table Topic) (bool, error)
 	// DeferredTables lists every table with messages on the deferred queue,
 	// each as a Topic of no scope.
 	DeferredTables(ctx context.Context) ([]Topic, error)
@@ -506,7 +509,9 @@ type Replayer interface {
 	// queue accepted at or after since and the broker still holds: the ones
 	// already written that the history keeps (Recorder), in the order they
 	// were written, then the ones still waiting in the queue to be written,
-	// whatever their age, in the order they were accepted. An event written
+	// whatever their age, in the order they were accepted, but for the ones
+	// a Deferrer holds deferred, which come after the rest though they were
+	// accepted before them. An event written
 	// while the replay runs may be sent twice; none the broker holds until
 	// the replay ends is left out. It ends when send returns false or
 	// everything stored when it began has been sent: what is accepted

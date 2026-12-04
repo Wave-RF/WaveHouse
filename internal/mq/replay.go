@@ -75,8 +75,8 @@ type replayQueue struct {
 
 // replay sends the topic's events accepted at or after since: the written
 // ones the history holds, in the order they were written, then the ones
-// waiting on the queue, in the order they were accepted, then the ones written
-// meanwhile. It ends when send returns false or everything stored when it
+// waiting on the queue, in the order they were accepted, a moved queue's
+// after the others', then the ones written meanwhile. It ends when send returns false or everything stored when it
 // began has been sent. A queue that cannot be read does not cost the history:
 // the written events and the other queues' are still sent, and the error says
 // whose waiting events were not.
