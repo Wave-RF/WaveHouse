@@ -66,7 +66,9 @@ func newHistoryWriter(nc *nats.Conn, domain string, timeout time.Duration) (hist
 // a window at a time, with the time the queue accepted it; a message
 // subjectOf has no subject for is skipped (its tenant keeps no history). It
 // returns once every row is stored, refused, or timed out, which is within
-// the writer's timeout of the call; the error counts the rows not stored.
+// the writer's timeout of the call; the error counts the rows not known to
+// be stored, which is every row of the call, an upper bound, when it is cut
+// off with a publish still held (below).
 // The whole call is one mq.publish span of kind history, and none when there
 // is no row to record.
 //
@@ -120,7 +122,8 @@ func (h historyWriter) record(ctx context.Context, msgs []*Message, subjectOf fu
 		failed, first = o.failed, o.first
 	case <-hardCtx.Done():
 		// Still inside a publish: nothing says which rows were stored, so
-		// none is reported as recorded.
+		// none is reported as recorded. An upper bound: the rows of a window
+		// that was answered before this one are in the history.
 		failed, first = total, fmt.Errorf("the history write did not return: %w", hardCtx.Err())
 	}
 	switch {

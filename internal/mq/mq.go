@@ -444,11 +444,13 @@ type Recorder interface {
 	// history keeps it. It acks nothing.
 	//
 	// Best effort, and bounded: the error counts the messages it could not
-	// store in the time it allows itself, and the caller acks them all the
-	// same — a written row left unacked is written again when the queue
-	// redelivers it. Such a row is missing from replays from then on. How
-	// long the history keeps a row, counted from its Record, is the tenant's
-	// replay window (Broker.SetReplayWindow), or the broker operator's.
+	// store in the time it allows itself (at most that many: a call cut off
+	// mid-write counts every message, stored or not), and the caller acks
+	// them all the same — a written row left unacked is written again when
+	// the queue redelivers it. A row it did not store is missing from
+	// replays from then on. How long the history keeps a row, counted from
+	// its Record, is the tenant's replay window (Broker.SetReplayWindow), or
+	// the broker operator's.
 	Record(ctx context.Context, msgs []*Message) error
 }
 
