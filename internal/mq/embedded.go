@@ -232,7 +232,7 @@ func NewEmbedded(storeDir string) (*EmbeddedNATS, error) {
 		return nil, fmt.Errorf("jetstream new: %w", err)
 	}
 
-	hist, err := newHistoryWriter(nc, "", recordTimeout)
+	hist, err := newHistoryWriter(nc, "", RecordTimeout)
 	if err != nil {
 		nc.Close()
 		ns.Shutdown()
@@ -1210,7 +1210,7 @@ func (e *EmbeddedNATS) ReplaySince(ctx context.Context, topic Topic, since time.
 
 // Record stores each written row on its tenant's history stream, under its
 // topic and with the time the ingest stream accepted it, in order, within
-// recordTimeout for the batch. A row of a tenant whose replay window is 0, or
+// RecordTimeout for the batch. A row of a tenant whose replay window is 0, or
 // was never set, is not recorded: the tenant keeps no history. A history
 // stream that is missing costs its rows their replay, and the error says how
 // many.

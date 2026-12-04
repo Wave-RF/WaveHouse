@@ -3083,17 +3083,19 @@ func TestIngestWorker_StopNaksWhatArrivesAfterItStopsReading(t *testing.T) {
 }
 
 // The flush stops writing a margin ahead of its batch's ack wait: a tenth of
-// the ack wait, and never more than five seconds.
+// the ack wait, never more than five seconds, plus the five seconds the
+// history write between a batch's INSERT and its acks may take.
 func TestFlushDeadline(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct{ ackWait, margin time.Duration }{
-		{60 * time.Second, 5 * time.Second},
-		{50 * time.Second, 5 * time.Second},
-		{10 * time.Second, time.Second},
-		{2 * time.Second, 200 * time.Millisecond},
-		{10 * time.Minute, 5 * time.Second},
+		{60 * time.Second, 10 * time.Second},
+		{50 * time.Second, 10 * time.Second},
+		{10 * time.Second, 6 * time.Second},
+		{2 * time.Second, 5200 * time.Millisecond},
+		{10 * time.Minute, 10 * time.Second},
 	} {
 		assert.Equal(t, tt.margin, FlushMargin(tt.ackWait), "ack wait %s", tt.ackWait)
+		assert.Equal(t, min(tt.ackWait/10, 5*time.Second), tt.margin-mq.RecordTimeout, "ack wait %s", tt.ackWait)
 		w := &IngestWorker{consumer: ConsumerSettings{AckWait: tt.ackWait}}
 		started := time.Unix(1_000, 0)
 		assert.Equal(t, started.Add(tt.ackWait-tt.margin), w.flushDeadline(started), "ack wait %s", tt.ackWait)
@@ -3101,8 +3103,8 @@ func TestFlushDeadline(t *testing.T) {
 }
 
 // deadlineWorker is a test worker on a clock the test moves, with a 30s
-// insert timeout against the default 60s ack wait: a batch's flush stops
-// writing 55s after its first row.
+// insert timeout against a 65s ack wait: a batch's flush stops writing 55s
+// after its first row, the margin being 10s.
 func deadlineWorker(t *testing.T, rt http.RoundTripper) (w *IngestWorker, pub *testutil.MockPublisher, lim Limits, clock *time.Time, wait func()) {
 	t.Helper()
 	w, pub, _, wait = newTestWorker(rt)
@@ -3110,6 +3112,7 @@ func deadlineWorker(t *testing.T, rt http.RoundTripper) (w *IngestWorker, pub *t
 	w.now = func() time.Time { return now }
 	lim = Limits{InsertTimeout: 30 * time.Second, RetryBackoffMax: testCap}
 	w.limits = limitsOf(lim)
+	w.consumer.AckWait = 65 * time.Second
 	require.Equal(t, 55*time.Second, w.flushDeadline(now).Sub(now))
 	return w, pub, lim, &now, wait
 }

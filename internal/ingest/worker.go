@@ -515,14 +515,18 @@ func nakAbandoned(m *mq.Message) {
 	}
 }
 
-// flushMarginMax caps FlushMargin.
+// flushMarginMax caps the part of FlushMargin that scales with the ack wait.
 const flushMarginMax = 5 * time.Second
 
 // FlushMargin is how long before a batch's ack wait runs out its flush stops
-// writing: a tenth of the ack wait, at most flushMarginMax. It is the time
-// the flush cannot see or spend: a row's way from the broker to this
-// process, the ack after the last INSERT, which the broker confirms once it
-// is on disk, and the broker's own granularity in redelivering. The bound
+// writing: a tenth of the ack wait, at most flushMarginMax, plus
+// mq.RecordTimeout. It is the time the flush cannot see or spend: a row's
+// way from the broker to this process, the ack after the last INSERT, which
+// the broker confirms once it is on disk, the broker's own granularity in
+// redelivering, and, between a batch's INSERT and its acks, the write that
+// records it in the replay history (record), which a history that does not
+// answer holds for mq.RecordTimeout: the whole success path, not the
+// INSERTs alone, stays ahead of the ack wait. The bound
 // holds while those fit inside it: the broker's ack wait started when it
 // delivered the row, which the worker sees only as the row's receipt. The
 // adoption-time rule keeps a batch's wait plus one INSERT
@@ -534,7 +538,7 @@ const flushMarginMax = 5 * time.Second
 // (a sum just under the rule's limit) that INSERT is cut short too, and a
 // hang ends at the flush's deadline, with no backoff.
 func FlushMargin(ackWait time.Duration) time.Duration {
-	return min(ackWait/10, flushMarginMax)
+	return min(ackWait/10, flushMarginMax) + mq.RecordTimeout
 }
 
 // flushDeadline is when the flush of a batch stops writing: the consumer's

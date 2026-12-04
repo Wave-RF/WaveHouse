@@ -129,7 +129,8 @@ type ClickHouseConfig struct {
 	// flush cut it short ahead of the ack wait, when it goes back to the
 	// queue at once. With ingest.max_batch_wait_ms it must stay under the
 	// queue's redelivery timeout (boot config's `mq.ack_wait`) less a tenth
-	// of it, at most 5s, which only the server can check: see internal/app.
+	// of it, at most 5s, and the 5s a replay history write may take, which
+	// only the server can check: see internal/app.
 	InsertTimeout *int `json:"insert_timeout"`
 	// TLS is the TLS wiring of both hops: `enabled` switches the native
 	// protocol to TLS, `http_scheme` stays the HTTP hop's switch, and the
@@ -254,7 +255,8 @@ type IngestConfig struct {
 	// ends). Must be >= 1. With the insert's own deadline
 	// (clickhouse.insert_timeout) it must stay under the queue's redelivery
 	// timeout (boot config's `mq.ack_wait`) less a tenth of it, at most 5s,
-	// which only the server can check: see internal/app.
+	// and the 5s a replay history write may take, which only the server
+	// can check: see internal/app.
 	MaxBatchWaitMS *int `json:"max_batch_wait_ms"`
 	// RetryBackoffMax caps, in seconds (>= 1), the backoff a ClickHouse
 	// that cannot take the tenant's inserts is retried under: the delay

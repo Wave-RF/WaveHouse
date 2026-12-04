@@ -39,7 +39,8 @@ type MQ struct {
 	// within it is delivered again. It must cover a batch's wait and its one
 	// INSERT (each tenant's ingest.max_batch_wait_ms plus
 	// clickhouse.insert_timeout, which must stay under it less a tenth of
-	// it, at most 5s, checked when the tenant's settings are adopted), or
+	// it, at most 5s, and the 5s a replay history write may take, checked
+	// when the tenant's settings are adopted), or
 	// rows still being inserted are redelivered and inserted twice. A flush
 	// that runs more INSERTs, or waited behind its table's previous one,
 	// stops that margin ahead of it (internal/ingest).
