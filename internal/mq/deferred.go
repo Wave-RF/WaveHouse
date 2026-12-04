@@ -27,6 +27,14 @@ import (
 // which WaveHouse creates and which expires once idle: a table's consumer
 // filters on that table alone, so the rows of one that is still refused hold
 // back nothing but themselves.
+//
+// A table's consumer delivers to one process at a time: it pins its reader as
+// a shard durable does (pinned_client), so two processes that both believe
+// the table's shard theirs cannot each be given part of its rows. Nothing
+// unpins it. The pin lapses once its holder has not fetched for the ack wait
+// and a margin, and by then every row that holder was given and did not
+// settle (it crashed, its hand-back was lost) is due for redelivery: the
+// next reader starts from the table's oldest row.
 
 const (
 	// deferredIDPrefix leads the Nats-Msg-Id a row is deferred under, then
@@ -46,6 +54,17 @@ const (
 	// settled. Its reader fetches a batch and settles it, written or handed
 	// back, before the next, so it is a backstop no reader reaches.
 	deferredMaxAckPending = 10_000
+	// deferredPinMargin is how much longer than the ack wait a table's
+	// consumer stays its reader's after that reader's last fetch: the server
+	// redelivers on a timer of its own, so a row is due again a little after
+	// its ack wait, and the next reader must not come before it.
+	deferredPinMargin = 5 * time.Second
+	// deferredFetchWait is how long a fetch waits for rows. A pinned
+	// consumer's pull names its group, which the client's no-wait fetch
+	// cannot, so the fetch is a short one: a table with fewer rows ready
+	// than asked for, or another reader's, costs this long. The client ends
+	// the wait itself if the server does not.
+	deferredFetchWait = 100 * time.Millisecond
 	// deferredWindow is how many rows of one Defer are in flight at once.
 	deferredWindow = 256
 )
@@ -116,6 +135,11 @@ func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored []boo
 	go func() {
 		defer observability.Crash("mq_deferred")
 		stored, err := e.submitDeferred(submitCtx, rows)
+		if err != nil && !errors.Is(err, jetstream.ErrAsyncPublishTimeout) && ctx.Err() == nil {
+			// Here, inside the bound: naming the failure may ask the
+			// server about the stream.
+			err = e.publishError(e.deferred, err)
+		}
 		done <- outcome{stored, err}
 	}()
 	select {
@@ -124,7 +148,7 @@ func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored []boo
 	case <-hardCtx.Done():
 		// Still inside a publish: nothing says which rows were stored, so
 		// none is reported as stored, and the submitter keeps its own slice.
-		stored, err = make([]bool, len(msgs)), fmt.Errorf("the deferred write did not return: %w", hardCtx.Err())
+		stored, err = make([]bool, len(msgs)), fmt.Errorf("%w: the deferred write did not return: %w", ErrUnavailable, hardCtx.Err())
 	}
 	if err == nil {
 		return stored, nil
@@ -141,7 +165,7 @@ func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored []boo
 			kept++
 		}
 	}
-	return stored, fmt.Errorf("defer: %d of %d rows not stored: %w", len(rows)-kept, len(rows), e.publishError(e.deferred, err))
+	return stored, fmt.Errorf("defer: %d of %d rows not stored: %w", len(rows)-kept, len(rows), err)
 }
 
 // submitDeferred is Defer's work: it publishes rows in order, a window at a
@@ -156,6 +180,9 @@ func (e *ExternalNATS) submitDeferred(ctx context.Context, rows []*nats.Msg) (st
 		window := rows[next:min(len(rows), next+deferredWindow)]
 		futures := make([]jetstream.PubAckFuture, 0, len(window))
 		for _, out := range window {
+			if err = ctx.Err(); err != nil {
+				break // canceled: nothing more is started
+			}
 			wait := time.Until(deadline)
 			if wait <= 0 {
 				err = context.DeadlineExceeded
@@ -191,7 +218,9 @@ func (e *ExternalNATS) submitDeferred(ctx context.Context, rows []*nats.Msg) (st
 
 // deferredConsumer is the consumer table's deferred rows are read through,
 // created if the server has none: explicit acks, the worker's ack wait
-// (mq.ack_wait), and a filter on the table's subjects alone.
+// (mq.ack_wait), a filter on the table's subjects alone, and one pinned
+// reader. The handle is this process's own for the table, and carries its
+// pin id.
 func (e *ExternalNATS) deferredConsumer(ctx context.Context, key string) (jetstream.Consumer, error) {
 	if c, ok := e.deferredConsumers.Load(key); ok {
 		return c.(jetstream.Consumer), nil
@@ -205,6 +234,9 @@ func (e *ExternalNATS) deferredConsumer(ctx context.Context, key string) (jetstr
 		MaxAckPending:     deferredMaxAckPending,
 		FilterSubjects:    natsDeferredFilters(e.topo.Prefix, key),
 		InactiveThreshold: deferredInactiveThreshold,
+		PriorityPolicy:    jetstream.PriorityPolicyPinned,
+		PriorityGroups:    []string{natsPriorityGroup},
+		PinnedTTL:         e.topo.AckWait + deferredPinMargin,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("deferred consumer of %s: %w", key, e.apiError(err))
@@ -239,6 +271,9 @@ func (e *ExternalNATS) FetchDeferred(ctx context.Context, table Topic, limit int
 		if err == nil && len(msgs) > 0 {
 			return msgs, false, nil
 		}
+		if err == nil && ctx.Err() != nil {
+			return nil, false, nil // the caller is out of time: not known to be drained
+		}
 		var info *jetstream.ConsumerInfo
 		if err == nil {
 			info, err = c.Info(ctx)
@@ -250,6 +285,8 @@ func (e *ExternalNATS) FetchDeferred(ctx context.Context, table Topic, limit int
 			}
 			e.dropDeferredConsumer(key, c)
 			return nil, true, nil
+		case ctx.Err() != nil:
+			return nil, false, nil
 		case deferredConsumerGone(err) && attempt == 0:
 			e.deferredConsumers.CompareAndDelete(key, c)
 		default:
@@ -258,9 +295,18 @@ func (e *ExternalNATS) FetchDeferred(ctx context.Context, table Topic, limit int
 	}
 }
 
-// fetchDeferred takes up to limit rows c has ready, without waiting for more.
+// fetchDeferred takes up to limit rows c has ready for this process, waiting
+// deferredFetchWait for them at most, or until ctx ends if that is sooner. It has none for a process that is not
+// the consumer's pinned reader, and none for one whose pin has lapsed and
+// gone to another (the client forgets the pin id, so its next fetch asks
+// afresh).
 func (e *ExternalNATS) fetchDeferred(ctx context.Context, c jetstream.Consumer, limit int) ([]*Message, error) {
-	batch, err := c.FetchNoWait(limit)
+	if ctx.Err() != nil {
+		return nil, nil
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, deferredFetchWait)
+	defer cancel()
+	batch, err := c.Fetch(limit, jetstream.FetchContext(fetchCtx), jetstream.FetchPriorityGroup(natsPriorityGroup))
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +321,8 @@ func (e *ExternalNATS) fetchDeferred(ctx context.Context, c jetstream.Consumer, 
 		msg.accepted = acceptedAt(m)
 		msgs = append(msgs, msg)
 	}
-	if err := batch.Error(); err != nil && !errors.Is(err, nats.ErrTimeout) && len(msgs) == 0 {
+	if err := batch.Error(); err != nil && len(msgs) == 0 && fetchCtx.Err() == nil &&
+		!errors.Is(err, nats.ErrTimeout) && !errors.Is(err, jetstream.ErrPinIDMismatch) {
 		return nil, err
 	}
 	return msgs, nil

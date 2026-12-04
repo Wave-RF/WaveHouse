@@ -204,12 +204,11 @@ func (q *deferringClaims) Defer(ctx context.Context, msgs []*mq.Message) ([]bool
 // table's deferred rows only after this process has let go of them.
 func (q *deferringClaims) FetchDeferred(ctx context.Context, table mq.Topic, limit int) ([]*mq.Message, bool, error) {
 	cl := q.claimOf(q.h.DeferredUnit(table))
-	if !cl.reads() {
+	// Counted across the fetch itself, and from before the unit can start
+	// leaving, so a handover waits for what the fetch returns.
+	if !cl.reserve() {
 		return nil, false, errDeferredElsewhere
 	}
-	// Counted across the fetch itself, so a handover that starts meanwhile
-	// waits for what it returns.
-	cl.inflight.Add(1)
 	defer cl.inflight.Add(-1)
 	msgs, drained, err := q.h.FetchDeferred(ctx, table, limit)
 	if err != nil {
@@ -396,6 +395,9 @@ type claim struct {
 	// still be writing what it holds, deferred rows included. leaving is set
 	// once this process gives the unit up.
 	free, leaving atomic.Bool
+	// handing orders a deferred read's start against the unit's giving up
+	// (reserve, leave).
+	handing sync.Mutex
 	// halted closes once the unit has stopped fetching.
 	halted chan struct{}
 }
@@ -405,6 +407,29 @@ type claim struct {
 // handing it on. A nil claim reads nothing.
 func (cl *claim) reads() bool {
 	return cl != nil && cl.free.Load() && !cl.leaving.Load()
+}
+
+// reserve counts one deferred read in the unit's inflight if the unit reads,
+// reporting whether it did. It and leave exclude each other, so a handover
+// either finds the read counted or the read finds the unit leaving.
+func (cl *claim) reserve() bool {
+	if cl == nil {
+		return false
+	}
+	cl.handing.Lock()
+	defer cl.handing.Unlock()
+	if !cl.reads() {
+		return false
+	}
+	cl.inflight.Add(1)
+	return true
+}
+
+// leave marks the unit as being given up: no deferred read starts from here.
+func (cl *claim) leave() {
+	cl.handing.Lock()
+	cl.leaving.Store(true)
+	cl.handing.Unlock()
 }
 
 // stop halts the unit's fetching, keeping its pin, and returns once what it
@@ -587,7 +612,7 @@ func (l *claimLoop) giveUp(targets map[string]bool) {
 		}
 		cl := l.owned[u]
 		delete(l.owned, u)
-		cl.leaving.Store(true)
+		cl.leave()
 		l.mu.Lock()
 		l.releasing[u] = cl
 		l.mu.Unlock()
@@ -830,7 +855,7 @@ func (l *claimLoop) halt() {
 		<-l.done
 		var halts sync.WaitGroup
 		for _, cl := range l.owned {
-			cl.leaving.Store(true)
+			cl.leave()
 			halts.Go(func() {
 				defer observability.Crash("shard_claims", slog.String("unit", cl.unit))
 				cl.stop()

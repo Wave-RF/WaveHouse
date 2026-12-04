@@ -873,8 +873,15 @@ func (b *tableBatcher) settle() {
 	if b.deferred {
 		// No flush reads the table's deferred rows before the drain timer
 		// would: a batch's own trigger may fire sooner.
-		b.readAfter = b.w.clock().Add(out.again)
-		b.drain.Reset(out.again)
+		now := b.w.clock()
+		b.readAfter = now.Add(out.again)
+		if !out.at.IsZero() {
+			b.readAfter = out.at
+			if now.After(out.at) {
+				b.readAfter = now
+			}
+		}
+		b.drain.Reset(b.readAfter.Sub(now))
 	}
 }
 
@@ -1104,7 +1111,7 @@ func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName s
 		now := w.clock()
 		if wait := d.after.Sub(now); d.read && wait > 0 {
 			w.deferRows(ctx, tableName, msgs, wait, retryDeferred)
-			return flushOutcome{deferred: true, again: wait}
+			return flushOutcome{deferred: true, at: d.after}
 		}
 		// A read ends in time for the batch to be settled inside its own ack
 		// wait: no fetch once one INSERT of the batch's would no longer fit,
@@ -1174,10 +1181,12 @@ func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName s
 // ordered batch's are returned under it instead, for the caller to hand back.
 //
 // limit, when set, ends the flush's INSERTs sooner than the batch's own ack
-// wait would. ordered writes the batch's rows in the order given, one INSERT
-// per run of rows with one column list (runsByColumns), where a batch off a
-// delivery unit is grouped by column list whatever the rows' order: the
-// rows read back from the deferred queue are written oldest first.
+// wait would. ordered is a batch read back from the deferred queue, whose
+// unwritten rows are the caller's to hand back. It is written in the order
+// given, one INSERT per run of rows with one column list (runsByColumns), as
+// is every batch over a queue that defers, so that the rows a refusal leaves
+// are the batch's newest; elsewhere a batch is grouped by column list
+// whatever the rows' order.
 func (w *IngestWorker) writeBatch(ctx context.Context, t chconn.Target, tableName string, msgs []parsedMsg, lim Limits, ok bool, started time.Time, waited bool, limit time.Time, ordered bool) (unwritten []parsedMsg, wait time.Duration, reason string) {
 	if len(msgs) == 0 {
 		return nil, 0, ""
@@ -1220,7 +1229,10 @@ func (w *IngestWorker) writeBatch(ctx context.Context, t chconn.Target, tableNam
 		deadline = limit
 	}
 	groups := groupByColumns(msgs)
-	if ordered {
+	if ordered || w.deferrer != nil {
+		// Rows that may be deferred keep their order too: a group written
+		// ahead of an earlier row that is then refused would be in
+		// ClickHouse before it.
 		groups = runsByColumns(msgs)
 	}
 	for i, group := range groups {

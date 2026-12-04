@@ -56,6 +56,10 @@ type flushOutcome struct {
 	// again is how long until they are worth reading: the backoff that
 	// turned the flush away, or nothing when the flush only ran out of time.
 	again time.Duration
+	// at, when set, is the time itself, and again is ignored: a flush that
+	// only moved its batch behind rows not yet due keeps their time, however
+	// long the move took.
+	at time.Time
 }
 
 const (
@@ -163,7 +167,11 @@ func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName
 				each := max(1, width/rows)
 				n = min(max(1, (lim.MaxBatchBytes-bytes+each-1)/each), max(1, w.consumer.Prefetch))
 			}
-			msgs, none, err := w.deferrer.FetchDeferred(ctx, table, n)
+			// The read's own bound is the fetch's too: a broker slow to
+			// answer does not take the time kept for the batch's INSERT.
+			fetchCtx, cancel := context.WithTimeout(ctx, max(until.Sub(w.clock()), time.Millisecond))
+			msgs, none, err := w.deferrer.FetchDeferred(fetchCtx, table, n)
+			cancel()
 			if err != nil {
 				// What the batch holds goes back first, to stay ahead.
 				state, wait, _ := keep(batch, deferredRetry, retryDeferred)

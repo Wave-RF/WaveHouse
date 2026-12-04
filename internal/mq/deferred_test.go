@@ -3,6 +3,7 @@
 package mq
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"testing"
@@ -259,6 +260,75 @@ func TestExternalNATS_ADeferredRowHandedBackIsFetchedFirst(t *testing.T) {
 	assert.Equal(t, []string{"c", "d"}, dataOf(rest))
 }
 
+// A table's deferred rows go to one process at a time, whatever each believes
+// of the table's shard: the first to fetch is the consumer's pinned reader,
+// and another is given nothing, with rows ready and none unsettled, until
+// that reader has not fetched for the ack wait.
+func TestExternalNATS_DeferredRowsHaveOneReader(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	a, b := f.broker(t, nil), f.broker(t, nil)
+	table := Topic{Tenant: "acme", Table: "fenced"}
+	for _, d := range []string{"a", "b", "c", "d"} {
+		require.NoError(t, a.Publish(t.Context(), table, []byte(d)))
+	}
+	msgs := delivered(t, a, 4)
+	stored, err := a.Defer(t.Context(), msgs)
+	require.NoError(t, err)
+	require.Equal(t, 4, kept(stored))
+	ackAll(t, msgs)
+
+	first, _, err := a.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "b"}, dataOf(first))
+
+	other, drained, err := b.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	assert.Empty(t, other, "the rows behind the ones its reader holds are not another process's")
+	assert.False(t, drained)
+
+	ackAll(t, first)
+	other, drained, err = b.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	assert.Empty(t, other, "nor once its reader holds none")
+	assert.False(t, drained, "a table with rows another process reads is not drained, and keeps its consumer")
+
+	// A fetch whose caller is out of time takes nothing and says nothing of
+	// the table.
+	late, cancel := context.WithCancel(t.Context())
+	cancel()
+	none, drained, err := a.FetchDeferred(late, table, 2)
+	require.NoError(t, err)
+	assert.Empty(t, none)
+	assert.False(t, drained)
+
+	rest, _, err := a.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c", "d"}, dataOf(rest))
+	ackAll(t, rest)
+}
+
+// A Defer whose caller has gone starts no publication.
+func TestExternalNATS_ACanceledDeferStoresNothing(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	table := Topic{Tenant: "acme", Table: "canceled"}
+	for _, d := range []string{"a", "b"} {
+		require.NoError(t, e.Publish(t.Context(), table, []byte(d)))
+	}
+	msgs := delivered(t, e, 2)
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	stored, err := e.Defer(gone, msgs)
+	require.Error(t, err)
+	assert.Zero(t, kept(stored))
+	has, err := e.HasDeferred(t.Context(), table)
+	require.NoError(t, err)
+	assert.False(t, has)
+	ackAll(t, msgs)
+}
+
 // A row deferred again before its ack landed, as its redelivery from the shard
 // would be, is stored once.
 func TestExternalNATS_DeferringARedeliveryStoresOnce(t *testing.T) {
@@ -337,6 +407,8 @@ func TestExternalNATS_FetchDeferredRemakesAConsumerThatIsGone(t *testing.T) {
 	assert.Equal(t, jetstream.AckExplicitPolicy, cfg.AckPolicy)
 	assert.Equal(t, DefaultAckWait, cfg.AckWait)
 	assert.Equal(t, deferredInactiveThreshold, cfg.InactiveThreshold)
+	assert.Equal(t, jetstream.PriorityPolicyPinned, cfg.PriorityPolicy)
+	assert.Equal(t, DefaultAckWait+deferredPinMargin, cfg.PinnedTTL, "a reader's rows are due again before the next reader comes")
 	require.NoError(t, f.admin.DeleteConsumer(t.Context(), "WH_DEFERRED", deferredConsumerName(key)))
 
 	again, drained, err := e.FetchDeferred(t.Context(), table, 10)

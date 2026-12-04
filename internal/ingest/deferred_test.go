@@ -546,6 +546,13 @@ func TestFlushBatch_ADeferredBatchOutOfTimeIsNotRereadAtOnce(t *testing.T) {
 	assert.Equal(t, flushOutcome{deferred: true, again: deferredHandBack}, out)
 	assert.Zero(t, rt.Hits(), "no INSERT is sent past the deadline")
 	assert.Equal(t, []int{1, 2}, h.deferred(t, "events"), "the rows stay deferred")
+
+	// Handed back with no delay: the oldest is the next row fetched.
+	next, _, err := h.FetchDeferred(context.Background(), mq.Topic{Tenant: tenant.Default, Table: "events"}, 1)
+	require.NoError(t, err)
+	require.Len(t, next, 1)
+	require.NoError(t, next[0].Ack())
+	assert.Equal(t, []int{2}, h.deferred(t, "events"), "the oldest row was the one ready")
 }
 
 // A fetch sized by the rows read so far can bring rows wider than that: the
@@ -595,6 +602,115 @@ func TestFlushBatch_DeferredRowsKeepTheirOrderAcrossColumnLists(t *testing.T) {
 	for i, req := range rt.Captured() {
 		assert.True(t, strings.HasPrefix(string(req.Body), "["+string(rune('1'+i))), "INSERT %d carries row %d: %s", i, i+1, req.Body)
 	}
+}
+
+// A batch off a shard keeps its rows' order too where they can be deferred:
+// it is written a run of one column list at a time, so the rows a refusal
+// leaves are deferred in the order they were accepted, and none behind the
+// refused one was written ahead of it.
+func TestFlushBatch_ABatchRefusedPartWayIsDeferredInOrder(t *testing.T) {
+	t.Parallel()
+	topic := mq.Topic{Tenant: tenant.Default, Table: "events"}
+	mixed := func(t *testing.T, w *IngestWorker) (parsed []parsedMsg, rows []string) {
+		var msgs []*testutil.MockMessage
+		for i, cols := range [][]string{{"id"}, {"id", "extra"}, {"id"}} {
+			m := &testutil.MockMessage{MsgTopic: topic, MsgData: makeEnvelopeCols(t, "events", "", cols, map[string]any{"id": i + 1, "extra": 0})}
+			msgs, rows = append(msgs, m), append(rows, string(m.MsgData))
+		}
+		return parseAll(t, w, msgs...), rows
+	}
+	// stored is the deferred rows, oldest first.
+	stored := func(h *deferredQueue) (rows []string) {
+		msgs, _, err := h.FetchDeferred(context.Background(), topic, 10)
+		require.NoError(t, err)
+		for _, m := range msgs {
+			rows = append(rows, string(m.Data))
+		}
+		return rows
+	}
+
+	// Refused whole: rows 1 and 3 share a column list, and stay apart.
+	w, h, _, down, wait := deferringWorker(t)
+	down.Store(true)
+	batch, rows := mixed(t, w)
+	out := flushDeferred(w, "events", batch, false, true)
+	wait()
+	assert.True(t, out.deferred)
+	assert.Equal(t, rows, stored(h))
+
+	// Refused from its second INSERT: row 3 is not written ahead of row 2.
+	w, h, rt, down, wait := deferringWorker(t)
+	var hits atomic.Int32
+	inner := rt.Fn
+	rt.Fn = func(r *http.Request) (*http.Response, error) {
+		down.Store(hits.Add(1) > 1)
+		return inner(r)
+	}
+	batch, rows = mixed(t, w)
+	out = flushDeferred(w, "events", batch, false, true)
+	wait()
+	assert.True(t, out.deferred)
+	assert.Equal(t, int32(2), rt.Hits(), "row 1, then the refused row 2")
+	assert.Equal(t, rows[1:], stored(h))
+}
+
+// A deferred read and its unit's giving up exclude each other: a read that
+// began first is counted in the unit's inflight, which the handover waits
+// for, and none begins once the unit is leaving.
+func TestClaim_ADeferredReadIsCountedOrFindsTheUnitLeaving(t *testing.T) {
+	t.Parallel()
+	var none *claim
+	assert.False(t, none.reserve())
+
+	cl := &claim{}
+	assert.False(t, cl.reserve(), "not yet the unit's only holder")
+	cl.free.Store(true)
+	require.True(t, cl.reserve())
+	assert.Equal(t, int64(1), cl.inflight.Load())
+
+	// Reads racing the unit's leaving: each is either counted before it left
+	// or refused, never begun uncounted after.
+	var wg sync.WaitGroup
+	var counted atomic.Int64
+	for range 64 {
+		wg.Go(func() {
+			if cl.reserve() {
+				counted.Add(1)
+			}
+		})
+	}
+	cl.leave()
+	after := cl.inflight.Load()
+	wg.Wait()
+	assert.Equal(t, after, cl.inflight.Load(), "no read is counted once the unit is leaving")
+	assert.Equal(t, 1+counted.Load(), cl.inflight.Load())
+	assert.False(t, cl.reserve())
+}
+
+// A flush that only moves its batch behind deferred rows not yet due keeps
+// the time they are due at, however long the move took: a table with a batch
+// ready at every completion does not push its read back each time.
+func TestTableBatcher_MovingABatchBehindKeepsTheReadsTime(t *testing.T) {
+	t.Parallel()
+	w, h, rt, _, wait := deferringWorker(t)
+	h.seed(t, "events", 1)
+	due := w.clock().Add(time.Minute)
+	lim, ok := w.limits(tenant.Default)
+	out := w.flushBatch(context.Background(), tenant.Default, "events", parseAll(t, w, ingestMsgs(t, "events", 2)...), lim, ok, w.clock(), triggerSize, false,
+		deferredState{has: true, read: true, after: due})
+	wait()
+	assert.Equal(t, flushOutcome{deferred: true, at: due}, out)
+	assert.Zero(t, rt.Hits())
+
+	b, bw, _ := newTestBatcher(t, okRoundTripper())
+	now := time.Now()
+	bw.now = func() time.Time { return now }
+	b.outcome = &flushOutcome{deferred: true, at: now.Add(-time.Second)}
+	b.settle()
+	assert.Equal(t, now, b.readAfter, "a time already past is now, not sooner")
+	b.outcome = &flushOutcome{deferred: true, at: due}
+	b.settle()
+	assert.Equal(t, due, b.readAfter)
 }
 
 func TestRunsByColumns(t *testing.T) {
@@ -655,7 +771,7 @@ func TestFlushBatch_NoReadBeforeTheLastFlushAllowsIt(t *testing.T) {
 		deferredState{has: true, read: true, after: w.clock().Add(time.Minute)})
 	wait()
 	assert.True(t, out.deferred)
-	assert.InDelta(t, time.Minute, out.again, float64(time.Second))
+	assert.WithinDuration(t, time.Now().Add(time.Minute), out.at, time.Second)
 	assert.Zero(t, h.fetched())
 	assert.Zero(t, rt.Hits())
 	assert.Equal(t, []int{1, 2}, h.deferred(t, "events"))
