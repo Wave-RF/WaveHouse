@@ -41,8 +41,9 @@ type deferredQueue struct {
 	// deferErr fails every Defer, fetchErr every FetchDeferred.
 	deferErr, fetchErr error
 	fetches            int
-	// nakErr fails every nak of a fetched row.
+	// nakErr fails every nak of a fetched row; naks counts them.
 	nakErr error
+	naks   atomic.Int32
 	// looks counts the HasDeferred calls, which lookErr fails.
 	looks   int
 	lookErr error
@@ -108,6 +109,7 @@ func (h *deferredQueue) FetchDeferred(ctx context.Context, table mq.Topic, limit
 		msgs = append(msgs, mq.NewMessage(context.Background(), r.topic, r.data, time.Now(),
 			func(context.Context) error { return ack() }, ack,
 			func() error {
+				h.naks.Add(1)
 				if h.nakErr != nil {
 					return h.nakErr
 				}
@@ -740,6 +742,55 @@ func TestFlushBatch_AFetchLeavesTheBatchItsInsertTime(t *testing.T) {
 	assert.False(t, by.After(latest.Add(50*time.Millisecond)), "fetch bound %s, latest %s", by, latest)
 }
 
+// After a hand-back that failed, the rows behind it are not handed back
+// either: queued at once, they would be delivered ahead of it when its ack
+// wait ran out. Left unsettled, they are all due together, oldest first.
+func TestFlushBatch_AFailedHandBackLeavesTheRowsBehindItUnsettled(t *testing.T) {
+	t.Parallel()
+	w, h, _, _, wait := deferringWorker(t)
+	w.now = func() time.Time { return time.Now().Add(2 * time.Hour) } // out of time: every row read goes back
+	h.seed(t, "events", 1, 2, 3)
+	h.nakErr = errors.New("no connection")
+	out := flushDeferred(w, "events", nil, true, true)
+	wait()
+	assert.True(t, out.deferred)
+	assert.GreaterOrEqual(t, out.again, w.consumer.AckWait)
+	assert.Equal(t, int32(1), h.naks.Load(), "the oldest row's hand-back failed, and no younger row was handed back past it")
+}
+
+// A batch whose tenant's insert timeout leaves it no time to read deferred
+// rows ahead of itself gives the slot to one read of them first, so a table
+// with a batch ready at every completion still has them written; the batch
+// is flushed right after.
+func TestTableBatcher_ABatchWithNoTimeToReadLetsOneReadGoFirst(t *testing.T) {
+	t.Parallel()
+	rt := okRoundTripper()
+	b, w, wait := newTestBatcher(t, rt)
+	h := newDeferredQueue()
+	h.seed(t, "events", 1)
+	w.deferrer = h
+	// An insert timeout as long as the batch's whole time before its deadline.
+	w.limits = limitsOf(Limits{MaxBatchBytes: 1 << 20, MaxBatchWait: time.Hour, InsertTimeout: w.consumer.AckWait})
+	b.deferred = true
+
+	b.add(context.Background(), parseAll(t, w, newIngestMsg(t, "events", "", map[string]any{"id": 2}))[0])
+	b.requestFlush(context.Background(), triggerTimer, false)
+	require.NotNil(t, b.flushing)
+	assert.Len(t, b.batch, 1, "the batch waits for the read")
+	<-b.flushing
+	wait()
+	assert.Equal(t, [][]int{{1}}, insertedIDs(rt), "the deferred row is read and written")
+
+	b.onFlushDone(context.Background())
+	require.NotNil(t, b.flushing, "the batch is flushed next, not another read")
+	assert.Empty(t, b.batch)
+	<-b.flushing
+	b.onFlushDone(context.Background())
+	wait()
+	assert.Equal(t, [][]int{{1}, {2}}, insertedIDs(rt))
+	assert.False(t, b.deferred)
+}
+
 func TestRunsByColumns(t *testing.T) {
 	t.Parallel()
 	row := func(sig string) parsedMsg { return parsedMsg{colSig: sig} }
@@ -1180,7 +1231,9 @@ func TestClaims_DeferredRowsAreTheirUnitsOwners(t *testing.T) {
 	assert.Equal(t, bs[0], a.DeferredUnit(theirs))
 	epoch := a.(interface{ DeferredEpoch(mq.Topic) uint64 }).DeferredEpoch
 	assert.NotZero(t, epoch(mine), "a table of a unit this process took has a take to look for deferred rows under")
-	assert.Zero(t, epoch(theirs), "one of another process's unit has none")
+	// A unit handed on keeps its take until it is released, a moment after
+	// the other process lists it.
+	require.Eventually(t, func() bool { return epoch(theirs) == 0 }, 5*time.Second, 10*time.Millisecond, "one of another process's unit has none")
 	has, err := a.HasDeferred(t.Context(), theirs)
 	require.NoError(t, err)
 	assert.True(t, has)

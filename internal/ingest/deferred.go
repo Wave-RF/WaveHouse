@@ -46,6 +46,9 @@ type deferredState struct {
 	// after is when they may next be read (flushOutcome.again): until then
 	// the flush moves its batch behind them unread.
 	after time.Time
+	// limit, on a flush of no batch, is the time its INSERTs end by: the
+	// deadline of a batch that waits behind it (tableBatcher.readsFirst).
+	limit time.Time
 }
 
 // flushOutcome is what a flush left of its table on the deferred queue.
@@ -245,16 +248,23 @@ func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName
 // newer rows first and write the table out of order. The nak is not awaited:
 // the wait before the table's next read, half a second at least
 // (deferredHandBack, or a backoff's), is what lets it land first. It reports
-// whether a nak failed: that row is fetched again only once its ack wait is
-// out. reason labels the retry counter, as in retryLater.
+// whether a nak failed: that row, and the rows after it, which are then not
+// handed back either, are fetched again only once their ack wait is out.
+// reason labels the retry counter, as in retryLater.
 func (w *IngestWorker) keepDeferred(ctx context.Context, tableName string, msgs []parsedMsg, reason string) (failed bool) {
 	if len(msgs) == 0 {
 		return false
 	}
-	for _, pm := range msgs {
+	for i, pm := range msgs {
 		if err := pm.msg.Nak(); err != nil {
+			// The rows behind it are left as they are, unsettled like it:
+			// handed back, they would be queued at once, ahead of this one
+			// when its ack wait runs out. All of them are due together
+			// then, and the queue delivers them oldest first.
 			failed = true
-			slog.ErrorContext(ctx, "nak of a deferred row failed; it is fetched again after the ack wait, and its table is not read until then", "tenant", pm.tenant, "table", tableName, "error", err)
+			slog.ErrorContext(ctx, "nak of a deferred row failed; it and the rows read after it are fetched again after the ack wait, and their table is not read until then",
+				"tenant", pm.tenant, "table", tableName, "rows", len(msgs)-i, "error", err)
+			break
 		}
 	}
 	retryCounter.Add(ctx, int64(len(msgs)), observability.MetricAttrs(ctx,

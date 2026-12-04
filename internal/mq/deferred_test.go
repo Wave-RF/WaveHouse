@@ -393,6 +393,159 @@ func TestDeferredHeld(t *testing.T) {
 	assert.False(t, r.held(info(3, nil), wait, now.Add(4*wait)))
 }
 
+// shortAckFixture is the shipped topology with every shard durable's ack
+// wait at wait, and a broker over it that asks for the same, so that an ack
+// wait, and with it a deferred consumer's pin, can run out inside a test.
+func shortAckFixture(t *testing.T, wait time.Duration) (*natsFixture, func() *ExternalNATS) {
+	t.Helper()
+	f := newNATSFixture(t)
+	tp := shippedTopology(t)
+	for stream := range tp.Consumers {
+		for i := range tp.Consumers[stream] {
+			tp.Consumers[stream][i].AckWait = wait
+		}
+	}
+	f.apply(t, tp)
+	return f, func() *ExternalNATS {
+		return f.broker(t, func(c *NATSConfig) { c.Topology.AckWait = wait })
+	}
+}
+
+// deferFour defers rows a to d of table through e, in order.
+func deferFour(t *testing.T, e *ExternalNATS, table Topic) {
+	t.Helper()
+	for _, d := range []string{"a", "b", "c", "d"} {
+		require.NoError(t, e.Publish(t.Context(), table, []byte(d)))
+	}
+	msgs := delivered(t, e, 4)
+	stored, err := e.Defer(t.Context(), msgs)
+	require.NoError(t, err)
+	require.Equal(t, 4, kept(stored))
+	ackAll(t, msgs)
+}
+
+// nextDeferred fetches table's deferred rows through e until some come, and
+// reports how long that took.
+func nextDeferred(t *testing.T, e *ExternalNATS, table Topic, limit int, within time.Duration) ([]*Message, time.Duration) {
+	t.Helper()
+	began := time.Now()
+	var rows []*Message
+	require.Eventually(t, func() bool {
+		var err error
+		rows, _, err = e.FetchDeferred(t.Context(), table, limit)
+		return err == nil && len(rows) > 0
+	}, within, 100*time.Millisecond)
+	return rows, time.Since(began)
+}
+
+// A reader that goes away with rows it never settled: the next process is
+// given nothing until the pin has lapsed, an ack wait and a margin after that
+// reader's last fetch, and then the unsettled rows first, ahead of the rows
+// behind them.
+func TestExternalNATS_AfterItsPinLapsesTheNextReaderStartsFromTheOldestRow(t *testing.T) {
+	t.Parallel()
+	const ackWait = 2 * time.Second
+	_, broker := shortAckFixture(t, ackWait)
+	a, b := broker(), broker()
+	table := Topic{Tenant: "acme", Table: "lapsed"}
+	deferFour(t, a, table)
+
+	first, _, err := a.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "b"}, dataOf(first)) // never settled
+
+	rows, took := nextDeferred(t, b, table, 2, ackWait+deferredPinMargin+10*time.Second)
+	assert.Equal(t, []string{"a", "b"}, dataOf(rows), "the rows the last reader left, not the ones behind them")
+	assert.GreaterOrEqual(t, took, ackWait, "not before they were due again")
+	ackAll(t, rows)
+	rest, _ := nextDeferred(t, b, table, 2, 5*time.Second)
+	assert.Equal(t, []string{"c", "d"}, dataOf(rest))
+	ackAll(t, rest)
+}
+
+// The same when the server restarts under that reader, which drops the pin
+// and the time of the consumer's last delivery, as a leader that caught up
+// from a snapshot does: the next process waits for the unsettled rows from
+// when it first saw them, and is given them first.
+func TestExternalNATS_AfterARestartTheNextReaderStartsFromTheOldestRow(t *testing.T) {
+	t.Parallel()
+	const ackWait = 2 * time.Second
+	f, broker := shortAckFixture(t, ackWait)
+	a := broker()
+	table := Topic{Tenant: "acme", Table: "restarted"}
+	deferFour(t, a, table)
+
+	first, _, err := a.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "b"}, dataOf(first)) // never settled
+
+	f.restart(t)
+	b := broker()
+	rows, took := nextDeferred(t, b, table, 2, ackWait+deferredPinMargin+15*time.Second)
+	assert.Equal(t, []string{"a", "b"}, dataOf(rows), "the rows the last reader left, not the ones behind them")
+	assert.GreaterOrEqual(t, took, ackWait, "not before they were due again")
+	ackAll(t, rows)
+	rest, _ := nextDeferred(t, b, table, 2, 5*time.Second)
+	assert.Equal(t, []string{"c", "d"}, dataOf(rest))
+	ackAll(t, rest)
+}
+
+// A process that found a table drained does nothing to its consumer: a row
+// deferred since, and given to the table's reader, stays that reader's, and
+// is not delivered again to anyone while it is being written.
+func TestExternalNATS_ADrainedLookLeavesTheReadersConsumer(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	a, b := f.broker(t, nil), f.broker(t, nil)
+	table := Topic{Tenant: "acme", Table: "relooked"}
+	for _, d := range []string{"a", "b", "c", "d", "e"} {
+		require.NoError(t, a.Publish(t.Context(), table, []byte(d)))
+	}
+	msgs := delivered(t, a, 5)
+	stored, err := a.Defer(t.Context(), msgs[:4])
+	require.NoError(t, err)
+	require.Equal(t, 4, kept(stored))
+	ackAll(t, msgs[:4])
+	rows, _, err := a.FetchDeferred(t.Context(), table, 4)
+	require.NoError(t, err)
+	require.Len(t, rows, 4)
+	ackAll(t, rows)
+
+	// The other process looks, and finds the table drained.
+	require.Eventually(t, func() bool {
+		none, drained, err := b.FetchDeferred(t.Context(), table, 4)
+		return err == nil && len(none) == 0 && drained
+	}, 5*time.Second, 50*time.Millisecond)
+
+	// A row is deferred and its reader takes it.
+	stored, err = a.Defer(t.Context(), msgs[4:])
+	require.NoError(t, err)
+	require.Equal(t, 1, kept(stored))
+	ackAll(t, msgs[4:])
+	held, _, err := a.FetchDeferred(t.Context(), table, 4)
+	require.NoError(t, err)
+	require.Equal(t, []string{"e"}, dataOf(held))
+
+	// Whatever the other process does now, the row is not given out again.
+	for range 3 {
+		other, drained, err := b.FetchDeferred(t.Context(), table, 4)
+		require.NoError(t, err)
+		assert.Empty(t, other)
+		assert.False(t, drained)
+	}
+	key, err := tableKey(table)
+	require.NoError(t, err)
+	s, err := f.admin.Stream(t.Context(), "WH_DEFERRED")
+	require.NoError(t, err)
+	c, err := s.Consumer(t.Context(), deferredConsumerName(key))
+	require.NoError(t, err)
+	info, err := c.Info(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1, info.NumAckPending, "still its reader's one delivery")
+	assert.Zero(t, info.NumRedelivered)
+	ackAll(t, held)
+}
+
 // Naming a deferred write's failure may ask the server about the stream, and
 // that too is inside the publish timeout: Defer returns by it whatever the
 // lookup does.
@@ -406,7 +559,12 @@ func TestExternalNATS_DeferIsBoundedThroughItsStreamLookup(t *testing.T) {
 
 	looked := make(chan struct{}, 1)
 	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
+	free := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(free)
+	// A Defer that waited for the lookup after all is let go, to fail on
+	// the time it took and not hang the test.
+	watchdog := time.AfterFunc(5*time.Second, free)
+	t.Cleanup(func() { watchdog.Stop() })
 	e.lookStream = func(context.Context, string) error {
 		select {
 		case looked <- struct{}{}:

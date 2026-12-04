@@ -643,6 +643,9 @@ type tableBatcher struct {
 	table  string
 
 	batch []parsedMsg
+	// readFirst is set while the batch waits behind a read of the table's
+	// deferred rows it asked for (readsFirst), so it asks only once.
+	readFirst bool
 	// bytes is the batch's rows' JSON so far, against limits.MaxBatchBytes.
 	bytes int
 	// limits is the batch's tenant's, read at its first row; ok is false
@@ -795,11 +798,38 @@ func (b *tableBatcher) requestFlush(ctx context.Context, trigger string, waited 
 		}
 		return
 	}
+	if b.readsFirst() {
+		// The batch waits for one read of the table's deferred rows, as it
+		// would behind a flush in flight, and is flushed when that is done.
+		b.queued, b.readFirst = trigger, true
+		b.start(ctx, nil, Limits{}, false, time.Time{}, "", false)
+		return
+	}
+	b.readFirst = false
 	rows, lim, ok, started := b.batch, b.limits, b.ok, b.started
 	b.batch, b.bytes = nil, 0
 	b.queued = ""
 	b.timer.Stop() // this batch is leaving, so drop its deadline
 	b.start(ctx, rows, lim, ok, started, trigger, waited)
+}
+
+// readsFirst reports whether the table's deferred rows are read before the
+// batch is flushed, in a flush of their own. A flush reads them ahead of its
+// batch only while one INSERT of the batch's would still fit after the read
+// (flushBatch). A batch with no such time, because its tenant's insert
+// timeout takes nearly all of the ack wait, is moved behind them unread, and
+// with a batch ready at every completion the drain timer never gets the slot:
+// the deferred rows would wait for as long as rows keep arriving. So such a
+// batch gives the slot to one read first, once, when a read is due.
+func (b *tableBatcher) readsFirst() bool {
+	if !b.deferred || b.readFirst || b.w.deferrer == nil {
+		return false
+	}
+	now := b.w.clock()
+	if now.Before(b.readAfter) {
+		return false
+	}
+	return !b.w.flushDeadline(b.started).Add(-b.limits.InsertTimeout - deferredFetchGrace).After(now)
 }
 
 // start runs one flush of rows on a goroutine of its own, the table's only
@@ -809,6 +839,11 @@ func (b *tableBatcher) start(ctx context.Context, rows []parsedMsg, lim Limits, 
 	b.flushing, b.outcome, b.adopted = done, out, false
 	d, look := b.deferredNow()
 	d.read = true
+	if len(rows) == 0 && len(b.batch) > 0 {
+		// A read ahead of a batch that waits for it ends its INSERTs by
+		// that batch's deadline.
+		d.limit = b.w.flushDeadline(b.started)
+	}
 	go func() {
 		defer observability.Crash("ingest_worker", slog.String("tenant", b.tenant.String()), slog.String("table", b.table))
 		if look {
@@ -1117,7 +1152,7 @@ func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName s
 		// wait: no fetch once one INSERT of the batch's would no longer fit
 		// behind the longest a fetch can run (deferredFetchGrace), and no
 		// INSERT of deferred rows past the batch's deadline.
-		until, limit := now, time.Time{}
+		until, limit := now, d.limit
 		if d.read {
 			until = until.Add(deferredReadFor)
 			if len(msgs) > 0 {
@@ -1229,13 +1264,14 @@ func (w *IngestWorker) writeBatch(ctx context.Context, t chconn.Target, tableNam
 	if !limit.IsZero() && limit.Before(deadline) {
 		deadline = limit
 	}
-	groups := groupByColumns(msgs)
+	// Rows that may be deferred keep their order too: a group written ahead
+	// of an earlier row that is then refused would be in ClickHouse before
+	// it.
+	group := groupByColumns
 	if ordered || w.deferrer != nil {
-		// Rows that may be deferred keep their order too: a group written
-		// ahead of an earlier row that is then refused would be in
-		// ClickHouse before it.
-		groups = runsByColumns(msgs)
+		group = runsByColumns
 	}
+	groups := group(msgs)
 	for i, group := range groups {
 		unsettled, err := w.flushGroup(ctx, tableName, group, lim.InsertTimeout, deadline)
 		if err == nil {
