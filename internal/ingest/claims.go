@@ -194,7 +194,7 @@ type deferringClaims struct {
 	h mq.Deferrer
 }
 
-func (q *deferringClaims) Defer(ctx context.Context, msgs []*mq.Message) (int, error) {
+func (q *deferringClaims) Defer(ctx context.Context, msgs []*mq.Message) ([]bool, error) {
 	return q.h.Defer(ctx, msgs)
 }
 

@@ -52,7 +52,7 @@ Settings for one backend go in a sub-block named after it, `<layer>.<backend>`, 
 
 ### External NATS (`mq.nats`)
 
-Read only with `mq.backend: nats`. WaveHouse connects to NATS you run and uses streams and durable consumers you create: it never creates, changes, purges or deletes one, and the only consumers it creates are ones the server removes when they are idle, on the history and deferred streams. [Deployment → External NATS](/deployment#external-nats) covers the cluster, the streams, the user's permissions and the gauges. Secrets are file paths only, such as a mounted Kubernetes Secret; no key takes a secret inline, and `mq.nats.password` or `WH_MQ_NATS_PASSWORD` refuses boot as an unknown key.
+Read only with `mq.backend: nats`. WaveHouse connects to NATS you run and uses the streams and shard durables you create: it never creates, changes, purges or deletes one, and the only consumers it creates are ones the server removes when they are idle, on the history and deferred streams. [Deployment → External NATS](/deployment#external-nats) covers the cluster, the streams, the user's permissions and the gauges. Secrets are file paths only, such as a mounted Kubernetes Secret; no key takes a secret inline, and `mq.nats.password` or `WH_MQ_NATS_PASSWORD` refuses boot as an unknown key.
 
 | YAML Key | Env Var | Default | Description |
 | --- | --- | ------- | ----------- |

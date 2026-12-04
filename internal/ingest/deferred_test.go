@@ -32,8 +32,10 @@ import (
 type deferredQueue struct {
 	mu   sync.Mutex
 	rows map[mq.Topic][]*deferredRow
-	// room is how many more rows Defer stores; negative is no limit.
+	// room is how many more rows Defer stores; negative is no limit. full is
+	// the topics it stores none on.
 	room int
+	full map[mq.Topic]bool
 	// deferErr fails every Defer, fetchErr every FetchDeferred.
 	deferErr, fetchErr error
 	fetches            int
@@ -54,21 +56,25 @@ func newDeferredQueue() *deferredQueue {
 
 func tableOf(t mq.Topic) mq.Topic { return mq.Topic{Tenant: t.Tenant, Table: t.Table} }
 
-func (h *deferredQueue) Defer(_ context.Context, msgs []*mq.Message) (int, error) {
+func (h *deferredQueue) Defer(_ context.Context, msgs []*mq.Message) ([]bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	stored := make([]bool, len(msgs))
 	if h.deferErr != nil {
-		return 0, h.deferErr
+		return stored, h.deferErr
 	}
+	var err error
 	for i, m := range msgs {
-		if h.room == 0 {
-			return i, mq.ErrQueueFull
+		topic := m.Topic()
+		if h.room == 0 || h.full[topic] {
+			err = mq.ErrQueueFull
+			continue
 		}
 		h.room--
-		topic := m.Topic()
+		stored[i] = true
 		h.rows[tableOf(topic)] = append(h.rows[tableOf(topic)], &deferredRow{topic: topic, data: m.Data})
 	}
-	return len(msgs), nil
+	return stored, err
 }
 
 func (h *deferredQueue) FetchDeferred(_ context.Context, table mq.Topic, limit int) ([]*mq.Message, bool, error) {
@@ -296,6 +302,33 @@ func TestFlushBatch_AFullDeferredQueueHandsTheRestBack(t *testing.T) { //nolint:
 	assert.False(t, out.deferred)
 	assert.True(t, more[0].Naked.Load())
 	assert.False(t, more[0].DoubleAcked.Load())
+}
+
+// A row the deferred queue stored behind one it refused, as one scope's
+// subject at its cap leaves room on another's, is acked like any stored row:
+// handed back with the refused one it would be on its unit and on the
+// deferred queue both, and written from each.
+func TestFlushBatch_ARowStoredBehindARefusedOneIsAcked(t *testing.T) {
+	t.Parallel()
+	w, h, _, down, wait := deferringWorker(t)
+	down.Store(true)
+	h.full = map[mq.Topic]bool{{Tenant: tenant.Default, Table: "events", Scope: "full"}: true}
+	msgs := []*testutil.MockMessage{
+		newIngestMsg(t, "events", "", map[string]any{"id": 1}),
+		newIngestMsg(t, "events", "full", map[string]any{"id": 2}),
+		newIngestMsg(t, "events", "", map[string]any{"id": 3}),
+	}
+
+	out := flushDeferred(w, "events", parseAll(t, w, msgs...), false, true)
+	wait()
+
+	assert.True(t, out.deferred)
+	assert.Equal(t, []int{1, 3}, h.deferred(t, "events"))
+	assert.True(t, msgs[0].DoubleAcked.Load())
+	assert.True(t, msgs[2].DoubleAcked.Load(), "stored, so off its unit")
+	assert.False(t, msgs[2].Naked.Load())
+	assert.True(t, msgs[1].Naked.Load(), "the refused row alone goes back")
+	assert.False(t, msgs[1].DoubleAcked.Load())
 }
 
 // A table with deferred rows has them written first, a fetch at a time, and its
@@ -749,7 +782,7 @@ func TestClaims_DeferredRowsAreTheirUnitsOwners(t *testing.T) {
 	assert.True(t, has)
 	stored, err := a.Defer(t.Context(), []*mq.Message{newIngestMsg(t, bs[0], "", map[string]any{"id": 2}).Message()})
 	require.NoError(t, err)
-	assert.Equal(t, 1, stored, "a row of a unit handed on is still deferred, for its owner")
+	assert.Equal(t, []bool{true}, stored, "a row of a unit handed on is still deferred, for its owner")
 
 	plain, err := ClaimShards(&fakeProc{f: f, name: "plain"}, coord.NewLocal(), ClaimConfig{})
 	require.NoError(t, err)

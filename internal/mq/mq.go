@@ -331,14 +331,17 @@ func (s UnitState) Unowned() bool {
 type Deferrer interface {
 	// Defer stores msgs, messages a Consumer delivered, on the deferred queue
 	// of each one's table, in the order given, with the time the ingest queue
-	// accepted it. It acks nothing: the caller acks the first stored of them
-	// once Defer returns, which takes them off their unit, and a message it
-	// did not store is still the unit's to redeliver. A message deferred again
-	// before its ack landed, inside the deferred queue's duplicate window, is
-	// stored once. The error is the first message's that was not stored:
-	// ErrQueueFull when the deferred queue or the table's share of it is full,
-	// ErrUnavailable when the broker cannot take it now.
-	Defer(ctx context.Context, msgs []*Message) (stored int, err error)
+	// accepted it, and reports which it stored, one answer a message. It
+	// acks nothing: the caller acks each one stored once Defer returns, which
+	// takes it off its unit, and a message it did not store is still the
+	// unit's to redeliver. A message stored after one that was not is still
+	// reported stored: left on its unit as well, it would be written from
+	// both. A message deferred again before its ack landed, inside the
+	// deferred queue's duplicate window, is stored once. The error is the
+	// first message's that was not stored: ErrQueueFull when the deferred
+	// queue or the table's share of it is full, ErrUnavailable when the
+	// broker cannot take it now.
+	Defer(ctx context.Context, msgs []*Message) (stored []bool, err error)
 	// FetchDeferred returns up to limit of the messages deferred for table
 	// (its Tenant and Table; every scope), oldest first, without waiting for
 	// any. Each is settled like a Consumer's: an ack takes it off the deferred

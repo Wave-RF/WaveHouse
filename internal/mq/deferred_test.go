@@ -58,6 +58,17 @@ func ackAll(t *testing.T, msgs []*Message) {
 	}
 }
 
+// kept is how many of a Defer's rows it stored.
+func kept(stored []bool) int {
+	n := 0
+	for _, ok := range stored {
+		if ok {
+			n++
+		}
+	}
+	return n
+}
+
 func dataOf(msgs []*Message) []string {
 	out := make([]string, len(msgs))
 	for i, m := range msgs {
@@ -114,7 +125,7 @@ func TestExternalNATS_DeferredRowsLeaveTheirShard(t *testing.T) {
 
 	stored, err := e.Defer(t.Context(), msgs)
 	require.NoError(t, err)
-	require.Equal(t, 3, stored)
+	require.Equal(t, 3, kept(stored))
 	ackAll(t, msgs)
 	assert.Equal(t, 1, f.unitPending(t, unit), "deferred and acked, the others do not")
 	assert.Equal(t, uint64(1), f.streamMsgs(t, shippedPartition(mustPartition(table))))
@@ -184,7 +195,7 @@ func TestExternalNATS_DeferredTablesAreReadApart(t *testing.T) {
 		rows := of(msgs, table)
 		stored, err := e.Defer(t.Context(), rows)
 		require.NoError(t, err)
-		require.Equal(t, len(rows), stored)
+		require.Equal(t, len(rows), kept(stored))
 		ackAll(t, rows)
 	}
 	tables, err := e.DeferredTables(t.Context())
@@ -227,7 +238,7 @@ func TestExternalNATS_ADeferredRowHandedBackIsFetchedFirst(t *testing.T) {
 	msgs := delivered(t, e, 4)
 	stored, err := e.Defer(t.Context(), msgs)
 	require.NoError(t, err)
-	require.Equal(t, 4, stored)
+	require.Equal(t, 4, kept(stored))
 	ackAll(t, msgs)
 
 	first, _, err := e.FetchDeferred(t.Context(), table, 2)
@@ -261,7 +272,7 @@ func TestExternalNATS_DeferringARedeliveryStoresOnce(t *testing.T) {
 	for range 2 {
 		stored, err := e.Defer(t.Context(), msgs)
 		require.NoError(t, err)
-		require.Equal(t, 2, stored)
+		require.Equal(t, 2, kept(stored))
 	}
 	assert.Equal(t, uint64(2), f.streamMsgs(t, "WH_DEFERRED"))
 	assert.Equal(t, uint64(2), f.streamMsgs(t, shippedPartition(mustPartition(table))), "Defer acks nothing")
@@ -270,30 +281,33 @@ func TestExternalNATS_DeferringARedeliveryStoresOnce(t *testing.T) {
 	require.ErrorContains(t, err, "did not come off the ingest queue")
 	stored, err := e.Defer(t.Context(), nil)
 	require.NoError(t, err)
-	assert.Zero(t, stored)
+	assert.Empty(t, stored)
 }
 
-// A table at its share of the deferred stream is refused, as ErrQueueFull, with
-// the rows stored before it counted: the caller acks those and leaves the
-// rest on their shard.
-func TestExternalNATS_DeferStopsAtAFullTable(t *testing.T) {
+// A topic at its share of the deferred stream is refused, as ErrQueueFull,
+// and Defer says which rows it stored, one stored behind a refused one
+// included (another scope's subject still had room): the caller acks exactly
+// those, and leaves the rest on their shard.
+func TestExternalNATS_DeferReportsEachRowAtAFullTopic(t *testing.T) {
 	t.Parallel()
 	f := newNATSFixture(t)
 	tp := shippedTopology(t)
 	tp.stream(t, "WH_DEFERRED").MaxMsgsPerSubject = 2
 	f.apply(t, tp)
 	e := f.broker(t, nil)
-	table := Topic{Tenant: "acme", Table: "full"}
-	for _, d := range []string{"a", "b", "c", "d"} {
+	table, scoped := Topic{Tenant: "acme", Table: "full"}, Topic{Tenant: "acme", Table: "full", Scope: "s"}
+	for _, d := range []string{"a", "b", "c"} {
 		require.NoError(t, e.Publish(t.Context(), table, []byte(d)))
 	}
-	msgs := delivered(t, e, 4)
+	require.NoError(t, e.Publish(t.Context(), scoped, []byte("scoped")))
+	require.NoError(t, e.Publish(t.Context(), table, []byte("d")))
+	msgs := delivered(t, e, 5)
 	stored, err := e.Defer(t.Context(), msgs)
 	require.ErrorIs(t, err, ErrQueueFull)
-	assert.Equal(t, 2, stored)
+	assert.Equal(t, []bool{true, true, false, true, false}, stored)
 	got, _, err := e.FetchDeferred(t.Context(), table, 10)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"a", "b"}, dataOf(got))
+	assert.Equal(t, []string{"a", "b", "scoped"}, dataOf(got))
 }
 
 // A table's consumer that expired, or was deleted, while its rows waited is
@@ -349,7 +363,7 @@ func TestExternalNATS_ReplayReadsDeferredRows(t *testing.T) {
 	deferred := time.Now()
 	stored, err := e.Defer(t.Context(), msgs)
 	require.NoError(t, err)
-	require.Equal(t, 3, stored)
+	require.Equal(t, 3, kept(stored))
 	ackAll(t, msgs)
 	require.NoError(t, e.Publish(t.Context(), table, []byte("waiting")))
 

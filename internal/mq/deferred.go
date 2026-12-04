@@ -64,19 +64,21 @@ func tableKey(topic Topic) (string, error) {
 	return subject("", topic)
 }
 
-// Defer stores each of msgs on the deferred stream under its topic, in order, a
-// window at a time, the whole call bounded by the topology's PublishTimeout,
-// and stops at the first window with a row the stream did not store. The
-// rows keep the time their partition accepted them and the trace context
-// they were published with. It never creates anything.
-func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored int, err error) {
+// Defer stores each of msgs on the deferred stream under its topic, in order,
+// a window at a time, the whole call bounded by the topology's
+// PublishTimeout. It sends no window after one with a row the stream did not
+// store, and reports every row it did store, those behind a refused one of
+// their window included. The rows keep the time their partition accepted them
+// and the trace context they were published with. It never creates anything.
+func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored []bool, err error) {
+	stored = make([]bool, len(msgs))
 	if len(msgs) == 0 {
-		return 0, nil
+		return stored, nil
 	}
 	rows := make([]*nats.Msg, len(msgs))
 	for i, m := range msgs {
 		if m.origin == "" {
-			return 0, fmt.Errorf("defer: message %d on %s did not come off the ingest queue", i, m.topicKey)
+			return stored, fmt.Errorf("defer: message %d on %s did not come off the ingest queue", i, m.topicKey)
 		}
 		out := nats.NewMsg(e.topo.Prefix + ".deferred." + m.topicKey)
 		out.Data = m.Data
@@ -98,8 +100,9 @@ func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored int, 
 	deadline, _ := spanCtx.Deadline()
 
 	opts := []jetstream.PublishOpt{jetstream.WithExpectStream(e.deferred), jetstream.WithRetryAttempts(0)}
-	for stored < len(rows) && err == nil {
-		window := rows[stored:min(len(rows), stored+deferredWindow)]
+	kept := 0
+	for next := 0; next < len(rows) && err == nil; {
+		window := rows[next:min(len(rows), next+deferredWindow)]
 		futures := make([]jetstream.PubAckFuture, 0, len(window))
 		for _, out := range window {
 			f, perr := e.deferredJS.PublishMsgAsync(out, append(opts, jetstream.WithStallWait(max(time.Until(deadline), time.Millisecond)))...)
@@ -110,9 +113,8 @@ func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored int, 
 			futures = append(futures, f)
 		}
 		// Every answer is waited for, so a later Defer never finds this one's
-		// rows still in flight; the count stops at the first row not stored.
-		failed := false
-		for _, f := range futures {
+		// rows still in flight.
+		for i, f := range futures {
 			var ferr error
 			select {
 			case <-f.Ok():
@@ -120,16 +122,14 @@ func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored int, 
 			case <-spanCtx.Done():
 				ferr = spanCtx.Err()
 			}
-			switch {
-			case ferr == nil && !failed:
-				stored++
-			case ferr != nil && !failed:
-				failed = true
-				if err == nil {
-					err = ferr
-				}
+			if ferr == nil {
+				stored[next+i] = true
+				kept++
+			} else if err == nil {
+				err = ferr
 			}
 		}
+		next += len(window)
 	}
 	if err == nil {
 		return stored, nil
@@ -140,7 +140,7 @@ func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored int, 
 	if errors.Is(err, jetstream.ErrAsyncPublishTimeout) {
 		err = fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
-	return stored, fmt.Errorf("defer: %d of %d rows not stored: %w", len(rows)-stored, len(rows), e.publishError(e.deferred, err))
+	return stored, fmt.Errorf("defer: %d of %d rows not stored: %w", len(rows)-kept, len(rows), e.publishError(e.deferred, err))
 }
 
 // deferredConsumer is the consumer table's deferred rows are read through,

@@ -218,15 +218,24 @@ func (w *IngestWorker) deferRows(ctx context.Context, tableName string, msgs []p
 		raw[i] = pm.msg
 	}
 	stored, err := w.deferrer.Defer(context.WithoutCancel(ctx), raw)
-	if err != nil {
-		w.warnDeferred(ctx, "rows could not be moved to the deferred queue; they go back to their shard, where they count against its max_ack_pending until they are written", msgs[0].tenant, tableName, err)
-		w.retryLater(ctx, tableName, msgs[stored:], wait, reason)
+	// Every row stored is acked, one behind a row that was not included: left
+	// on its unit too, it would be written from both places.
+	var kept, back []parsedMsg
+	for i, pm := range msgs {
+		if i < len(stored) && stored[i] {
+			kept = append(kept, pm)
+		} else {
+			back = append(back, pm)
+		}
 	}
-	if stored == 0 {
+	if len(back) > 0 {
+		w.warnDeferred(ctx, "rows could not be moved to the deferred queue; they go back to their shard, where they count against its max_ack_pending until they are written", msgs[0].tenant, tableName, err)
+		w.retryLater(ctx, tableName, back, wait, reason)
+	}
+	if len(kept) == 0 {
 		return false
 	}
-	kept := msgs[:stored]
-	deferredCounter.Add(ctx, int64(stored), observability.MetricAttrs(ctx, attribute.String("table", tableName)))
+	deferredCounter.Add(ctx, int64(len(kept)), observability.MetricAttrs(ctx, attribute.String("table", tableName)))
 	// Acked in the background like a written batch's (handleSuccess). A row
 	// whose ack fails comes back from its unit and is deferred again, which the
 	// deferred queue stores once inside its duplicate window.
