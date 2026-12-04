@@ -10,9 +10,9 @@ data_dir: ./data
 
 # The work this process runs; every role by default. A split (one Deployment
 # per role) needs mq.backend: nats and, wherever ingest runs,
-# coord.backend: nats (there is no sweeper under nats); separate api and ingest processes also need
+# coord.backend: nats; separate api and ingest processes also need
 # cache.backend: redis. Boot refuses a split the backends cannot serve.
-roles: [api, ingest, sweeper]
+roles: [api, ingest]
 # Names this process: on every log line after boot config loads, as service.instance.id in its
 # telemetry, and a lease's holder under coord.backend: nats. Empty means <hostname>-<8 hex>, fresh at every boot.
 instance_id: ""
@@ -74,11 +74,12 @@ mq:
   # The ingest worker's consumer, on either backend. ack_wait is the
   # redelivery timeout: it must cover a table's batch wait plus its insert,
   # or a batch still inserting is redelivered and inserted twice. A flush
-  # stops a tenth of it, at most 5s, ahead of it, so every tenant's
-  # max_batch_wait_ms + insert_timeout (35s at the seeds) must stay under
-  # what that leaves (55s of 60s). Check them before lowering it: one at or
-  # above that refuses boot over a flat settings directory and leaves that
-  # tenant with no limits over a nested one.
+  # stops a margin ahead of it (a tenth of it, at most 5s, plus the 5s a
+  # replay history write may take), so every tenant's max_batch_wait_ms +
+  # insert_timeout (35s at the seeds) must stay under what that leaves (50s
+  # of 60s). Check them before lowering it: one at or above that refuses
+  # boot over a flat settings directory and leaves that tenant with no
+  # limits over a nested one.
   # max_ack_pending caps the rows delivered and unacked per tenant queue
   # (per shard under nats, where the durables must agree: wavehouse mq
   # manifests --ack-wait --max-ack-pending), and with it the worker's

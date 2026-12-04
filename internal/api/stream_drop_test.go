@@ -101,8 +101,8 @@ func (c *slowClient) Write(p []byte) (int, error) {
 	return c.ResponseRecorder.Write(p)
 }
 
-// goneClient takes the handshake and the schema frame, then fails every
-// write: a client that has disconnected.
+// goneClient takes the handshake, the schema frame and the resume point a
+// stream opens with, then fails every write: a client that has disconnected.
 type goneClient struct {
 	*httptest.ResponseRecorder
 	writes int
@@ -110,7 +110,7 @@ type goneClient struct {
 
 func (c *goneClient) Write(p []byte) (int, error) {
 	c.writes++
-	if c.writes > 2 {
+	if c.writes > 3 {
 		return 0, errors.New("broken pipe")
 	}
 	return c.ResponseRecorder.Write(p)

@@ -541,7 +541,7 @@ func TestWriteMetrics_DeadlineHandBackIsARetryOfItsOwnReason(t *testing.T) {
 	w.now = func() time.Time { return clock }
 	lim.InsertTimeout = 30 * time.Second
 	cut := parseAll(t, w, newIngestMsg(t, "events", "", map[string]any{"id": 3}))
-	w.flushTable(context.Background(), "events", cut, lim, ok, clock.Add(-50*time.Second), triggerTimer, true)
+	w.flushTable(context.Background(), "events", cut, lim, ok, clock.Add(-45*time.Second), triggerTimer, true) // 5s left of the 50s
 	wait()
 	got = read()
 	assert.Equal(t, map[string]int64{retryDeadline: 3}, got.retriesBy)

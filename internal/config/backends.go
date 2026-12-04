@@ -39,7 +39,8 @@ type MQ struct {
 	// within it is delivered again. It must cover a batch's wait and its one
 	// INSERT (each tenant's ingest.max_batch_wait_ms plus
 	// clickhouse.insert_timeout, which must stay under it less a tenth of
-	// it, at most 5s, checked when the tenant's settings are adopted), or
+	// it, at most 5s, and the 5s a replay history write may take, checked
+	// when the tenant's settings are adopted), or
 	// rows still being inserted are redelivered and inserted twice. A flush
 	// that runs more INSERTs, or waited behind its table's previous one,
 	// stops that margin ahead of it (internal/ingest).
@@ -189,8 +190,8 @@ func (d DedupeDynamoDBConfig) validate() error {
 	return nil
 }
 
-// CoordBackend names where leases are held: the sweeper's on the embedded
-// MQ, and the ingest processes' on a shared one.
+// CoordBackend names where leases are held: the ingest processes' shard
+// leases on a shared MQ. Nothing takes one on the embedded MQ.
 type CoordBackend string
 
 // CoordLocal holds leases in this process, which is enough while no other

@@ -29,11 +29,12 @@ import (
 )
 
 // Queue is what the worker needs from the MQ: a durable consumer on the
-// ingest queue and somewhere to park what it cannot write. mq.Broker
-// satisfies it.
+// ingest queue, somewhere to park what it cannot write, and somewhere to
+// record what it wrote, for replay. mq.Broker satisfies it.
 type Queue interface {
 	mq.ConsumerManager
 	mq.DeadLetterer
+	mq.Recorder
 }
 
 type parsedMsg struct {
@@ -54,7 +55,13 @@ func columnSignature(cols []string) string {
 }
 
 type IngestWorker struct {
-	dlq mq.DeadLetterer
+	// queue is where a row the worker cannot write is parked, and where a
+	// written one is recorded before its ack, so a replay still finds it once
+	// the queue has let it go (handleSuccess).
+	queue interface {
+		mq.DeadLetterer
+		mq.Recorder
+	}
 	// failed carries the one error that ends the worker on its own — the
 	// consumer could not start, or delivery ended underneath it. Buffered so
 	// the dispatch loop never blocks on a caller that has already gone.
@@ -259,7 +266,7 @@ func StartIngestWorker(
 	}
 
 	worker := &IngestWorker{
-		dlq:        queue,
+		queue:      queue,
 		failed:     make(chan error, 1),
 		clients:    chconn.NewHTTPClients(ingestHTTPClient),
 		cache:      cache,
@@ -508,14 +515,18 @@ func nakAbandoned(m *mq.Message) {
 	}
 }
 
-// flushMarginMax caps FlushMargin.
+// flushMarginMax caps the part of FlushMargin that scales with the ack wait.
 const flushMarginMax = 5 * time.Second
 
 // FlushMargin is how long before a batch's ack wait runs out its flush stops
-// writing: a tenth of the ack wait, at most flushMarginMax. It is the time
-// the flush cannot see or spend: a row's way from the broker to this
-// process, the ack after the last INSERT, which the broker confirms once it
-// is on disk, and the broker's own granularity in redelivering. The bound
+// writing: a tenth of the ack wait, at most flushMarginMax, plus
+// mq.RecordTimeout. It is the time the flush cannot see or spend: a row's
+// way from the broker to this process, the ack after the last INSERT, which
+// the broker confirms once it is on disk, the broker's own granularity in
+// redelivering, and, between a batch's INSERT and its acks, the write that
+// records it in the replay history (record), which a history that does not
+// answer holds for mq.RecordTimeout: the whole success path, not the
+// INSERTs alone, stays ahead of the ack wait. The bound
 // holds while those fit inside it: the broker's ack wait started when it
 // delivered the row, which the worker sees only as the row's receipt. The
 // adoption-time rule keeps a batch's wait plus one INSERT
@@ -527,7 +538,7 @@ const flushMarginMax = 5 * time.Second
 // (a sum just under the rule's limit) that INSERT is cut short too, and a
 // hang ends at the flush's deadline, with no backoff.
 func FlushMargin(ackWait time.Duration) time.Duration {
-	return min(ackWait/10, flushMarginMax)
+	return min(ackWait/10, flushMarginMax) + mq.RecordTimeout
 }
 
 // flushDeadline is when the flush of a batch stops writing: the consumer's
@@ -1231,12 +1242,14 @@ func (w *IngestWorker) handleSuccess(ctx context.Context, tableName string, msgs
 	// so the first row names whose namespaces the insert changed.
 	w.invalidate(ctx, msgs[0].tenant, tableName, msgs)
 
-	// Ack in the background, tracked on ackWg. DoubleAck is fsync-bound
-	// (SyncAlways) and slow, so it must stay off the insert path. dispatchLoop
-	// drains ackWg only after every tableLoop has returned, so each Add here
-	// happens-before that Wait — no race, no reliance on synchronous flushing.
+	// Record, then ack, in the background, tracked on ackWg: both wait on the
+	// broker's disk (the embedded one syncs every write), so they stay off the
+	// insert path. dispatchLoop drains ackWg only after every tableLoop has
+	// returned, so each Add here happens-before that Wait — no race, no
+	// reliance on synchronous flushing.
 	w.ackWg.Go(func() {
 		defer observability.Crash("ingest_worker", slog.String("tenant", msgs[0].tenant.String()), slog.String("table", tableName))
+		w.record(context.WithoutCancel(ctx), tableName, msgs)
 		var acks sync.WaitGroup
 		for _, pm := range msgs {
 			acks.Go(func() {
@@ -1248,6 +1261,22 @@ func (w *IngestWorker) handleSuccess(ctx context.Context, tableName string, msgs
 		}
 		acks.Wait()
 	})
+}
+
+// record files a written batch in the replay history, in its order, before
+// the acks let the queue drop it: from then on the history is the only place a
+// replay finds the rows. Best effort, as the history always was: the rows are
+// in ClickHouse, and one left unacked would be written again, so a failure is
+// logged and the acks go ahead. Those rows are missing from replays.
+func (w *IngestWorker) record(ctx context.Context, tableName string, msgs []parsedMsg) {
+	written := make([]*mq.Message, len(msgs))
+	for i, pm := range msgs {
+		written[i] = pm.msg
+	}
+	if err := w.queue.Record(ctx, written); err != nil {
+		slog.WarnContext(ctx, "written rows were not all recorded for replay; they are acked all the same, and a replay will not send the ones left out",
+			"tenant", msgs[0].tenant, "table", tableName, "rows", len(msgs), "error", err)
+	}
 }
 
 // invalidate bumps the cache namespaces a batch of inserts into tableName
@@ -1368,7 +1397,7 @@ func (w *IngestWorker) sendToDLQ(ctx context.Context, tableName string, pm parse
 // the stream, so the next redelivery parks a second copy — counting the first
 // would overstate the total by one per retry.
 func (w *IngestWorker) parkOnDLQ(ctx context.Context, msg *mq.Message, tableName, errMsg string) bool {
-	pubErr := w.dlq.DeadLetter(ctx, msg,
+	pubErr := w.queue.DeadLetter(ctx, msg,
 		mq.WithHeader("X-DLQ-Table", tableName),
 		mq.WithHeader("X-DLQ-Error", errMsg),
 		mq.WithHeader("X-DLQ-Timestamp", time.Now().UTC().Format(time.RFC3339)),

@@ -129,7 +129,8 @@ type ClickHouseConfig struct {
 	// flush cut it short ahead of the ack wait, when it goes back to the
 	// queue at once. With ingest.max_batch_wait_ms it must stay under the
 	// queue's redelivery timeout (boot config's `mq.ack_wait`) less a tenth
-	// of it, at most 5s, which only the server can check: see internal/app.
+	// of it, at most 5s, and the 5s a replay history write may take, which
+	// only the server can check: see internal/app.
 	InsertTimeout *int `json:"insert_timeout"`
 	// TLS is the TLS wiring of both hops: `enabled` switches the native
 	// protocol to TLS, `http_scheme` stays the HTTP hop's switch, and the
@@ -254,7 +255,8 @@ type IngestConfig struct {
 	// ends). Must be >= 1. With the insert's own deadline
 	// (clickhouse.insert_timeout) it must stay under the queue's redelivery
 	// timeout (boot config's `mq.ack_wait`) less a tenth of it, at most 5s,
-	// which only the server can check: see internal/app.
+	// and the 5s a replay history write may take, which only the server
+	// can check: see internal/app.
 	MaxBatchWaitMS *int `json:"max_batch_wait_ms"`
 	// RetryBackoffMax caps, in seconds (>= 1), the backoff a ClickHouse
 	// that cannot take the tenant's inserts is retried under: the delay
@@ -301,7 +303,7 @@ const MaxKeepaliveBuckets = 100
 const MaxSubscriberQueue = 10_000
 
 // StreamConfig tunes GET /v1/stream: the tenant's SSE keepalive wheel, how
-// much NATS history the Active Sweeper keeps for its gap-fill, and each
+// long the queue keeps a written row for its gap-fill, and each
 // connection's outbound queue. Keepalives are set to the proxy in front of
 // the tenant's streams, the gap window is its replay budget and the queue is
 // how far a slow client may fall behind before frames are dropped, all of
@@ -315,9 +317,14 @@ type StreamConfig struct {
 	// KeepaliveBuckets spreads the keepalive writes across the interval so
 	// each tick nudges ~1/N of live streams. Must be in 1-MaxKeepaliveBuckets.
 	KeepaliveBuckets *int `json:"keepalive_buckets"`
-	// GapWindowMinutes is how many minutes of ACKed messages the sweeper
-	// keeps in NATS for SSE gap-fill (Last-Event-ID replay). Must be >= 0;
-	// applies from the next sweep.
+	// GapWindowMinutes is how many minutes a row stays replayable for SSE
+	// gap-fill (Last-Event-ID replay) once the ingest worker has written it;
+	// a row still waiting to be written is replayable whatever its age. Must
+	// be >= 0. On the embedded queue it is the age limit of the tenant's
+	// replay history: 0 keeps no written row, and a reload applies it to the
+	// rows already kept, a shorter window expiring the older ones at once.
+	// Under mq.backend: nats the history stream's max_age, the operator's,
+	// decides for every tenant, and this value is only checked against it.
 	GapWindowMinutes *int `json:"gap_window_minutes"`
 	// SubscriberQueue is each connection's outbound queue, in frames: how
 	// many event frames may wait for a slow client before the ones that do
@@ -328,14 +335,18 @@ type StreamConfig struct {
 
 // MQConfig sizes the tenant's message queue on disk.
 type MQConfig struct {
-	// MaxBytesGB caps the tenant's ingest queue (its dead-letter queue gets a
-	// tenth of it). Must be >= 1. A reload updates the live queues in place:
+	// MaxBytesGB caps the tenant's ingest queue on the embedded queue, the
+	// rows not yet written (its dead-letter queue and its replay history get
+	// a tenth of it each, on top). Under mq.backend: nats it is recorded and
+	// enforces nothing: the streams' limits are the operator's, and a reload
+	// changes none. Must be >= 1. A reload updates the live queues in place:
 	// growing takes effect immediately; shrinking below what is currently
-	// buffered makes the ingest queue refuse new publishes (DiscardNew → 503
-	// backpressure) until the sweeper purges it back under the limit —
-	// nothing already buffered is dropped — and a dead-letter queue holding
+	// queued makes the ingest queue refuse new publishes (DiscardNew → 503
+	// backpressure) until the worker has written it back under the limit —
+	// nothing already queued is dropped — and a dead-letter queue holding
 	// more than a tenth of the new budget keeps what it holds rather than
-	// dropping its oldest rows.
+	// dropping its oldest rows. The replay history drops its oldest rows to
+	// fit, which are in ClickHouse.
 	MaxBytesGB *int `json:"max_bytes_gb"`
 }
 
