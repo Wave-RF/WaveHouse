@@ -3,24 +3,27 @@
 # file storage, and an account holding two users —
 #   nack       the JetStream controller that applies jetstream.yaml (full access)
 #   wavehouse  WaveHouse itself, with exactly the permissions it needs: it can
-#              publish to its ingest, history and dead-letter subjects,
+#              publish to its ingest, history, dead-letter and deferred subjects,
 #              subscribe to the live subject the partitions republish to,
 #              consume, unpin and reset its shard durables, read a stream's
-#              messages without a consumer, read and write the lease keys in
-#              the coord bucket, and cannot create, change, purge or delete a
-#              stream or bucket, or create a durable on an ingest partition.
+#              messages without a consumer, create, consume and delete its
+#              own consumers on the history and deferred streams, read and write
+#              the lease keys in the coord bucket, and cannot create, change,
+#              purge or delete a stream or bucket, or create a consumer on an
+#              ingest partition.
 # Passwords come from Secrets through the container env; `<< $VAR >>` is the
 # chart's syntax for an unquoted NATS config variable.
 #
 # The wavehouse user's permissions are for the default subject prefix (wh),
-# history stream (WH_HISTORY), shard durables (wh-ingest-<shard>) and lease
-# bucket (wh_coord), with 8 shards per partition as in jetstream.yaml: they
-# name every shard's durable, so regenerate them with
-# `wavehouse mq permissions --shards <V>` (add --js-domain <D> when
-# mq.nats.js_domain is set). A test keeps them in step with WaveHouse, and the
-# conformance tests connect with them verbatim. WaveHouse refuses to boot when
-# they do not let it pull every shard's durable, read every partition's
-# waiting rows, record on the history, or subscribe to the live subject.
+# history stream (WH_HISTORY), deferred stream (WH_DEFERRED), shard durables
+# (wh-ingest-<shard>) and lease bucket (wh_coord), with 8 shards per
+# partition as in jetstream.yaml: they name every shard's durable, so
+# regenerate them with `wavehouse mq permissions --shards <V>` (add
+# --js-domain <D> when mq.nats.js_domain is set). A test keeps them in step
+# with WaveHouse, and the conformance tests connect with them verbatim.
+# WaveHouse refuses to boot when they do not let it pull every shard's
+# durable, read every partition's waiting rows, record on the history, hold a
+# row on the deferred stream and read it back, or subscribe to the live subject.
 #
 # The reads without a consumer ($JS.API.DIRECT.GET.* and
 # $JS.API.STREAM.MSG.GET.*, which an SSE replay reads a partition's waiting
@@ -61,6 +64,7 @@ config:
                   - wh.ingest.>
                   - wh.hist.>
                   - wh.dlq.>
+                  - wh.deferred.>
                   - $JS.API.INFO
                   - $JS.API.STREAM.NAMES
                   - $JS.API.STREAM.INFO.*
@@ -111,6 +115,11 @@ config:
                   - $JS.API.CONSUMER.CREATE.WH_HISTORY.>
                   - $JS.API.CONSUMER.MSG.NEXT.WH_HISTORY.>
                   - $JS.API.CONSUMER.DELETE.WH_HISTORY.>
+                  - $JS.API.CONSUMER.CREATE.WH_DEFERRED.>
+                  - $JS.API.CONSUMER.MSG.NEXT.WH_DEFERRED.>
+                  - $JS.API.CONSUMER.DELETE.WH_DEFERRED.>
+                  - $JS.ACK.WH_DEFERRED.>
+                  - $JS.ACK.*.*.WH_DEFERRED.>
                   - $KV.wh_coord.lease.>
                   - $JS.API.DIRECT.GET.KV_wh_coord.$KV.wh_coord.lease.>
                 deny:

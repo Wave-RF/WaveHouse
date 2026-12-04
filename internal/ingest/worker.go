@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wave-RF/WaveHouse/internal/cache"
@@ -37,6 +38,8 @@ type Queue interface {
 	mq.Recorder
 }
 
+// A parsedMsg with no msg is not a row: it tells a table's loop that the
+// table has rows on the deferred queue (tableBatcher.adopt).
 type parsedMsg struct {
 	msg       *mq.Message
 	tenant    tenant.ID // whose table it is: the topic the message arrived on names it (#583)
@@ -62,6 +65,11 @@ type IngestWorker struct {
 		mq.DeadLetterer
 		mq.Recorder
 	}
+	// deferrer is the queue as one that can defer rows, nil for a queue that
+	// cannot: where the rows of a table whose ClickHouse cannot take them
+	// wait, off the delivery unit they shared with other tables
+	// (mq.Deferrer).
+	deferrer mq.Deferrer
 	// failed carries the one error that ends the worker on its own — the
 	// consumer could not start, or delivery ended underneath it. Buffered so
 	// the dispatch loop never blocks on a caller that has already gone.
@@ -102,6 +110,9 @@ type IngestWorker struct {
 	// now reads the clock for the backoffs and the flush deadlines; nil is
 	// time.Now (tests set it).
 	now func() time.Time
+	// deferredWarned is when a failure of the deferred queue was last logged,
+	// in Unix nanoseconds (warnDeferred).
+	deferredWarned atomic.Int64
 
 	// wg tracks the dispatch loop; ackWg tracks backgrounded DoubleAck goroutines.
 	// Separate so shutdown can drain inserts (wg → tableWg) before waiting on the
@@ -137,20 +148,24 @@ func newPoisonCounter(m metric.Meter) (metric.Int64Counter, error) {
 
 // retryCounter counts rows handed back to the MQ for a retry, by reason: the
 // chconn.Class of the failure when ClickHouse could not take them
-// (unavailable, denied, unknown), backoff for rows turned away without a
-// try while their pool was backing off, unconfigured for the rows of a
-// served tenant with no ingest limits adopted, or deadline for the rows a
-// flush had not written when its batch's ack wait was nearly out
-// (flushDeadline). A sustained rate is an outage, a refused config.json, or
-// flushes that take longer than the ack wait allows, holding rows in the
-// queue; none of them reach the DLQ.
+// (unavailable, denied, unknown), backoff for rows turned away without a try
+// while their pool was backing off, unconfigured for the rows of a served
+// tenant with no ingest limits adopted, deadline for the rows a flush had not
+// written when its batch's ack wait was nearly out (flushDeadline), or
+// deferred for rows whose table has rows on the deferred queue ahead of them.
+// A sustained rate is an outage, a refused config.json, or flushes that take
+// longer than the ack wait allows, holding rows in the queue; none of them
+// reach the DLQ. Over a queue that can defer rows, a row ClickHouse could not
+// take is moved there instead and counted by deferredCounter, so it is counted
+// here only when it could not be moved, or when it was read back from there
+// and still could not be written.
 var retryCounter, _ = newRetryCounter(otel.Meter("wavehouse-ingest"))
 
 // newRetryCounter builds the counter on m (a test builds it on its own meter).
 func newRetryCounter(m metric.Meter) (metric.Int64Counter, error) {
 	return m.Int64Counter(
 		"wavehouse_ingest_retries_total",
-		metric.WithDescription("Rows handed back to the ingest queue for a retry — ClickHouse could not take them, their tenant has no ingest limits adopted, or their flush ran out of the ack wait — by reason"),
+		metric.WithDescription("Rows handed back to the ingest queue for a retry — ClickHouse could not take them, their tenant has no ingest limits adopted, their flush ran out of the ack wait, or their table has deferred rows ahead of them — by reason"),
 	)
 }
 
@@ -265,8 +280,10 @@ func StartIngestWorker(
 		return nil, nil, err
 	}
 
+	deferrer, _ := queue.(mq.Deferrer)
 	worker := &IngestWorker{
 		queue:      queue,
+		deferrer:   deferrer,
 		failed:     make(chan error, 1),
 		clients:    chconn.NewHTTPClients(ingestHTTPClient),
 		cache:      cache,
@@ -424,14 +441,11 @@ func (w *IngestWorker) dispatchLoop(ctx context.Context, cons mq.Consumer) {
 		w.ackWg.Wait()
 	}
 
-	// route hands a message to its table's loop. A tableLoop only blocks in
-	// its final drain, which starts after the last route, so the send waits
-	// at most for the loop to take the rows ahead of it.
-	route := func(m *mq.Message) {
-		pm, ok := w.parseMsg(flushCtx, m)
-		if !ok {
-			return // unreadable envelope: parked on the DLQ (or acked-and-dropped) in parseMsg
-		}
+	// send hands pm to its table's loop, starting the loop at the table's
+	// first. A tableLoop only blocks in its final drain, which starts after
+	// the last send, so the send waits at most for the loop to take the rows
+	// ahead of it.
+	send := func(pm parsedMsg) {
 		key := batchKey{tenant: pm.tenant, table: pm.tableName}
 		ch, exists := tableChans[key]
 		if !exists {
@@ -449,10 +463,33 @@ func (w *IngestWorker) dispatchLoop(ctx context.Context, cons mq.Consumer) {
 			id, table, in := pm.tenant, pm.tableName, ch
 			tableWg.Go(func() {
 				defer observability.Crash("ingest_worker", slog.String("tenant", id.String()), slog.String("table", table))
-				w.tableLoop(flushCtx, table, in)
+				w.tableLoop(flushCtx, id, table, in)
 			})
 		}
 		ch <- pm
+	}
+	// route hands a message to its table's loop.
+	route := func(m *mq.Message) {
+		pm, ok := w.parseMsg(flushCtx, m)
+		if !ok {
+			return // unreadable envelope: parked on the DLQ (or acked-and-dropped) in parseMsg
+		}
+		send(pm)
+	}
+
+	// The tables with rows on the deferred queue that are this process's to
+	// write, read on a goroutine of its own and handed to their loops here:
+	// one deferred by a process that is gone, or before this one last started,
+	// has no row of its own on the way to say so.
+	var found chan []mq.Topic
+	if w.deferrer != nil {
+		found = make(chan []mq.Topic)
+		scanCtx, stopScan := context.WithCancel(ctx)
+		defer stopScan()
+		go func() {
+			defer observability.Crash("ingest_worker")
+			w.scanDeferred(scanCtx, found)
+		}()
 	}
 
 	for {
@@ -473,6 +510,10 @@ func (w *IngestWorker) dispatchLoop(ctx context.Context, cons mq.Consumer) {
 			return
 		case m := <-msgChan:
 			route(m)
+		case tables := <-found:
+			for _, t := range tables {
+				send(parsedMsg{tenant: t.Tenant, tableName: t.Table})
+			}
 		}
 	}
 }
@@ -591,13 +632,15 @@ func (w *IngestWorker) insertBy(ctx context.Context, tableName string, columns [
 // goroutine started in requestFlush — and it operates on a private copy of the
 // rows, never on these fields, so there is no shared mutable state.
 //
-// Coalescing: at most one flush runs per tenant table at a time. A size or timer
-// trigger that fires while a flush is in flight is deferred (queued) and
-// runs the moment the slot frees. A flush *completing* is not itself a trigger,
-// so a partial batch left behind keeps waiting for its own size/timer.
+// Coalescing: at most one flush runs per tenant table at a time. A size or
+// timer trigger that fires while a flush is in flight is latched (queued) and
+// runs the moment the slot frees. A flush *completing* is not itself a
+// trigger, so a partial batch left behind keeps waiting for its own
+// size/timer.
 type tableBatcher struct {
-	w     *IngestWorker
-	table string
+	w      *IngestWorker
+	tenant tenant.ID
+	table  string
 
 	batch []parsedMsg
 	// bytes is the batch's rows' JSON so far, against limits.MaxBatchBytes.
@@ -617,6 +660,20 @@ type tableBatcher struct {
 	// no flush is running. Because a receive on a nil channel blocks forever, the
 	// "case <-b.flushing" arm in tableLoop is automatically inert while idle.
 	flushing chan struct{}
+	// outcome is what the flush in flight found, written by its goroutine
+	// before it closes flushing.
+	outcome *flushOutcome
+
+	// deferred is whether the table has rows on the deferred queue, as far as
+	// this loop knows: its own flush moved some there, or the worker found
+	// some (adopt). While it is set, every flush reads those rows back before
+	// it writes its own batch, and moves the batch behind them if it could not
+	// read them all, so the table's rows are written in the order they were
+	// accepted (flushBatch); drain is the timer that runs such a flush when no
+	// batch asks for one. adopted is an adopt that arrived while a flush was
+	// in flight, which that flush's outcome must not undo.
+	deferred, adopted bool
+	drain             *time.Timer
 
 	// queued is the trigger of a flush asked for while another was in
 	// flight, latched so onFlushDone starts it as soon as that flush
@@ -637,18 +694,23 @@ func (b *tableBatcher) received(pm parsedMsg) time.Time {
 	return b.w.clock()
 }
 
-func newTableBatcher(w *IngestWorker, table string) *tableBatcher {
-	t := time.NewTimer(time.Hour)
+func newTableBatcher(w *IngestWorker, id tenant.ID, table string) *tableBatcher {
+	t, drain := time.NewTimer(time.Hour), time.NewTimer(time.Hour)
 	t.Stop() // created disarmed; armed when the first row of a batch arrives, with its tenant's wait
-	return &tableBatcher{w: w, table: table, timer: t}
+	drain.Stop()
+	return &tableBatcher{w: w, tenant: id, table: table, timer: t, drain: drain}
 }
 
-// add appends a row, reading the tenant's limits and arming the deadline
-// timer on the first row of a batch, and requesting a flush once the batch's
-// rows' JSON reaches the byte target. A row whose ClickHouse pool is inside a
+// add appends a row, reading the tenant's limits and arming the deadline timer
+// on the first row of a batch, and requesting a flush once the batch's rows'
+// JSON reaches the byte target. A row whose ClickHouse pool is inside a
 // backoff window is handed straight back to the MQ instead: holding it here
 // would only pin it in memory until a flush that is certain to hand it back,
-// so the backlog of an outage stays in the queue, not in the worker.
+// so the backlog of an outage stays in the queue, not in the worker. Over a
+// queue that can defer rows such a row is batched like any other, and its
+// flush moves the batch to the deferred queue (deferRows): a row handed back
+// keeps its place under its delivery unit's cap, and a batch is one round
+// trip.
 func (b *tableBatcher) add(ctx context.Context, pm parsedMsg) {
 	ceiling := func() time.Duration { // the tenant's cap, for a backoff tenants share (backoff.adopt)
 		if len(b.batch) > 0 {
@@ -660,9 +722,11 @@ func (b *tableBatcher) add(ctx context.Context, pm parsedMsg) {
 	// waiting resolves the target only while a backoff is open, and the
 	// retry reuses it rather than resolving it again on this per-row path.
 	var t chconn.Target
-	if wait, ok := b.w.backoffs.waiting(func() chconn.Target { t = b.w.target(pm.tenant); return t }, b.table, b.w.clock(), ceiling); ok {
-		b.w.retryLater(withMetricTenant(ctx, pm.tenant, t), b.table, []parsedMsg{pm}, wait, "backoff")
-		return
+	if b.w.deferrer == nil {
+		if wait, ok := b.w.backoffs.waiting(func() chconn.Target { t = b.w.target(pm.tenant); return t }, b.table, b.w.clock(), ceiling); ok {
+			b.w.retryLater(withMetricTenant(ctx, pm.tenant, t), b.table, []parsedMsg{pm}, wait, "backoff")
+			return
+		}
 	}
 	if len(b.batch) == 0 {
 		// Every row of this loop is one tenant's (dispatchLoop keys its
@@ -670,7 +734,7 @@ func (b *tableBatcher) add(ctx context.Context, pm parsedMsg) {
 		// the batch; read once per batch, so a reload lands between
 		// batches, never inside one.
 		lim, ok := b.w.limits(pm.tenant)
-		if !ok {
+		if !ok && b.w.deferrer == nil {
 			if t = b.w.target(pm.tenant); t.URL != "" {
 				// Served and on a pool, but no limits adopted: its values were
 				// refused against the ack wait, with none to keep (internal/app).
@@ -685,7 +749,8 @@ func (b *tableBatcher) add(ctx context.Context, pm parsedMsg) {
 		}
 		// A tenant with no limits and no pool — no longer served, or served
 		// with both refused — has its rows flushed at once, zero limits, to
-		// be parked (flushTable).
+		// be parked (flushTable); so has one with a pool and no limits over
+		// a queue that can defer rows, to be deferred.
 		b.limits, b.ok, b.started = lim, ok, b.received(pm)
 		if ok {
 			b.timer.Reset(lim.MaxBatchWait)
@@ -727,13 +792,56 @@ func (b *tableBatcher) requestFlush(ctx context.Context, trigger string, waited 
 	b.batch, b.bytes = nil, 0
 	b.queued = ""
 	b.timer.Stop() // this batch is leaving, so drop its deadline
-	done := make(chan struct{})
-	b.flushing = done
+	b.start(ctx, rows, lim, ok, started, trigger, waited)
+}
+
+// start runs one flush of rows on a goroutine of its own, the table's only
+// one until it reports (flushing).
+func (b *tableBatcher) start(ctx context.Context, rows []parsedMsg, lim Limits, ok bool, started time.Time, trigger string, waited bool) {
+	done, out, deferred := make(chan struct{}), new(flushOutcome), b.deferred
+	b.flushing, b.outcome, b.adopted = done, out, false
 	go func() {
-		defer observability.Crash("ingest_worker", slog.String("tenant", rows[0].tenant.String()), slog.String("table", b.table))
-		b.w.flushTable(ctx, b.table, rows, lim, ok, started, trigger, waited)
+		defer observability.Crash("ingest_worker", slog.String("tenant", b.tenant.String()), slog.String("table", b.table))
+		*out = b.w.flushBatch(ctx, b.tenant, b.table, rows, lim, ok, started, trigger, waited, deferred, true)
 		close(done)
 	}()
+}
+
+// requestDrain is the drain timer's: a flush of no batch, which only reads
+// the table's deferred rows back. The flush in flight, if any, reads them, and
+// sets the timer again when it is done.
+func (b *tableBatcher) requestDrain(ctx context.Context) {
+	if !b.deferred || b.flushing != nil {
+		return
+	}
+	b.start(ctx, nil, Limits{}, false, time.Time{}, "", false)
+}
+
+// adopt marks the table as having rows on the deferred queue, which the worker
+// found there (scanDeferred), and has them read at once if no flush is running.
+func (b *tableBatcher) adopt() {
+	if b.deferred {
+		return
+	}
+	b.deferred, b.adopted = true, b.flushing != nil
+	if b.flushing == nil {
+		b.drain.Reset(0)
+	}
+}
+
+// settle takes the outcome of the flush that just finished: whether the
+// table still has deferred rows, and when to read them next.
+func (b *tableBatcher) settle() {
+	var out flushOutcome
+	if b.outcome != nil {
+		out = *b.outcome
+	}
+	b.flushing, b.outcome = nil, nil
+	b.deferred, b.adopted = out.deferred || b.adopted, false
+	b.drain.Stop()
+	if b.deferred {
+		b.drain.Reset(out.again)
+	}
 }
 
 // onFlushDone frees the in-flight slot. It starts the next flush only if a
@@ -742,7 +850,7 @@ func (b *tableBatcher) requestFlush(ctx context.Context, trigger string, waited 
 // waiting for its own size or timer trigger — a flush completing is not
 // itself a trigger.
 func (b *tableBatcher) onFlushDone(ctx context.Context) {
-	b.flushing = nil
+	b.settle()
 	if b.queued != "" {
 		b.requestFlush(ctx, b.queued, true)
 	}
@@ -758,26 +866,32 @@ func (b *tableBatcher) drainAndExit(ctx context.Context) {
 	waited := b.flushing != nil
 	if waited {
 		<-b.flushing
+		b.settle()
 	}
+	b.drain.Stop()
 	if len(b.batch) > 0 {
 		trigger := triggerShutdown
 		if b.queued != "" {
 			trigger = b.queued
 		}
-		b.w.flushTable(ctx, b.table, b.batch, b.limits, b.ok, b.started, trigger, waited)
+		// A table with deferred rows has its remainder moved behind them, not
+		// written ahead of them, and a stop reads none of them back.
+		b.w.flushBatch(ctx, b.tenant, b.table, b.batch, b.limits, b.ok, b.started, trigger, waited, b.deferred, false)
 	}
 }
 
-// tableLoop drives one table's batcher. Its select has exactly three arms: a new
-// row arrives, the batch's deadline fires, or the in-flight flush finishes. It
+// tableLoop drives one table's batcher. Its select has four arms: a new row
+// arrives (or word that the table has deferred rows), the batch's deadline
+// fires, the deferred rows are due a read, or the in-flight flush finishes. It
 // stops only when dispatchLoop closes `in` — buffered rows are received first
 // (the receive reports closed only once the channel is empty), so the batch is
 // fully drained before drainAndExit runs. It deliberately does not watch ctx:
-// channel-close is the single stop signal, which avoids a select race that could
-// abandon buffered rows.
-func (w *IngestWorker) tableLoop(ctx context.Context, table string, in <-chan parsedMsg) {
-	b := newTableBatcher(w, table)
+// channel-close is the single stop signal, which avoids a select race that
+// could abandon buffered rows.
+func (w *IngestWorker) tableLoop(ctx context.Context, id tenant.ID, table string, in <-chan parsedMsg) {
+	b := newTableBatcher(w, id, table)
 	defer b.timer.Stop()
+	defer b.drain.Stop()
 
 	for {
 		select {
@@ -786,9 +900,15 @@ func (w *IngestWorker) tableLoop(ctx context.Context, table string, in <-chan pa
 				b.drainAndExit(ctx)
 				return
 			}
+			if pm.msg == nil {
+				b.adopt()
+				continue
+			}
 			b.add(ctx, pm)
 		case <-b.timer.C:
 			b.requestFlush(ctx, triggerTimer, false)
+		case <-b.drain.C:
+			b.requestDrain(ctx)
 		case <-b.flushing:
 			b.onFlushDone(ctx)
 		}
@@ -877,7 +997,74 @@ func (w *IngestWorker) parseMsg(ctx context.Context, m *mq.Message) (parsedMsg, 
 	}, true
 }
 
-// flushTable inserts one table's batch into ClickHouse, then (on success) kicks
+// flushTable is flushBatch for a batch of a table with no deferred rows, by the
+// batch's own tenant.
+func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []parsedMsg, lim Limits, ok bool, started time.Time, trigger string, waited bool) {
+	if len(msgs) == 0 {
+		return
+	}
+	w.flushBatch(ctx, msgs[0].tenant, tableName, msgs, lim, ok, started, trigger, waited, false, true)
+}
+
+// flushBatch writes one batch of tenant id's table (writeBatch). The rows it
+// could not write because ClickHouse could not take them are moved to the
+// table's deferred queue, over a queue that has one (deferRows), and otherwise
+// handed back for a delayed redelivery.
+//
+// deferred is a table with rows on the deferred queue already. They were
+// accepted before the batch's, so they are read back and written first
+// (readDeferred), and the batch is written only once none is left: a batch
+// that could not wait for that is moved behind them. read false, a stop, reads
+// none back. A flush of no batch only reads them back
+// (tableBatcher.requestDrain).
+//
+// lim is the batch's tenant's limits as the batcher read them at the batch's
+// first row, so the insert deadline and the retry cap come from the document
+// that timed the batch, never from one a reload adopted meanwhile; ok false
+// is a batch begun with none, which is never inserted. started is when this
+// process received the batch's oldest row: the flush stops writing before
+// that row's ack wait runs out, and hands the rows it has not written back
+// to the queue (flushDeadline). tableLoop guarantees at most one concurrent
+// flush per tenant table; different tables — two tenants' tables of one name
+// included — may flush concurrently. trigger is what asked for the flush and
+// waited whether its batch waited behind the table's previous flush, counted
+// per table (countFlush).
+func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName string, msgs []parsedMsg, lim Limits, ok bool, started time.Time, trigger string, waited, deferred, read bool) flushOutcome {
+	if len(msgs) == 0 && !deferred {
+		return flushOutcome{}
+	}
+	// Every measurement of the batch is about its tenant, and is labeled
+	// with it when it has a target (#891).
+	t := w.target(id)
+	ctx = withMetricTenant(ctx, id, t)
+	if len(msgs) > 0 {
+		countFlush(ctx, tableName, trigger, waited)
+	}
+	if deferred {
+		until := w.clock()
+		if read {
+			until = until.Add(deferredReadFor)
+			if len(msgs) > 0 {
+				// Leaving the batch the time one INSERT of its own may take.
+				if limit := w.flushDeadline(started).Add(-lim.InsertTimeout); limit.Before(until) {
+					until = limit
+				}
+			}
+		}
+		state, again, reason := w.readDeferred(ctx, id, tableName, t, until)
+		if state != deferredDrained {
+			w.deferRows(ctx, tableName, msgs, again, reason)
+			return flushOutcome{deferred: state != deferredElsewhere, again: again}
+		}
+	}
+	rows, wait, reason := w.writeBatch(ctx, t, tableName, msgs, lim, ok, started, waited)
+	if len(rows) > 0 && w.deferRows(ctx, tableName, rows, wait, reason) {
+		return flushOutcome{deferred: true, again: wait}
+	}
+	return flushOutcome{}
+}
+
+// writeBatch inserts one table's batch into ClickHouse, then (on success) kicks
 // off cache invalidation + backgrounded acks via handleSuccess. On bulk failure
 // it asks what the failure was (chconn.Classify):
 //
@@ -892,47 +1079,34 @@ func (w *IngestWorker) parseMsg(ctx context.Context, m *mq.Message) (parsedMsg, 
 //   - Anything else — ClickHouse down, unreachable, overloaded, read-only,
 //     refusing the credentials, or a failure with no verdict at all: nothing
 //     in the batch was judged, so isolating it would only multiply the
-//     requests, and dead-lettering it would park good rows. The batch is
-//     handed back to the MQ with a delayed redelivery (retryLater), and the
-//     pool backs off (backoff), so every table on a down ClickHouse waits
-//     together. The same applies to a failure that lands mid-isolation: the
-//     rows not yet settled go back, none to the DLQ.
+//     requests, and dead-lettering it would park good rows. The rows not
+//     yet settled are returned, with how long they should stay away and the
+//     retry reason, for the caller to hold or hand back, and the pool backs
+//     off (backoff), so every table on a down ClickHouse waits together.
+//     The same applies to a failure that lands mid-isolation: none of the
+//     rows left goes to the DLQ.
 //
 // A batch whose tenant has no ClickHouse connection is not tried at all: it
 // meets its DLQ switch once, whole, whatever its column lists (parkBatch).
-// lim is the batch's tenant's limits as the batcher read them at the batch's
-// first row, so the insert deadline and the retry cap come from the document
-// that timed the batch, never from one a reload adopted meanwhile; ok false
-// is a batch begun with none, which is never inserted. started is when this
-// process received the batch's oldest row: the flush stops writing before
-// that row's ack wait runs out, and hands the rows it has not written back
-// to the queue (flushDeadline). tableLoop guarantees at most one concurrent
-// flushTable per tenant table; different tables — two
-// tenants' tables of one name included — may flush concurrently.
-// trigger is what asked for the flush and waited whether its batch waited
-// behind the table's previous flush, counted per table (countFlush).
-func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []parsedMsg, lim Limits, ok bool, started time.Time, trigger string, waited bool) {
+// A batch begun with no limits (ok false) is returned whole. The rows a
+// flush had not written when its batch's ack wait was nearly out are handed
+// back here, at once, and not returned (flushDeadline): they are not
+// waiting for ClickHouse.
+func (w *IngestWorker) writeBatch(ctx context.Context, t chconn.Target, tableName string, msgs []parsedMsg, lim Limits, ok bool, started time.Time, waited bool) (unwritten []parsedMsg, wait time.Duration, reason string) {
 	if len(msgs) == 0 {
-		return
+		return nil, 0, ""
 	}
 	id := msgs[0].tenant
-	// Every measurement of the batch is about its tenant, and is labeled
-	// with it when it has a target (#891).
-	t := w.target(id)
-	ctx = withMetricTenant(ctx, id, t)
-	countFlush(ctx, tableName, trigger, waited)
 	if t.URL == "" {
 		w.parkBatch(ctx, tableName, msgs, noTargetError(id))
-		return
+		return nil, 0, ""
 	}
 	if !ok {
-		// The batch began while its tenant had no limits and no pool, and a
-		// reload gave it a pool before the batch flushed: nothing sized or
-		// timed it, so it goes back to the queue like the rows of a served
-		// tenant with no limits (tableBatcher.add), never inserted with no
-		// deadline.
-		w.retryLater(ctx, tableName, msgs, w.consumer.AckWait, "unconfigured")
-		return
+		// The batch began while its tenant had no limits, and has a pool
+		// now: nothing sized or timed it, so it waits like the rows of a
+		// served tenant with no limits (tableBatcher.add), never inserted
+		// with no deadline.
+		return msgs, w.consumer.AckWait, "unconfigured"
 	}
 
 	// The table's own backoff first, so a table turned away never claims
@@ -948,8 +1122,7 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 		}
 	}
 	if !ok {
-		w.retryLater(ctx, tableName, msgs, wait, "backoff")
-		return
+		return msgs, wait, "backoff"
 	}
 
 	// One INSERT per distinct column list. The row is positional, so rows
@@ -978,7 +1151,7 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 			slog.WarnContext(ctx, "flush stopped ahead of its batch's ack wait; the rows it had not written, or whose INSERT it cut off, go back to the queue",
 				"tenant", id, "table", tableName, "rows", len(unsettled), "batch_age", w.clock().Sub(started), "ack_wait", w.consumer.AckWait, "queued", waited)
 			w.retryLater(ctx, tableName, unsettled, 0, retryDeadline)
-			return
+			return nil, 0, ""
 		}
 		class := chconn.Classify(err)
 		failed, scope := pool, "ClickHouse"
@@ -998,11 +1171,11 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 			slog.WarnContext(ctx, msg, "tenant", id, "table", tableName, "clickhouse", t.URL,
 				"class", class.String(), "retry_in", wait, "error", err)
 		}
-		w.retryLater(ctx, tableName, unsettled, wait, class.String())
-		return
+		return unsettled, wait, class.String()
 	}
 	w.closeBackoff(ctx, pool, id, tableName, t.URL, "ClickHouse")
 	w.closeBackoff(ctx, table, id, tableName, t.URL, "the table")
+	return nil, 0, ""
 }
 
 // closeBackoff closes bo after an answer that was not an outage, logging the

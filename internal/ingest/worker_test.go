@@ -1202,11 +1202,11 @@ func newTestBatcher(t *testing.T, rt http.RoundTripper) (b *tableBatcher, w *Ing
 	t.Helper()
 	w, _, _, wait = newTestWorker(rt)
 	w.limits = limitsOf(Limits{MaxBatchBytes: 3 * rowBytes(t, map[string]any{"id": 1}), MaxBatchWait: time.Hour})
-	b = newTableBatcher(w, "events")
+	b = newTableBatcher(w, tenant.Default, "events")
 	// As add would have read them for a batch a test sets up directly.
 	b.limits, b.ok = w.limits(tenant.Default)
 	b.started = w.clock()
-	t.Cleanup(func() { b.timer.Stop() })
+	t.Cleanup(func() { b.timer.Stop(); b.drain.Stop() })
 	return b, w, wait
 }
 

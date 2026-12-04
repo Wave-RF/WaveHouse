@@ -67,7 +67,11 @@ type Message struct {
 	// accepted is when the ingest queue stored the message, zero when the
 	// message did not come off it: what Recorder files it under, so a replay
 	// can still tell when it was accepted once it is written.
-	accepted    time.Time
+	accepted time.Time
+	// origin names the message's place on the ingest queue, empty when it did
+	// not come off it: what Deferrer.Defer stores it under, so that deferring
+	// a redelivery of a message already deferred stores nothing twice.
+	origin      string
 	doubleAckFn func(ctx context.Context) error
 	ackFn       func() error
 	nakFn       func() error
@@ -315,6 +319,40 @@ type UnitState struct {
 // writing.
 func (s UnitState) Unowned() bool {
 	return (s.Pending > 0 || s.AckPending > 0) && !s.Held
+}
+
+// Deferrer is implemented by a broker whose ingest queue caps the messages a
+// delivery unit has delivered and not yet had settled, for every table of the
+// unit together: a table whose rows cannot be written now, and are handed back
+// for a later retry, would take that cap from the tables beside it. Its
+// deferred queue is where such a table's messages wait instead, per table and
+// in order, off the unit and its cap, until whoever owns the table's unit
+// reads them back.
+type Deferrer interface {
+	// Defer stores msgs, messages a Consumer delivered, on the deferred queue
+	// of each one's table, in the order given, with the time the ingest queue
+	// accepted it. It acks nothing: the caller acks the first stored of them
+	// once Defer returns, which takes them off their unit, and a message it
+	// did not store is still the unit's to redeliver. A message deferred again
+	// before its ack landed, inside the deferred queue's duplicate window, is
+	// stored once. The error is the first message's that was not stored:
+	// ErrQueueFull when the deferred queue or the table's share of it is full,
+	// ErrUnavailable when the broker cannot take it now.
+	Defer(ctx context.Context, msgs []*Message) (stored int, err error)
+	// FetchDeferred returns up to limit of the messages deferred for table
+	// (its Tenant and Table; every scope), oldest first, without waiting for
+	// any. Each is settled like a Consumer's: an ack takes it off the deferred
+	// queue, a nak leaves it there to be fetched again, no sooner than its
+	// delay. With none to return, drained reports whether the table has none
+	// deferred at all, fetched and unsettled ones included.
+	FetchDeferred(ctx context.Context, table Topic, limit int) (msgs []*Message, drained bool, err error)
+	// DeferredTables lists every table with messages on the deferred queue,
+	// each as a Topic of no scope.
+	DeferredTables(ctx context.Context) ([]Topic, error)
+	// DeferredUnit names the unit of a Sharded broker's queue table lives in,
+	// whose owner reads the table's deferred messages back; "" on a broker that
+	// is not Sharded.
+	DeferredUnit(table Topic) string
 }
 
 // Releaser is implemented by a consumer of a Sharded broker's units. Release

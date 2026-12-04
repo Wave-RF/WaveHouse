@@ -1,0 +1,291 @@
+package mq
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/Wave-RF/WaveHouse/internal/observability"
+)
+
+// The deferred queue of the external broker (Deferrer, #702). A shard durable
+// caps the rows it has delivered and not yet had acked, max_ack_pending, for
+// every table of the shard together, and a row handed back with a delay keeps
+// its place under that cap. So the rows of a table whose ClickHouse cannot
+// take them are moved instead: stored on the deferred stream, a work queue the
+// operator creates beside the partitions, under <prefix>.deferred.<topic key>,
+// and acked off their shard. They are read back through a consumer per table,
+// which WaveHouse creates and which expires once idle: a table's consumer
+// filters on that table alone, so the rows of one that is still refused hold
+// back nothing but themselves.
+
+const (
+	// deferredIDPrefix leads the Nats-Msg-Id a row is deferred under, then
+	// where the row was on its partition: deferring a redelivery of a row
+	// already deferred is a duplicate the deferred stream drops.
+	deferredIDPrefix = "deferred."
+	// deferredConsumerPrefix leads the name of a table's deferred consumer,
+	// then a hash of its topic key: a name cannot hold the key's dots.
+	deferredConsumerPrefix = "deferred-"
+	// deferredInactiveThreshold is how long the server keeps a table's deferred
+	// consumer no one fetches from. A table whose ClickHouse stays away is
+	// fetched once a backoff at most (ingest.retry_backoff_max, 30 s in the
+	// seed), so it is long; a consumer that expires anyway is created again
+	// by the next fetch, with every row of the table to deliver.
+	deferredInactiveThreshold = 2 * time.Hour
+	// deferredMaxAckPending caps the rows of one table fetched and not yet
+	// settled. Its reader fetches a batch, writes it and settles it before
+	// the next, so only a table whose batches keep being handed back reaches
+	// it, and then stops being fetched ahead of the rows waiting to return.
+	deferredMaxAckPending = 10_000
+	// deferredWindow is how many rows of one Defer are in flight at once.
+	deferredWindow = 256
+)
+
+var _ Deferrer = (*ExternalNATS)(nil)
+
+// deferredConsumerName is the durable a table's deferred rows are read through.
+func deferredConsumerName(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return deferredConsumerPrefix + hex.EncodeToString(sum[:16])
+}
+
+// tableKey is the topic key of topic's table, its scope left out.
+func tableKey(topic Topic) (string, error) {
+	topic.Scope = ""
+	return subject("", topic)
+}
+
+// Defer stores each of msgs on the deferred stream under its topic, in order, a
+// window at a time, the whole call bounded by the topology's PublishTimeout,
+// and stops at the first window with a row the stream did not store. The
+// rows keep the time their partition accepted them and the trace context
+// they were published with. It never creates anything.
+func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored int, err error) {
+	if len(msgs) == 0 {
+		return 0, nil
+	}
+	rows := make([]*nats.Msg, len(msgs))
+	for i, m := range msgs {
+		if m.origin == "" {
+			return 0, fmt.Errorf("defer: message %d on %s did not come off the ingest queue", i, m.topicKey)
+		}
+		out := nats.NewMsg(e.topo.Prefix + ".deferred." + m.topicKey)
+		out.Data = m.Data
+		headers := Headers{}
+		if m.Ctx != nil {
+			observability.InjectHeaders(m.Ctx, headers)
+		}
+		out.Header = nats.Header(headers)
+		out.Header.Set(idempotencyHeader, deferredIDPrefix+m.origin)
+		if !m.accepted.IsZero() {
+			out.Header.Set(acceptedHeader, m.accepted.UTC().Format(time.RFC3339Nano))
+		}
+		rows[i] = out
+	}
+	spanCtx, end := beginPublish(ctx, publishKindDeferred)
+	defer func() { end(1, err) }()
+	spanCtx, cancel := context.WithTimeout(spanCtx, e.topo.PublishTimeout)
+	defer cancel()
+	deadline, _ := spanCtx.Deadline()
+
+	opts := []jetstream.PublishOpt{jetstream.WithExpectStream(e.deferred), jetstream.WithRetryAttempts(0)}
+	for stored < len(rows) && err == nil {
+		window := rows[stored:min(len(rows), stored+deferredWindow)]
+		futures := make([]jetstream.PubAckFuture, 0, len(window))
+		for _, out := range window {
+			f, perr := e.deferredJS.PublishMsgAsync(out, append(opts, jetstream.WithStallWait(max(time.Until(deadline), time.Millisecond)))...)
+			if perr != nil {
+				err = perr
+				break
+			}
+			futures = append(futures, f)
+		}
+		// Every answer is waited for, so a later Defer never finds this one's
+		// rows still in flight; the count stops at the first row not stored.
+		failed := false
+		for _, f := range futures {
+			var ferr error
+			select {
+			case <-f.Ok():
+			case ferr = <-f.Err():
+			case <-spanCtx.Done():
+				ferr = spanCtx.Err()
+			}
+			switch {
+			case ferr == nil && !failed:
+				stored++
+			case ferr != nil && !failed:
+				failed = true
+				if err == nil {
+					err = ferr
+				}
+			}
+		}
+	}
+	if err == nil {
+		return stored, nil
+	}
+	if ctx.Err() != nil {
+		return stored, fmt.Errorf("defer: %w", ctx.Err())
+	}
+	if errors.Is(err, jetstream.ErrAsyncPublishTimeout) {
+		err = fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return stored, fmt.Errorf("defer: %d of %d rows not stored: %w", len(rows)-stored, len(rows), e.publishError(e.deferred, err))
+}
+
+// deferredConsumer is the consumer table's deferred rows are read through,
+// created if the server has none: explicit acks, the shard durables' ack wait,
+// and a filter on the table's subjects alone.
+func (e *ExternalNATS) deferredConsumer(ctx context.Context, key string) (jetstream.Consumer, error) {
+	if c, ok := e.deferredConsumers.Load(key); ok {
+		return c.(jetstream.Consumer), nil
+	}
+	c, err := e.js.CreateOrUpdateConsumer(ctx, e.deferred, jetstream.ConsumerConfig{
+		Durable:           deferredConsumerName(key),
+		Description:       "WaveHouse: deferred rows of " + key,
+		AckPolicy:         jetstream.AckExplicitPolicy,
+		AckWait:           e.topo.AckWait,
+		MaxDeliver:        -1,
+		MaxAckPending:     deferredMaxAckPending,
+		FilterSubjects:    natsDeferredFilters(e.topo.Prefix, key),
+		InactiveThreshold: deferredInactiveThreshold,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("deferred consumer of %s: %w", key, e.apiError(err))
+	}
+	e.deferredConsumers.Store(key, c)
+	return c, nil
+}
+
+// deferredConsumerGone reports a fetch or a read that failed because the
+// table's consumer is no longer on the server: it expired, or its stream's
+// leader has not got it yet.
+func deferredConsumerGone(err error) bool {
+	return errors.Is(err, jetstream.ErrConsumerNotFound) || errors.Is(err, jetstream.ErrConsumerDeleted) ||
+		errors.Is(err, nats.ErrNoResponders)
+}
+
+// FetchDeferred implements Deferrer. A table none of whose rows is deferred
+// has its consumer deleted, so the deferred stream carries consumers only for
+// the tables with rows on it.
+func (e *ExternalNATS) FetchDeferred(ctx context.Context, table Topic, limit int) ([]*Message, bool, error) {
+	key, err := tableKey(table)
+	if err != nil {
+		return nil, false, err
+	}
+	var msgs []*Message
+	for attempt := 0; ; attempt++ {
+		c, err := e.deferredConsumer(ctx, key)
+		if err != nil {
+			return nil, false, err
+		}
+		msgs, err = e.fetchDeferred(ctx, c, limit)
+		if err == nil && len(msgs) > 0 {
+			return msgs, false, nil
+		}
+		var info *jetstream.ConsumerInfo
+		if err == nil {
+			info, err = c.Info(ctx)
+		}
+		switch {
+		case err == nil:
+			if info.NumPending > 0 || info.NumAckPending > 0 {
+				return nil, false, nil
+			}
+			e.dropDeferredConsumer(key, c)
+			return nil, true, nil
+		case deferredConsumerGone(err) && attempt == 0:
+			e.deferredConsumers.CompareAndDelete(key, c)
+		default:
+			return nil, false, fmt.Errorf("deferred rows of %s: %w", key, e.apiError(err))
+		}
+	}
+}
+
+// fetchDeferred takes up to limit rows c has ready, without waiting for more.
+func (e *ExternalNATS) fetchDeferred(ctx context.Context, c jetstream.Consumer, limit int) ([]*Message, error) {
+	batch, err := c.FetchNoWait(limit)
+	if err != nil {
+		return nil, err
+	}
+	var msgs []*Message
+	base := context.WithoutCancel(ctx)
+	for m := range batch.Messages() {
+		key, ok := natsTopicKey(e.topo.Prefix, m.Subject())
+		if !ok {
+			key = m.Subject()
+		}
+		msg := newMessage(observability.ExtractHeaders(base, m.Headers()), key, m.Data(), time.Now(), m.DoubleAck, m.Ack, m.Nak, WithNakDelay(m.NakWithDelay))
+		msg.accepted = acceptedAt(m)
+		msgs = append(msgs, msg)
+	}
+	if err := batch.Error(); err != nil && !errors.Is(err, nats.ErrTimeout) && len(msgs) == 0 {
+		return nil, err
+	}
+	return msgs, nil
+}
+
+// dropDeferredConsumer deletes a drained table's consumer, best effort: one
+// left behind expires, and a row deferred for the table meanwhile is found by
+// the next listing.
+func (e *ExternalNATS) dropDeferredConsumer(key string, c jetstream.Consumer) {
+	e.deferredConsumers.CompareAndDelete(key, c)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = e.js.DeleteConsumer(ctx, e.deferred, deferredConsumerName(key))
+}
+
+// DeferredTables implements Deferrer: the tables of the subjects the deferred
+// stream has rows on, by one read of the stream's state.
+func (e *ExternalNATS) DeferredTables(ctx context.Context) ([]Topic, error) {
+	s, err := e.js.Stream(ctx, e.deferred)
+	if err != nil {
+		return nil, fmt.Errorf("deferred stream %s: %w", e.deferred, e.apiError(err))
+	}
+	if s.CachedInfo().State.Msgs == 0 {
+		return nil, nil
+	}
+	info, err := s.Info(ctx, jetstream.WithSubjectFilter(natsDeferredSubjects(e.topo.Prefix)))
+	if err != nil {
+		return nil, fmt.Errorf("deferred stream %s: %w", e.deferred, e.apiError(err))
+	}
+	seen := map[Topic]struct{}{}
+	for subj := range info.State.Subjects {
+		key, ok := natsTopicKey(e.topo.Prefix, subj)
+		if !ok {
+			continue
+		}
+		t := parseTopicKey(key)
+		if t.Tenant == "" {
+			continue
+		}
+		t.Scope = ""
+		seen[t] = struct{}{}
+	}
+	tables := slices.Collect(maps.Keys(seen))
+	slices.SortFunc(tables, func(a, b Topic) int {
+		if c := strings.Compare(string(a.Tenant), string(b.Tenant)); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Table, b.Table)
+	})
+	return tables, nil
+}
+
+// DeferredUnit implements Deferrer: the shard durable of the partition table
+// lives in, by the name IngestUnits gives it.
+func (e *ExternalNATS) DeferredUnit(table Topic) string {
+	p, s := natsRoute(table, e.topo.Partitions, e.topo.Shards)
+	return natsUnit{stream: e.partitions[p], durable: natsShardDurable(e.topo.IngestConsumer, s)}.id()
+}

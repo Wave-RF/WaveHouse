@@ -1,0 +1,324 @@
+//go:build integration
+
+package mq
+
+import (
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// delivered consumes every unit of e and returns the first n messages on
+// topics' tables, unsettled, in the order each table's arrived.
+func delivered(t *testing.T, e *ExternalNATS, n int) []*Message {
+	t.Helper()
+	cons, err := e.CreateConsumer(t.Context(), ConsumerConfig{Durable: workerDurable})
+	require.NoError(t, err)
+	var (
+		mu   sync.Mutex
+		msgs []*Message
+	)
+	stop, _, err := cons.Consume(func(m *Message) {
+		mu.Lock()
+		msgs = append(msgs, m)
+		mu.Unlock()
+	}, 64)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(msgs) >= n
+	}, 15*time.Second, 10*time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	return slices.Clone(msgs)
+}
+
+// of is the messages of msgs on topic's table, in order.
+func of(msgs []*Message, table Topic) []*Message {
+	var out []*Message
+	for _, m := range msgs {
+		if got := m.Topic(); got.Tenant == table.Tenant && got.Table == table.Table {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func ackAll(t *testing.T, msgs []*Message) {
+	t.Helper()
+	for _, m := range msgs {
+		require.NoError(t, m.DoubleAck(t.Context()))
+	}
+}
+
+func dataOf(msgs []*Message) []string {
+	out := make([]string, len(msgs))
+	for i, m := range msgs {
+		out[i] = string(m.Data)
+	}
+	return out
+}
+
+// unitPending is the rows unit's durable has delivered and not had settled:
+// what its max_ack_pending caps.
+func (f *natsFixture) unitPending(t *testing.T, unit string) int {
+	t.Helper()
+	stream, durable, ok := cutUnit(unit)
+	require.True(t, ok, unit)
+	c, err := f.admin.Consumer(t.Context(), stream, durable)
+	require.NoError(t, err)
+	return c.CachedInfo().NumAckPending
+}
+
+func cutUnit(unit string) (stream, durable string, ok bool) {
+	i := slices.Index([]byte(unit), '/')
+	if i < 0 {
+		return "", "", false
+	}
+	return unit[:i], unit[i+1:], true
+}
+
+// The reason for the deferred queue (#702): a row moved there and acked no
+// longer counts against its shard durable's max_ack_pending, where a row
+// handed back with a delay keeps counting. It is read back in the order it
+// was accepted, with the time its partition accepted it, and once every row
+// of the table is written the table's consumer is gone.
+func TestExternalNATS_HeldRowsLeaveTheirShard(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	table := Topic{Tenant: "acme", Table: "refused"}
+	for _, d := range []string{"a", "b"} {
+		require.NoError(t, e.Publish(t.Context(), table, []byte(d)))
+	}
+	require.NoError(t, e.Publish(t.Context(), Topic{Tenant: "acme", Table: "refused", Scope: "s"}, []byte("c")))
+	require.NoError(t, e.Publish(t.Context(), table, []byte("handed back")))
+	msgs := delivered(t, e, 4)
+	unit := e.DeferredUnit(table)
+	configured, _ := e.IngestUnits()
+	require.Contains(t, configured, unit)
+	require.Equal(t, 4, f.unitPending(t, unit), "delivered and unsettled, the rows count against their shard")
+
+	// One handed back with a delay, as a refused insert's rows were: it
+	// still does.
+	msgs, back := msgs[:3], msgs[3]
+	require.NoError(t, back.NakWithDelay(time.Hour))
+	require.Never(t, func() bool { return f.unitPending(t, unit) != 4 }, 300*time.Millisecond, 50*time.Millisecond)
+
+	stored, err := e.Defer(t.Context(), msgs)
+	require.NoError(t, err)
+	require.Equal(t, 3, stored)
+	ackAll(t, msgs)
+	assert.Equal(t, 1, f.unitPending(t, unit), "deferred and acked, the others do not")
+	assert.Equal(t, uint64(1), f.streamMsgs(t, shippedPartition(mustPartition(table))))
+	assert.Equal(t, uint64(3), f.streamMsgs(t, "WH_DEFERRED"))
+
+	tables, err := e.DeferredTables(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []Topic{table}, tables, "one table, whatever its rows' scopes")
+
+	got, drained, err := e.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	require.False(t, drained)
+	assert.Equal(t, []string{"a", "b"}, dataOf(got), "oldest first, up to the limit")
+	for i, m := range got {
+		assert.Equal(t, table, m.Topic())
+		assert.True(t, m.accepted.Equal(msgs[i].accepted), "row %d keeps the time its partition accepted it", i)
+		assert.Empty(t, m.origin, "a deferred row is not deferred again")
+	}
+	rest, drained, err := e.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	require.False(t, drained)
+	require.Equal(t, []string{"c"}, dataOf(rest))
+	assert.Equal(t, "s", rest[0].Topic().Scope)
+
+	none, drained, err := e.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	assert.Empty(t, none)
+	assert.False(t, drained, "fetched and not yet settled, the rows are still deferred")
+
+	ackAll(t, append(got, rest...))
+	none, drained, err = e.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	assert.Empty(t, none)
+	assert.True(t, drained)
+	assert.Zero(t, f.streamMsgs(t, "WH_DEFERRED"))
+	s, err := f.admin.Stream(t.Context(), "WH_DEFERRED")
+	require.NoError(t, err)
+	assert.Zero(t, s.CachedInfo().State.Consumers, "a drained table's consumer is deleted")
+	tables, err = e.DeferredTables(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, tables)
+}
+
+// One table's deferred rows hold back no other's: each is read through a
+// consumer of its own, so a table whose rows keep being handed back stops
+// only itself. A table named with the other's name as a prefix is another
+// table.
+func TestExternalNATS_DeferredTablesAreReadApart(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	down, up, prefixed := Topic{Tenant: "acme", Table: "t"}, Topic{Tenant: "globex", Table: "t"}, Topic{Tenant: "acme", Table: "t1"}
+	for _, topic := range []Topic{down, down, up, prefixed} {
+		require.NoError(t, e.Publish(t.Context(), topic, []byte(topic.Tenant.String()+"/"+topic.Table)))
+	}
+	msgs := delivered(t, e, 4)
+	for _, table := range []Topic{down, up, prefixed} {
+		rows := of(msgs, table)
+		stored, err := e.Defer(t.Context(), rows)
+		require.NoError(t, err)
+		require.Equal(t, len(rows), stored)
+		ackAll(t, rows)
+	}
+	tables, err := e.DeferredTables(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []Topic{down, prefixed, up}, tables)
+
+	refused, _, err := e.FetchDeferred(t.Context(), down, 10)
+	require.NoError(t, err)
+	require.Len(t, refused, 2)
+	for _, m := range refused {
+		require.NoError(t, m.NakWithDelay(time.Hour))
+	}
+	for _, table := range []Topic{up, prefixed} {
+		got, _, err := e.FetchDeferred(t.Context(), table, 10)
+		require.NoError(t, err)
+		require.Equal(t, []string{table.Tenant.String() + "/" + table.Table}, dataOf(got))
+		ackAll(t, got)
+		_, drained, err := e.FetchDeferred(t.Context(), table, 10)
+		require.NoError(t, err)
+		assert.True(t, drained, "%v", table)
+	}
+	none, drained, err := e.FetchDeferred(t.Context(), down, 10)
+	require.NoError(t, err)
+	assert.Empty(t, none)
+	assert.False(t, drained, "the refused table's rows wait out their delay, deferred")
+	assert.Equal(t, uint64(2), f.streamMsgs(t, "WH_DEFERRED"))
+}
+
+// A row deferred again before its ack landed, as its redelivery from the shard
+// would be, is stored once.
+func TestExternalNATS_DeferringARedeliveryStoresOnce(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	table := Topic{Tenant: "acme", Table: "again"}
+	require.NoError(t, e.Publish(t.Context(), table, []byte("a")))
+	require.NoError(t, e.Publish(t.Context(), table, []byte("b")))
+	msgs := delivered(t, e, 2)
+	for range 2 {
+		stored, err := e.Defer(t.Context(), msgs)
+		require.NoError(t, err)
+		require.Equal(t, 2, stored)
+	}
+	assert.Equal(t, uint64(2), f.streamMsgs(t, "WH_DEFERRED"))
+	assert.Equal(t, uint64(2), f.streamMsgs(t, shippedPartition(mustPartition(table))), "Defer acks nothing")
+
+	_, err := e.Defer(t.Context(), []*Message{NewMessage(t.Context(), table, []byte("x"), time.Now(), nil, nil, nil)})
+	require.ErrorContains(t, err, "did not come off the ingest queue")
+	stored, err := e.Defer(t.Context(), nil)
+	require.NoError(t, err)
+	assert.Zero(t, stored)
+}
+
+// A table at its share of the deferred stream is refused, as ErrQueueFull, with
+// the rows stored before it counted: the caller acks those and leaves the
+// rest on their shard.
+func TestExternalNATS_HoldStopsAtAFullTable(t *testing.T) {
+	t.Parallel()
+	f := newNATSFixture(t)
+	tp := shippedTopology(t)
+	tp.stream(t, "WH_DEFERRED").MaxMsgsPerSubject = 2
+	f.apply(t, tp)
+	e := f.broker(t, nil)
+	table := Topic{Tenant: "acme", Table: "full"}
+	for _, d := range []string{"a", "b", "c", "d"} {
+		require.NoError(t, e.Publish(t.Context(), table, []byte(d)))
+	}
+	msgs := delivered(t, e, 4)
+	stored, err := e.Defer(t.Context(), msgs)
+	require.ErrorIs(t, err, ErrQueueFull)
+	assert.Equal(t, 2, stored)
+	got, _, err := e.FetchDeferred(t.Context(), table, 10)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, dataOf(got))
+}
+
+// A table's consumer that expired, or was deleted, while its rows waited is
+// made again by the next fetch, with every row still deferred to deliver.
+func TestExternalNATS_FetchDeferredRemakesAConsumerThatIsGone(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	table := Topic{Tenant: "acme", Table: "gone"}
+	require.NoError(t, e.Publish(t.Context(), table, []byte("a")))
+	msgs := delivered(t, e, 1)
+	_, err := e.Defer(t.Context(), msgs)
+	require.NoError(t, err)
+	ackAll(t, msgs)
+
+	first, _, err := e.FetchDeferred(t.Context(), table, 10)
+	require.NoError(t, err)
+	require.Len(t, first, 1) // left unsettled
+	key, err := tableKey(table)
+	require.NoError(t, err)
+	info, err := f.admin.Stream(t.Context(), "WH_DEFERRED")
+	require.NoError(t, err)
+	c, err := info.Consumer(t.Context(), deferredConsumerName(key))
+	require.NoError(t, err)
+	cfg := c.CachedInfo().Config
+	assert.Equal(t, []string{"wh.deferred.acme.gone", "wh.deferred.acme.gone.*"}, cfg.FilterSubjects)
+	assert.Equal(t, jetstream.AckExplicitPolicy, cfg.AckPolicy)
+	assert.Equal(t, DefaultAckWait, cfg.AckWait)
+	assert.Equal(t, deferredInactiveThreshold, cfg.InactiveThreshold)
+	require.NoError(t, f.admin.DeleteConsumer(t.Context(), "WH_DEFERRED", deferredConsumerName(key)))
+
+	again, drained, err := e.FetchDeferred(t.Context(), table, 10)
+	require.NoError(t, err)
+	require.False(t, drained)
+	assert.Equal(t, []string{"a"}, dataOf(again))
+}
+
+// A replay still finds a row that waits on the deferred stream: it is
+// unwritten, like one waiting on its partition, and a replay since a time
+// sends it by the time its partition accepted it, not the later time it was
+// deferred.
+func TestExternalNATS_ReplayReadsHeldRows(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	table, other := Topic{Tenant: "acme", Table: "replayed"}, Topic{Tenant: "acme", Table: "replayed", Scope: "s"}
+	require.NoError(t, e.Publish(t.Context(), table, []byte("deferred-1")))
+	require.NoError(t, e.Publish(t.Context(), table, []byte("deferred-2")))
+	require.NoError(t, e.Publish(t.Context(), other, []byte("scoped")))
+	msgs := delivered(t, e, 3)
+	accepted := msgs[len(msgs)-1].accepted
+	time.Sleep(10 * time.Millisecond)
+	deferred := time.Now()
+	stored, err := e.Defer(t.Context(), msgs)
+	require.NoError(t, err)
+	require.Equal(t, 3, stored)
+	ackAll(t, msgs)
+	require.NoError(t, e.Publish(t.Context(), table, []byte("waiting")))
+
+	replayed := func(topic Topic, since time.Time) []string {
+		got := []string{}
+		require.NoError(t, e.ReplaySince(t.Context(), topic, since, func(data []byte) bool {
+			got = append(got, string(data))
+			return true
+		}))
+		return got
+	}
+	assert.ElementsMatch(t, []string{"deferred-1", "deferred-2", "waiting"}, replayed(table, time.Time{}))
+	assert.Equal(t, []string{"scoped"}, replayed(other, time.Time{}), "a topic's own rows, not its table's other scopes'")
+	assert.ElementsMatch(t, []string{"deferred-1", "deferred-2", "waiting"}, replayed(table, accepted.Add(-time.Minute)))
+	assert.Equal(t, []string{"waiting"}, replayed(table, deferred), "deferred since, but accepted before")
+}

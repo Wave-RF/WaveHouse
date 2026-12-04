@@ -141,7 +141,8 @@ func zeroWorkerCounters() {
 		observability.Values("reason", "malformed", "unknown_format", "unpairable"),
 		observability.Values("disposition", "parked", "dropped"))...)
 	observability.ZeroCounter(retryCounter, carries, observability.LabelSets(
-		observability.Values("reason", "backoff", "unconfigured", retryDeadline, chconn.Unavailable.String(), chconn.Denied.String(), chconn.Unknown.String()))...)
+		observability.Values("reason", "backoff", "unconfigured", retryDeadline, retryDeferred, chconn.Unavailable.String(), chconn.Denied.String(), chconn.Unknown.String()))...)
+	observability.ZeroCounter(deferredCounter, carries)
 }
 
 // lineBytes is the size of pm's line in an INSERT body: its JSON and the

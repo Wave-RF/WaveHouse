@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -89,30 +90,40 @@ const (
 // ExternalNATS is the Broker over an operator-owned NATS cluster (see
 // NATSTopology): every tenant shares N work-queue ingest partitions, each
 // republishing every row it stores to the live subject, a history stream the
-// ingest workers record every written row on, and one dead-letter stream. It
-// never creates, changes, purges or deletes a stream or a durable. The only
-// JetStream objects it creates are auto-expiring consumers on the history
-// stream, for the length of a replay.
+// ingest workers record every written row on, one dead-letter stream, and a
+// deferred stream for the rows of a table whose ClickHouse cannot take them
+// (Deferrer, deferred.go). It never creates, changes, purges or deletes a
+// stream or a shard durable. The only JetStream objects it creates are
+// auto-expiring consumers: on the history stream, for the length of a replay,
+// and on the deferred stream, one per table with rows on it.
 type ExternalNATS struct {
 	topo NATSTopology
 	nc   *nats.Conn
 	js   jetstream.JetStream
 	// hist records written rows on the history stream (Record).
 	hist historyWriter
+	// deferredJS publishes the rows Defer moves to the deferred stream: a
+	// JetStream context of its own, so its asynchronous publishes time out by
+	// the topology's PublishTimeout, not the history's.
+	deferredJS jetstream.JetStream
+	// deferredConsumers is the consumer each table's deferred rows are read
+	// through, by topic key, once FetchDeferred has made or found it.
+	deferredConsumers sync.Map // string → jetstream.Consumer
 	// apiPrefix is the JetStream API's subject prefix, the domain's if set.
 	apiPrefix string
 	// activeWithin overrides each durable's pinned_ttl as the window
 	// recentlyActive reads (tests).
 	activeWithin time.Duration
 
-	// partitions is partition p's stream name, dlq the dead-letter stream's,
-	// both found by subject at boot; units is every partition's shard
-	// durables, partition by partition. extras is the units outside them
-	// still draining, as last read (at boot and every re-check).
-	partitions []string
-	dlq        string
-	units      []natsUnit
-	extras     atomic.Pointer[[]natsUnit]
+	// partitions is partition p's stream name and dlq the dead-letter
+	// stream's, both found by subject at boot, deferred the deferred stream's,
+	// which the topology names; units is every partition's shard durables,
+	// partition by partition. extras is the units outside them still draining,
+	// as last read (at boot and every re-check).
+	partitions    []string
+	dlq, deferred string
+	units         []natsUnit
+	extras        atomic.Pointer[[]natsUnit]
 
 	budgets    sync.Map // tenant.ID → int64
 	budgetNote sync.Once
@@ -199,6 +210,11 @@ func NewNATS(ctx context.Context, cfg NATSConfig) (*ExternalNATS, error) {
 	}
 	if err == nil {
 		e.hist, err = newHistoryWriter(e.nc, cfg.JSDomain, RecordTimeout)
+	}
+	if err == nil {
+		var deferred historyWriter
+		deferred, err = newHistoryWriter(e.nc, cfg.JSDomain, topo.PublishTimeout)
+		e.deferredJS = deferred.js
 	}
 	if err != nil {
 		e.nc.Close()
@@ -406,6 +422,7 @@ func (e *ExternalNATS) resolveStreams(ctx context.Context) error {
 		return fmt.Errorf("find dead-letter stream: %w", err)
 	}
 	e.dlq = name
+	e.deferred = e.topo.streamName("DEFERRED")
 	e.units = e.units[:0]
 	for _, stream := range e.partitions {
 		for s := range e.topo.Shards {
@@ -705,6 +722,7 @@ func (e *ExternalNATS) wrapMsg(ctx context.Context, m jetstream.Msg) *Message {
 	msg := newMessage(ctx, key, m.Data(), time.Now(), m.DoubleAck, m.Ack, m.Nak, WithNakDelay(m.NakWithDelay))
 	if meta, err := m.Metadata(); err == nil {
 		msg.accepted = meta.Timestamp
+		msg.origin = meta.Stream + "." + strconv.FormatUint(meta.Sequence.Stream, 10)
 	}
 	return msg
 }
@@ -971,16 +989,17 @@ func (e *ExternalNATS) Record(ctx context.Context, msgs []*Message) error {
 
 // ReplaySince sends topic's events accepted at or after since: the written
 // ones from the history stream, as long as its max_age keeps them, then the
-// ones still waiting wherever the topic's table has queued rows, then the
-// ones written while those were read (replaySource). Waiting rows can be on
-// the partition that holds the table now; on a partition that held it under
-// a smaller partition count, until the rows queued before the count was
-// raised are written (natsEarlierPartitions); and on a stream a lower count
-// left behind, which the operator deletes once it has drained, so one that is
-// gone is skipped. The history is read through ack-less consumers of its own,
-// in memory, that expire once idle; the partitions by direct get. A read that
-// fails before the replay catches up is an error; a done ctx returns ctx's
-// error.
+// ones still waiting wherever the topic's table has queued rows, then the ones
+// written while those were read (replaySource). Waiting rows can be on the
+// partition that holds the table now; on a partition that held it under a
+// smaller partition count, until the rows queued before the count was raised
+// are written (natsEarlierPartitions); on a stream a lower count left behind,
+// which the operator deletes once it has drained, so one that is gone is
+// skipped; and on the deferred stream, where a table's rows wait while its
+// ClickHouse cannot take them, read last. The history is read through ack-less
+// consumers of its own, in memory, that expire once idle; the partitions by
+// direct get. A read that fails before the replay catches up is an error; a
+// done ctx returns ctx's error.
 func (e *ExternalNATS) ReplaySince(ctx context.Context, topic Topic, since time.Time, send func(data []byte) bool) error {
 	historySubject, err := natsHistorySubject(e.topo.Prefix, topic)
 	if err != nil {
@@ -1006,6 +1025,8 @@ func (e *ExternalNATS) ReplaySince(ctx context.Context, topic Topic, since time.
 			}
 		}
 	}
+	// The rows moved off the table's shard, still unwritten (Defer), last.
+	queues = append(queues, replayQueue{stream: e.deferred, subject: e.topo.Prefix + ".deferred." + topic.key(), moved: true})
 	src := replaySource{
 		nc: e.nc, js: e.js, apiPrefix: e.apiPrefix,
 		history: e.topo.HistoryStream, historySubject: historySubject,

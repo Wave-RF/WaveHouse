@@ -124,6 +124,11 @@ exclude:
       # the integration suite against NATS.
       - ^internal/ingest/(claims|assign)\.go$
       - ^internal/mq/settle\.go$
+      # The deferred rows of a table whose ClickHouse cannot take them, which
+      # only the external broker has (mq.Deferrer): the broker's side and the
+      # worker's. The unit suite covers the worker's with a fake queue, and
+      # the integration suite both against NATS.
+      - ^internal/(mq|ingest)/deferred\.go$
     unit:
       # The external NATS broker's tests start a server per case, which the
       # unit suite's 15s per package cannot hold: they are integration-tagged
@@ -131,3 +136,5 @@ exclude:
       - ^internal/mq/external(_consumer)?\.go$
       # The NATS KV leases, the same way.
       - ^internal/mq/lease\.go$
+      # The external broker's deferred stream, the same way.
+      - ^internal/mq/deferred\.go$

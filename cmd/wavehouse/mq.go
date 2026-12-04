@@ -58,15 +58,17 @@ func runMQManifests(args []string, stdout, stderr io.Writer) int {
 	bucket := fs.String("coord-bucket", "", "the lease KV bucket (coord.nats.bucket); empty is <prefix>_coord")
 	lease := fs.Duration("dedupe-lease", dedupe.DefaultLease, "the dedupe.lease the partitions' duplicate window must cover")
 	fileStore := fs.String("file-store", mq.FormatStoreSize(mq.DefaultNATSFileStore), "every server's JetStream max_file_store (the Helm chart's fileStore.maxSize, else its PVC size), which the streams' maxBytes must fit in")
-	partitionBytes := fs.String("partition-max-bytes", "", "each ingest partition's maxBytes; empty is 15% of --file-store")
+	partitionBytes := fs.String("partition-max-bytes", "", "each ingest partition's maxBytes; empty is 12% of --file-store")
+	deferredBytes := fs.String("deferred-max-bytes", "", "the deferred stream's maxBytes; empty is 12% of --file-store")
 	fs.Usage = func() {
-		_, _ = fmt.Fprint(fs.Output(), `usage: wavehouse mq manifests [--partitions N] [--shards V] [--prefix wh] [--replicas 3] [--ingest-consumer wh-ingest] [--history-stream S] [--publish-timeout 5s] [--ack-wait 60s] [--max-ack-pending 100000] [--coord-bucket B] [--dedupe-lease 30s] [--file-store 100Gi] [--partition-max-bytes 15Gi]
+		_, _ = fmt.Fprint(fs.Output(), `usage: wavehouse mq manifests [--partitions N] [--shards V] [--prefix wh] [--replicas 3] [--ingest-consumer wh-ingest] [--history-stream S] [--publish-timeout 5s] [--ack-wait 60s] [--max-ack-pending 100000] [--coord-bucket B] [--dedupe-lease 30s] [--file-store 100Gi] [--partition-max-bytes 12Gi] [--deferred-max-bytes 12Gi]
 
 Print the nack (jetstream.nats.io/v1beta2) Stream, Consumer and KeyValue
 resources for the JetStream topology WaveHouse needs under mq.backend: nats
 and coord.backend: nats, as YAML for kubectl apply. WaveHouse never creates these itself; it checks them at boot.
-The streams' maxBytes are sized from --file-store: each partition 15%, the
-history 10% and the DLQ 5%, so four partitions leave a quarter of it spare.
+The streams' maxBytes are sized from --file-store: each partition and the
+deferred stream 12%, the history 10% and the DLQ 5%, so four partitions leave a
+quarter of it spare.
 It refuses streams that together reserve more than --file-store.
 
 `)
@@ -119,6 +121,13 @@ It refuses streams that together reserve more than --file-store.
 			return 2
 		}
 	}
+	var deferredMax int64
+	if *deferredBytes != "" {
+		if deferredMax, err = positiveSize(*deferredBytes); err != nil {
+			_, _ = fmt.Fprintf(stderr, "wavehouse mq manifests: --deferred-max-bytes: %v\n", err)
+			return 2
+		}
+	}
 	err = mq.WriteNATSManifests(stdout, mq.NATSManifestOptions{
 		Topology: mq.NATSTopology{
 			Prefix: *prefix, Partitions: *partitions, Shards: *shards, IngestConsumer: *consumer, HistoryStream: *history,
@@ -128,6 +137,7 @@ It refuses streams that together reserve more than --file-store.
 		Replicas:          *replicas,
 		FileStore:         store,
 		PartitionMaxBytes: partitionMax,
+		DeferredMaxBytes:  deferredMax,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "wavehouse mq manifests: %v\n", err)

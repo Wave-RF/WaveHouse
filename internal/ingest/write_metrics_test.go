@@ -434,7 +434,7 @@ func TestWriteMetrics_FlushTriggers(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		w.tableLoop(ctx, "events", in)
+		w.tableLoop(ctx, tenant.Default, "events", in)
 	}()
 	in <- parseAll(t, w, row(4))[0]
 	require.Eventually(t, func() bool { return read().flushes[triggerTimer] == 1 }, 2*time.Second, 5*time.Millisecond, "the deadline flushed the row")
