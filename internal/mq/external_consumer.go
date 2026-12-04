@@ -142,7 +142,7 @@ type consumerPart struct {
 	mu sync.Mutex
 	// queue is fetched and not yet handed to the handler; held is fetched
 	// and not yet settled, queue included.
-	queue []jetstream.Msg
+	queue []fetchedMsg
 	held  int
 
 	// wake tells the puller there may be room to fetch again: a row settled,
@@ -212,12 +212,20 @@ func (p *consumerPart) mayOvershoot() bool {
 	return p.held-p.maxHeld() < k && len(p.queue)-p.share < k
 }
 
+// fetchedMsg is a row a fetch returned, with when: its ack wait is already
+// running while it waits here for the handler, so that time is the
+// Message's Timestamp, not the time it is handed on.
+type fetchedMsg struct {
+	m  jetstream.Msg
+	at time.Time
+}
+
 func (p *consumerPart) enqueue(m jetstream.Msg) {
 	if pin := m.Headers().Get(pinIDHeader); pin != "" {
 		p.pin.Store(&pin)
 	}
 	p.mu.Lock()
-	p.queue = append(p.queue, m)
+	p.queue = append(p.queue, fetchedMsg{m: m, at: time.Now()})
 	p.held++
 	p.mu.Unlock()
 	signal(p.ready)
@@ -232,12 +240,12 @@ func (p *consumerPart) settle() {
 
 // next is the next row for the handler, false once fetching has ended and
 // every row was handed on.
-func (p *consumerPart) next() (jetstream.Msg, bool) {
+func (p *consumerPart) next() (fetchedMsg, bool) {
 	for {
 		p.mu.Lock()
 		if len(p.queue) > 0 {
 			m := p.queue[0]
-			p.queue[0] = nil
+			p.queue[0] = fetchedMsg{}
 			p.queue = p.queue[1:]
 			p.mu.Unlock()
 			// A puller that found the queue full waits for this, not for a
@@ -253,7 +261,7 @@ func (p *consumerPart) next() (jetstream.Msg, bool) {
 			empty := len(p.queue) == 0
 			p.mu.Unlock()
 			if empty {
-				return nil, false
+				return fetchedMsg{}, false
 			}
 		}
 	}
@@ -566,11 +574,13 @@ func (c *externalConsumer) end(part *consumerPart, reason error) {
 // against the unit's cap until it settles or its ack_wait passes.
 func (c *externalConsumer) deliver(part *consumerPart, handler func(*Message)) {
 	for {
-		m, ok := part.next()
+		f, ok := part.next()
 		if !ok {
 			return
 		}
+		m := f.m
 		msg := c.e.wrapMsg(observability.ExtractHeaders(c.ctx, m.Headers()), m)
+		msg.Timestamp = f.at // when it was fetched, not when its turn came
 		letGo := sync.OnceFunc(part.settle)
 		expire := time.AfterFunc(part.ackWait, letGo)
 		msg.OnSettled(func() { expire.Stop(); letGo() })

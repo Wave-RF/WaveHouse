@@ -105,6 +105,7 @@ type backoff struct {
 	failures int       // consecutive, 0 = closed
 	until    time.Time // no try before this while open
 	probing  bool      // a probe is out
+	probes   uint64    // probes handed out so far; the one out is the last
 	since    time.Time // when the outage began
 	logged   time.Time // last outage log line
 	// ceiling is the window's cap: the failing tenant's, lowered by any
@@ -142,27 +143,45 @@ func (b *backoff) adopt(now time.Time, ceiling time.Duration) {
 // how long its rows should stay away. ceiling is the flushing tenant's cap
 // (adopt).
 func (b *backoff) allow(now time.Time, ceiling time.Duration) (wait time.Duration, ok bool) {
+	wait, ok, _ = b.allowProbe(now, ceiling)
+	return wait, ok
+}
+
+// allowProbe is allow, and names the probe the flush it let through holds:
+// 0 while the backoff is closed, when every flush tries and none holds
+// anything to hand back, else a number no other probe of this backoff has
+// (releaseProbe).
+func (b *backoff) allowProbe(now time.Time, ceiling time.Duration) (wait time.Duration, ok bool, probe uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.failures == 0 {
-		return 0, true
+		return 0, true, 0
 	}
 	b.adopt(now, ceiling)
 	if now.Before(b.until) {
-		return b.until.Sub(now) + b.spread(retryBase), false
+		return b.until.Sub(now) + b.spread(retryBase), false, 0
 	}
 	if b.probing {
-		return b.probeOut(), false
+		return b.probeOut(), false, 0
 	}
 	b.probing = true
-	return 0, true
+	b.probes++
+	return 0, true, b.probes
 }
 
-// release hands back a probe allow gave out but the caller did not use.
-func (b *backoff) release() {
+// releaseProbe hands back the probe allowProbe named, unused, if it is
+// still the one out. A backoff is shared: a pool's by its tables, and a
+// table's by the tenants on one ClickHouse tuple that have a table of that
+// name, whose flushes run side by side. So the probe out may be another
+// flush's: a flush let through while the backoff was closed holds none (0),
+// and one whose probe a failure has since ended (fail) must leave alone the
+// probe handed out after it.
+func (b *backoff) releaseProbe(probe uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.probing = false
+	if probe != 0 && b.probing && b.probes == probe {
+		b.probing = false
+	}
 }
 
 // probeOut is how long rows stay away while a probe is out: floored, since a

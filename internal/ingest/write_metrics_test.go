@@ -30,6 +30,7 @@ import (
 type writeReading struct {
 	rows            map[string]int64 // by outcome
 	retries         int64
+	retriesBy       map[string]int64 // by reason
 	poison          int64
 	isolations      int64
 	inserts         map[string]uint64 // by "mode/result"
@@ -68,7 +69,7 @@ func swapWriteMetrics(t *testing.T) func() writeReading {
 	return func() writeReading {
 		var rm metricdata.ResourceMetrics
 		require.NoError(t, reader.Collect(context.Background(), &rm))
-		r := writeReading{rows: map[string]int64{}, inserts: map[string]uint64{}, bytes: map[string]int64{}, flushes: map[string]int64{}, queuedFlushes: map[string]int64{}}
+		r := writeReading{rows: map[string]int64{}, inserts: map[string]uint64{}, bytes: map[string]int64{}, flushes: map[string]int64{}, queuedFlushes: map[string]int64{}, retriesBy: map[string]int64{}}
 		attr := func(set attribute.Set, key string) string {
 			v, _ := set.Value(attribute.Key(key))
 			return v.AsString()
@@ -109,6 +110,7 @@ func swapWriteMetrics(t *testing.T) func() writeReading {
 							r.rows[attr(dp.Attributes, "outcome")] += dp.Value
 						case "wavehouse_ingest_retries_total":
 							r.retries += dp.Value
+							r.retriesBy[attr(dp.Attributes, "reason")] += dp.Value
 						case "wavehouse_ingest_poison_total":
 							r.poison += dp.Value
 						case "wavehouse_ingest_isolations_total":
@@ -331,7 +333,7 @@ func TestWriteMetrics_NoConnectionAndFailedPark(t *testing.T) {
 	w, _, _, _ = newTestWorker(okRoundTripper())
 	w.target = noTarget
 	msgs := parseAll(t, w, rows()...)
-	require.ErrorIs(t, w.insert(ctx, "events", msgs[0].columns, msgs, modeBatch, 0), errNoTarget)
+	require.ErrorIs(t, w.insert(ctx, "events", msgs[0].columns, msgs, modeBatch, 0, nil), errNoTarget)
 	got = read()
 	assert.Empty(t, got.inserts)
 	assert.Zero(t, got.batchCount)
@@ -509,4 +511,39 @@ func TestWriteMetrics_FlushTriggers(t *testing.T) {
 	assert.Equal(t, map[string]int64{triggerSize: 1, triggerTimer: 1, triggerShutdown: 1, triggerNone: 1}, got.flushes)
 	assert.Equal(t, map[string]int64{triggerSize: 2, triggerShutdown: 1}, got.queuedFlushes)
 	assert.Equal(t, int64(1), got.rows[rowsDeadLettered], "parked")
+}
+
+// The rows a flush hands back because its batch's ack wait was nearly out are
+// counted as retries under a reason of their own, and as nothing else.
+func TestWriteMetrics_DeadlineHandBackIsARetryOfItsOwnReason(t *testing.T) {
+	read := swapWriteMetrics(t)
+	rt := okRoundTripper()
+	w, _, _, wait := newTestWorker(rt)
+	clock := time.Unix(1_000, 0)
+	w.now = func() time.Time { return clock }
+	msgs := parseAll(t, w, newIngestMsg(t, "events", "", map[string]any{"id": 1}), newIngestMsg(t, "events", "", map[string]any{"id": 2}))
+	lim, ok := w.limits(tenant.Default)
+	w.flushTable(context.Background(), "events", msgs, lim, ok, clock.Add(-w.consumer.AckWait), triggerTimer, true)
+	wait()
+
+	got := read()
+	assert.Equal(t, map[string]int64{retryDeadline: 2}, got.retriesBy)
+	assert.Empty(t, got.rows)
+	assert.Empty(t, got.inserts, "no INSERT was sent")
+	assert.Equal(t, map[string]int64{triggerTimer: 1}, got.queuedFlushes, "the flush is still counted")
+
+	// An INSERT the flush cut short to the time left, timing out at the
+	// deadline, is recorded under the same reason, not as an outage.
+	w, _, _, wait = newTestWorker(&testutil.MockRoundTripper{Fn: func(*http.Request) (*http.Response, error) {
+		clock = clock.Add(5 * time.Second)
+		return nil, context.DeadlineExceeded
+	}})
+	w.now = func() time.Time { return clock }
+	lim.InsertTimeout = 30 * time.Second
+	cut := parseAll(t, w, newIngestMsg(t, "events", "", map[string]any{"id": 3}))
+	w.flushTable(context.Background(), "events", cut, lim, ok, clock.Add(-50*time.Second), triggerTimer, true)
+	wait()
+	got = read()
+	assert.Equal(t, map[string]int64{retryDeadline: 3}, got.retriesBy)
+	assert.Equal(t, map[string]uint64{"batch/" + retryDeadline: 1}, got.inserts)
 }

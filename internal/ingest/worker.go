@@ -99,7 +99,8 @@ type IngestWorker struct {
 	// meets an unavailable ClickHouse is handed back to the MQ for a delayed
 	// redelivery, and every table on that pool waits out the same backoff.
 	backoffs backoffs
-	// now reads the clock for the backoffs; nil is time.Now (tests set it).
+	// now reads the clock for the backoffs and the flush deadlines; nil is
+	// time.Now (tests set it).
 	now func() time.Time
 
 	// wg tracks the dispatch loop; ackWg tracks backgrounded DoubleAck goroutines.
@@ -134,20 +135,22 @@ func newPoisonCounter(m metric.Meter) (metric.Int64Counter, error) {
 	)
 }
 
-// retryCounter counts rows handed back to the MQ for a delayed retry because
-// ClickHouse could not take them, by reason: the chconn.Class of the failure
+// retryCounter counts rows handed back to the MQ for a retry, by reason: the
+// chconn.Class of the failure when ClickHouse could not take them
 // (unavailable, denied, unknown), backoff for rows turned away without a
-// try while their pool was backing off, or unconfigured for the rows of a
-// served tenant with no ingest limits adopted. A sustained rate is an outage
-// — or a refused config.json — that is holding rows in the queue; none of
-// them reach the DLQ.
+// try while their pool was backing off, unconfigured for the rows of a
+// served tenant with no ingest limits adopted, or deadline for the rows a
+// flush had not written when its batch's ack wait was nearly out
+// (flushDeadline). A sustained rate is an outage, a refused config.json, or
+// flushes that take longer than the ack wait allows, holding rows in the
+// queue; none of them reach the DLQ.
 var retryCounter, _ = newRetryCounter(otel.Meter("wavehouse-ingest"))
 
 // newRetryCounter builds the counter on m (a test builds it on its own meter).
 func newRetryCounter(m metric.Meter) (metric.Int64Counter, error) {
 	return m.Int64Counter(
 		"wavehouse_ingest_retries_total",
-		metric.WithDescription("Rows handed back to the ingest queue for a delayed retry — ClickHouse could not take them, or their tenant has no ingest limits adopted — by reason"),
+		metric.WithDescription("Rows handed back to the ingest queue for a retry — ClickHouse could not take them, their tenant has no ingest limits adopted, or their flush ran out of the ack wait — by reason"),
 	)
 }
 
@@ -170,7 +173,9 @@ type Limits struct {
 	// InsertTimeout is the deadline of each INSERT the batch's flush sends
 	// (clickhouse.insert_timeout), row-by-row isolation included; 0 is
 	// none. A timed-out insert is retried with backoff like any other
-	// failure to take it.
+	// failure to take it. An INSERT that starts with less than this left of
+	// its batch's ack wait runs under what is left (flushDeadline), and one
+	// that times out on it goes back to the queue at once, with no backoff.
 	InsertTimeout time.Duration
 	// RetryBackoffMax caps the backoff a ClickHouse that cannot take the
 	// tenant's inserts is retried under (ingest.retry_backoff_max): the
@@ -186,14 +191,14 @@ type Limits struct {
 // the same on either backend: boot config's mq.ack_wait, mq.max_ack_pending
 // and mq.prefetch, one value per process (internal/app). A zero field takes
 // mq's default, which is what boot config defaults to. Invariants: Prefetch
-// ≤ MaxAckPending (config.Validate), and AckWait > a tenant's
-// Limits.MaxBatchWait + Limits.InsertTimeout, checked when the tenant's
-// settings are adopted (internal/app). That rule bounds a batch's own wait
-// plus one INSERT, the common case, not every path a row can take: a batch
-// queued behind its table's in-flight flush, a flush of several column
-// lists, and the row-by-row isolation of a rejected batch each add INSERT
-// deadlines, so a row the queue redelivers mid-flush can insert twice, as a
-// retried insert can. Keep the sum well under AckWait, as the seeds do.
+// ≤ MaxAckPending (config.Validate), and AckWait less FlushMargin(AckWait)
+// > a tenant's Limits.MaxBatchWait + Limits.InsertTimeout, checked when the
+// tenant's settings are adopted (internal/app). That rule bounds a batch's own wait
+// plus one INSERT, the common case. The paths that add INSERT deadlines — a
+// batch queued behind its table's in-flight flush, a flush of several column
+// lists, the row-by-row isolation of a rejected batch — are bounded by the
+// flush itself, which stops writing before its batch's ack wait runs out
+// (flushDeadline).
 type ConsumerSettings struct {
 	// AckWait is the redelivery timeout.
 	AckWait time.Duration
@@ -510,6 +515,71 @@ func nakAbandoned(m *mq.Message) {
 	}
 }
 
+// flushMarginMax caps FlushMargin.
+const flushMarginMax = 5 * time.Second
+
+// FlushMargin is how long before a batch's ack wait runs out its flush stops
+// writing: a tenth of the ack wait, at most flushMarginMax. It is the time
+// the flush cannot see or spend: a row's way from the broker to this
+// process, the ack after the last INSERT, which the broker confirms once it
+// is on disk, and the broker's own granularity in redelivering. The bound
+// holds while those fit inside it: the broker's ack wait started when it
+// delivered the row, which the worker sees only as the row's receipt. The
+// adoption-time rule keeps a batch's wait plus one INSERT
+// under the ack wait less this (internal/app), so the first INSERT of a
+// batch that did not wait for its flush has the tenant's whole timeout, to
+// within what its oldest row's wait in this process for the batcher, its
+// timer and the start of its flush take of the rule's slack, and a
+// ClickHouse that hangs is timed out as an outage. With no slack left
+// (a sum just under the rule's limit) that INSERT is cut short too, and a
+// hang ends at the flush's deadline, with no backoff.
+func FlushMargin(ackWait time.Duration) time.Duration {
+	return min(ackWait/10, flushMarginMax)
+}
+
+// flushDeadline is when the flush of a batch stops writing: the consumer's
+// ack wait after started, when this process received the batch's oldest row
+// (tableBatcher.received), less FlushMargin. The queue redelivers a row it
+// has not seen acked within the ack wait, and a row redelivered while its
+// INSERT runs is written twice, so no INSERT of the flush runs past this:
+// each one, row-by-row isolation included, gets the tenant's insert timeout
+// or what is left, whichever is less (insertBy), and the rows the flush has
+// not written by then go back to the queue (errFlushDeadline), with those of
+// an INSERT it cut off, which may have landed all the same, as after any
+// timeout. Counted from the oldest row, the bound holds for every row of the
+// batch, however long a row waited in this process for the batcher, the
+// batch for its rows, or the flush behind the table's previous one.
+func (w *IngestWorker) flushDeadline(started time.Time) time.Time {
+	return started.Add(w.consumer.AckWait - FlushMargin(w.consumer.AckWait))
+}
+
+// errFlushDeadline is the failure of an INSERT a flush did not send, or cut
+// short, because its batch's ack wait was nearly out (flushDeadline). It
+// says nothing about ClickHouse: no backoff opens on it.
+var errFlushDeadline = errors.New("the batch's ack wait is nearly out")
+
+// retryDeadline is the retry reason of the rows a flush handed back on
+// errFlushDeadline.
+const retryDeadline = "deadline"
+
+// insertBy is insert under the flush's deadline as well as the tenant's
+// timeout: whichever ends first ends the INSERT. The deadline's clock starts
+// here, ahead of the request's preparation, so the request cannot outlast
+// it by the time its body took to build. It fails with errFlushDeadline,
+// sending nothing, when the flush has no time left, and when the deadline
+// is what ended the INSERT: ClickHouse was given less than the tenant's
+// timeout, so the timeout is the flush's, not an outage, and the INSERT is
+// recorded so (insert).
+func (w *IngestWorker) insertBy(ctx context.Context, tableName string, columns []string, msgs []parsedMsg, mode string, timeout time.Duration, deadline time.Time) error {
+	left := deadline.Sub(w.clock())
+	if left <= 0 {
+		return errFlushDeadline
+	}
+	ctx, cancel := context.WithTimeout(ctx, left)
+	defer cancel()
+	return w.insert(ctx, tableName, columns, msgs, mode, timeout, func() bool { return !w.clock().Before(deadline) })
+}
+
 // tableBatcher accumulates one table's rows and flushes them to ClickHouse.
 //
 // Concurrency: every method runs on a single goroutine (tableLoop), so the
@@ -534,7 +604,10 @@ type tableBatcher struct {
 	// served again by the time a batch latched behind an in-flight flush runs.
 	limits Limits
 	ok     bool
-	timer  *time.Timer
+	// started is when this process received the batch's oldest row from
+	// the queue, which its flush's deadline counts from (flushDeadline).
+	started time.Time
+	timer   *time.Timer
 
 	// flushing is closed by the flush goroutine when it finishes, and is nil while
 	// no flush is running. Because a receive on a nil channel blocks forever, the
@@ -548,6 +621,16 @@ type tableBatcher struct {
 	// waited behind the table's previous one (countFlush's queued label,
 	// #960: that wait is one of the ways a row approaches the ack wait).
 	queued string
+}
+
+// received is when this process received pm from the queue, which a batch's
+// flush deadline counts from (flushDeadline); now, for a message that does
+// not say.
+func (b *tableBatcher) received(pm parsedMsg) time.Time {
+	if at := pm.msg.Timestamp; !at.IsZero() {
+		return at
+	}
+	return b.w.clock()
 }
 
 func newTableBatcher(w *IngestWorker, table string) *tableBatcher {
@@ -599,10 +682,13 @@ func (b *tableBatcher) add(ctx context.Context, pm parsedMsg) {
 		// A tenant with no limits and no pool — no longer served, or served
 		// with both refused — has its rows flushed at once, zero limits, to
 		// be parked (flushTable).
-		b.limits, b.ok = lim, ok
+		b.limits, b.ok, b.started = lim, ok, b.received(pm)
 		if ok {
 			b.timer.Reset(lim.MaxBatchWait)
 		}
+	}
+	if at := b.received(pm); at.Before(b.started) {
+		b.started = at // rows from several delivery units reach a table out of order
 	}
 	b.batch = append(b.batch, pm)
 	b.bytes += len(pm.row)
@@ -633,7 +719,7 @@ func (b *tableBatcher) requestFlush(ctx context.Context, trigger string, waited 
 		}
 		return
 	}
-	rows, lim, ok := b.batch, b.limits, b.ok
+	rows, lim, ok, started := b.batch, b.limits, b.ok, b.started
 	b.batch, b.bytes = nil, 0
 	b.queued = ""
 	b.timer.Stop() // this batch is leaving, so drop its deadline
@@ -641,7 +727,7 @@ func (b *tableBatcher) requestFlush(ctx context.Context, trigger string, waited 
 	b.flushing = done
 	go func() {
 		defer observability.Crash("ingest_worker", slog.String("tenant", rows[0].tenant.String()), slog.String("table", b.table))
-		b.w.flushTable(ctx, b.table, rows, lim, ok, trigger, waited)
+		b.w.flushTable(ctx, b.table, rows, lim, ok, started, trigger, waited)
 		close(done)
 	}()
 }
@@ -674,7 +760,7 @@ func (b *tableBatcher) drainAndExit(ctx context.Context) {
 		if b.queued != "" {
 			trigger = b.queued
 		}
-		b.w.flushTable(ctx, b.table, b.batch, b.limits, b.ok, trigger, waited)
+		b.w.flushTable(ctx, b.table, b.batch, b.limits, b.ok, b.started, trigger, waited)
 	}
 }
 
@@ -813,12 +899,15 @@ func (w *IngestWorker) parseMsg(ctx context.Context, m *mq.Message) (parsedMsg, 
 // lim is the batch's tenant's limits as the batcher read them at the batch's
 // first row, so the insert deadline and the retry cap come from the document
 // that timed the batch, never from one a reload adopted meanwhile; ok false
-// is a batch begun with none, which is never inserted. tableLoop guarantees
-// at most one concurrent flushTable per tenant table; different tables — two
+// is a batch begun with none, which is never inserted. started is when this
+// process received the batch's oldest row: the flush stops writing before
+// that row's ack wait runs out, and hands the rows it has not written back
+// to the queue (flushDeadline). tableLoop guarantees at most one concurrent
+// flushTable per tenant table; different tables — two
 // tenants' tables of one name included — may flush concurrently.
 // trigger is what asked for the flush and waited whether its batch waited
 // behind the table's previous flush, counted per table (countFlush).
-func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []parsedMsg, lim Limits, ok bool, trigger string, waited bool) {
+func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []parsedMsg, lim Limits, ok bool, started time.Time, trigger string, waited bool) {
 	if len(msgs) == 0 {
 		return
 	}
@@ -845,10 +934,13 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 	// The table's own backoff first, so a table turned away never claims
 	// the pool's probe; a pool that turns it away returns the table's.
 	pool, table := w.backoffs.forTarget(t), w.backoffs.forTable(t, tableName)
-	wait, ok := table.allow(w.clock(), lim.RetryBackoffMax)
+	// The probes this flush holds, if any: both backoffs are shared with
+	// flushes that run beside this one (releaseProbe).
+	wait, ok, tableProbe := table.allowProbe(w.clock(), lim.RetryBackoffMax)
+	var poolProbe uint64
 	if ok {
-		if wait, ok = pool.allow(w.clock(), lim.RetryBackoffMax); !ok {
-			table.release()
+		if wait, ok, poolProbe = pool.allowProbe(w.clock(), lim.RetryBackoffMax); !ok {
+			table.releaseProbe(tableProbe)
 		}
 	}
 	if !ok {
@@ -860,14 +952,29 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 	// written under different column lists — a schema change mid-stream —
 	// cannot share a statement. In steady state a table has exactly one
 	// signature and this is a single group.
+	deadline := w.flushDeadline(started)
 	groups := groupByColumns(msgs)
 	for i, group := range groups {
-		unsettled, err := w.flushGroup(ctx, tableName, group, lim.InsertTimeout)
+		unsettled, err := w.flushGroup(ctx, tableName, group, lim.InsertTimeout, deadline)
 		if err == nil {
 			continue
 		}
 		for _, later := range groups[i+1:] {
 			unsettled = append(unsettled, later...)
+		}
+		if errors.Is(err, errFlushDeadline) {
+			// Out of time, not out of ClickHouse: the rows go back at once,
+			// to a batch with an ack wait of its own, and neither backoff
+			// hears of it. A probe this flush held is the next flush's, if
+			// it is still this flush's: another flush on the pool, or
+			// another tenant's on the table, may have opened the backoff, or
+			// ended this one's probe by failing, and taken the next.
+			table.releaseProbe(tableProbe)
+			pool.releaseProbe(poolProbe)
+			slog.WarnContext(ctx, "flush stopped ahead of its batch's ack wait; the rows it had not written, or whose INSERT it cut off, go back to the queue",
+				"tenant", id, "table", tableName, "rows", len(unsettled), "batch_age", w.clock().Sub(started), "ack_wait", w.consumer.AckWait, "queued", waited)
+			w.retryLater(ctx, tableName, unsettled, 0, retryDeadline)
+			return
 		}
 		class := chconn.Classify(err)
 		failed, scope := pool, "ClickHouse"
@@ -876,7 +983,7 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 			failed, scope = table, "the table"
 			w.closeBackoff(ctx, pool, id, tableName, t.URL, "ClickHouse")
 		} else {
-			table.release()
+			table.releaseProbe(tableProbe)
 		}
 		wait, first, log := failed.fail(w.clock(), lim.RetryBackoffMax)
 		if log {
@@ -926,26 +1033,28 @@ func groupByColumns(msgs []parsedMsg) [][]parsedMsg {
 
 // flushGroup inserts one (table, column list) batch, falling back to row-by-row
 // isolation when ClickHouse rejects it, or refuses it in a way a smaller insert
-// may avoid (chconn.Splittable), each INSERT under the tenant's timeout. Every
-// message in group shares a column signature, so the first one's columns
-// describe them all.
+// may avoid (chconn.Splittable), each INSERT under the tenant's timeout or
+// what is left before deadline, whichever is less (insertBy). Every message
+// in group shares a column signature, so the first one's columns describe
+// them all.
 //
 // err is non-nil when ClickHouse could not take a request — the bulk insert or
-// any isolated row (see flushTable) — and unsettled is then every row not yet
-// acked, dead-lettered or left for redelivery: the whole group, or what
-// isolation had not reached. A rejected row is settled; it never makes err.
-func (w *IngestWorker) flushGroup(ctx context.Context, tableName string, group []parsedMsg, timeout time.Duration) (unsettled []parsedMsg, err error) {
+// any isolated row (see flushTable) — or when the flush ran out of time
+// (errFlushDeadline), and unsettled is then every row not yet acked,
+// dead-lettered or left for redelivery: the whole group, or what isolation
+// had not reached. A rejected row is settled; it never makes err.
+func (w *IngestWorker) flushGroup(ctx context.Context, tableName string, group []parsedMsg, timeout time.Duration, deadline time.Time) (unsettled []parsedMsg, err error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, flushSpanName, flushSpanOptions(tableName, group)...)
 	defer span.End()
 	defer func() { recordSpanError(span, err) }()
 	cols := group[0].columns
 
-	err = w.insert(ctx, tableName, cols, group, modeBatch, timeout)
+	err = w.insertBy(ctx, tableName, cols, group, modeBatch, timeout, deadline)
 	if err == nil {
 		w.handleSuccess(ctx, tableName, group)
 		return nil, nil
 	}
-	if chconn.Classify(err) != chconn.Rejected && (len(group) == 1 || !chconn.Splittable(err)) {
+	if errors.Is(err, errFlushDeadline) || chconn.Classify(err) != chconn.Rejected && (len(group) == 1 || !chconn.Splittable(err)) {
 		return group, err
 	}
 
@@ -956,14 +1065,15 @@ func (w *IngestWorker) flushGroup(ctx context.Context, tableName string, group [
 	// sink the whole batch.
 	// TODO: potentially could try a binary search or something eventually maybe? unclear if faster...
 	for i, pm := range group {
-		singleErr := w.insert(ctx, tableName, cols, []parsedMsg{pm}, modeIsolated, timeout)
+		singleErr := w.insertBy(ctx, tableName, cols, []parsedMsg{pm}, modeIsolated, timeout, deadline)
 		switch {
 		case singleErr == nil:
 			w.handleSuccess(ctx, tableName, []parsedMsg{pm})
-		case chconn.Classify(singleErr) != chconn.Rejected:
-			// ClickHouse cannot take this row now — it went away mid-isolation,
-			// or a split batch's failure was the server's after all: this row
-			// and the rest were never judged, so none of them is dead-lettered.
+		case errors.Is(singleErr, errFlushDeadline), chconn.Classify(singleErr) != chconn.Rejected:
+			// The flush is out of time, or ClickHouse cannot take this row now
+			// — it went away mid-isolation, or a split batch's failure was the
+			// server's after all: this row and the rest were never judged, so
+			// none of them is dead-lettered.
 			return group[i:], singleErr
 		case w.dlqEnabled != nil && !w.dlqEnabled(pm.tenant, tableName):
 			slog.ErrorContext(ctx, "isolated bad row, DLQ disabled for table — left unacked, NATS will redeliver it until it inserts or dlq is enabled", "tenant", pm.tenant, "table", tableName, "error", singleErr)
@@ -983,7 +1093,7 @@ func (w *IngestWorker) clock() time.Time {
 	return time.Now()
 }
 
-// retryLater hands rows ClickHouse could not take back to the MQ, to be
+// retryLater hands rows that were not written back to the MQ, to be
 // redelivered no sooner than wait. They are never dead-lettered: nothing in
 // them was judged. A nak that fails leaves the row unacked, so the MQ
 // redelivers it after the ack wait anyway. reason labels the retry counter.
