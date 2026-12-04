@@ -79,6 +79,11 @@ const (
 	// awaited, and a fetch that reached the queue ahead of it would be given
 	// the rows behind them. A backoff's least wait.
 	deferredHandBack = retryBase / 2
+	// deferredElsewhereWait is how long a table whose unit this process
+	// holds, but whose deferred rows are not its own to read yet, is left
+	// before it asks again: the claims find a unit theirs alone within a
+	// tick.
+	deferredElsewhereWait = time.Second
 	// deferredScanEvery is how often the worker lists the tables with deferred
 	// rows.
 	deferredScanEvery = 5 * time.Second

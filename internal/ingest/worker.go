@@ -1122,7 +1122,18 @@ func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName s
 		state, again, reason := w.readDeferred(ctx, id, tableName, t, until, limit)
 		if state != deferredDrained {
 			w.deferRows(ctx, tableName, msgs, again, reason)
-			return flushOutcome{deferred: state != deferredElsewhere, again: again}
+			if state == deferredElsewhere {
+				// Not this process's rows to read now. While it holds the
+				// table's unit all the same (taken and not yet its alone,
+				// or being handed on), the table stays deferred here, so
+				// its next batches go behind them too; once it holds the
+				// unit no more, deferredNow says so at every flush.
+				if epoch, _ := w.deferredEpoch(id, tableName); epoch == 0 {
+					return flushOutcome{}
+				}
+				again = deferredElsewhereWait
+			}
+			return flushOutcome{deferred: true, again: again}
 		}
 	}
 	rows, wait, reason := w.writeBatch(ctx, t, tableName, msgs, lim, ok, started, waited, time.Time{}, false)

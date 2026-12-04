@@ -674,10 +674,50 @@ func TestTableBatcher_RowsOfAUnitHeldElsewhereAreDeferred(t *testing.T) {
 	assert.False(t, b.deferred, "and not this process's to read back")
 }
 
-// epochDeferrer is a deferredQueue under shard claims that hold no unit.
-type epochDeferrer struct{ *deferredQueue }
+// A table whose unit this process holds, but whose deferred rows it may not
+// read yet (the previous owner has not let go, or the unit is being handed
+// on), stays deferred: every batch goes behind them, not only the first,
+// until the rows can be read or the unit is no longer held.
+func TestTableBatcher_AHeldUnitNotYetReadableKeepsItsTableDeferred(t *testing.T) {
+	t.Parallel()
+	rt := okRoundTripper()
+	b, w, wait := newTestBatcher(t, rt)
+	h := newDeferredQueue()
+	h.seed(t, "events", 1)
+	h.fetchErr = errDeferredElsewhere
+	held := &epochDeferrer{deferredQueue: h, epoch: 7}
+	w.deferrer = held
+	flushOne := func(id int) {
+		b.add(context.Background(), parseAll(t, w, newIngestMsg(t, "events", "", map[string]any{"id": id}))[0])
+		b.requestFlush(context.Background(), triggerTimer, false)
+		<-b.flushing
+		b.onFlushDone(context.Background())
+		wait()
+	}
+	flushOne(2)
+	assert.True(t, b.deferred, "the table's deferred rows are still ahead of its batches")
+	flushOne(3)
+	assert.Zero(t, rt.Hits(), "no batch is written ahead of them")
+	assert.Equal(t, []int{1, 2, 3}, h.deferred(t, "events"))
 
-func (epochDeferrer) DeferredEpoch(mq.Topic) uint64 { return 0 }
+	// The unit is this process's alone: the rows are read, then the batch.
+	h.mu.Lock()
+	h.fetchErr = nil
+	h.mu.Unlock()
+	b.readAfter = time.Time{}
+	flushOne(4)
+	assert.False(t, b.deferred)
+	assert.Equal(t, [][]int{{1, 2, 3}, {4}}, insertedIDs(rt))
+}
+
+// epochDeferrer is a deferredQueue under shard claims, at the take it says:
+// 0 is a unit this process does not hold.
+type epochDeferrer struct {
+	*deferredQueue
+	epoch uint64
+}
+
+func (e epochDeferrer) DeferredEpoch(mq.Topic) uint64 { return e.epoch }
 
 // A stop looks for deferred rows too, when the table never flushed under
 // this process's take of its unit: its remainder goes behind them.
@@ -730,6 +770,7 @@ func TestFlushBatch_DeferredRowsOfAnotherProcessAreLeftAlone(t *testing.T) {
 	w, h, rt, _, wait := deferringWorker(t)
 	h.seed(t, "events", 1)
 	h.fetchErr = errDeferredElsewhere
+	w.deferrer = epochDeferrer{deferredQueue: h} // the claims hold the table's unit no more
 	msgs := ingestMsgs(t, "events", 2)
 
 	out := flushDeferred(w, "events", parseAll(t, w, msgs...), true, true)
