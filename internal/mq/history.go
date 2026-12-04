@@ -8,6 +8,8 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/Wave-RF/WaveHouse/internal/observability"
 )
 
 // The replay history, the same on both brokers: a limits-retention stream the
@@ -67,6 +69,15 @@ func newHistoryWriter(nc *nats.Conn, domain string, timeout time.Duration) (hist
 // the writer's timeout of the call; the error counts the rows not stored.
 // The whole call is one mq.publish span of kind history, and none when there
 // is no row to record.
+//
+// The timeout holds whatever the connection does. Handing a row to the
+// client can itself block: a publish writes to the socket when the client's
+// buffer is full, and a socket that has stalled holds that write for the
+// client's flusher timeout, a minute by default. So the rows are submitted
+// and awaited on a goroutine of their own, which gives up a little ahead of
+// the timeout (recordSlack), and record returns at the timeout without it if
+// it is still held in a publish: the batch's acks wait for this call, and
+// the worker's flush margin counts on the bound (ingest.FlushMargin).
 func (h historyWriter) record(ctx context.Context, msgs []*Message, subjectOf func(*Message) (string, bool), opts ...jetstream.PublishOpt) (err error) {
 	rows := make([]*nats.Msg, 0, len(msgs))
 	for _, m := range msgs {
@@ -87,14 +98,51 @@ func (h historyWriter) record(ctx context.Context, msgs []*Message, subjectOf fu
 	total := len(rows)
 	spanCtx, end := beginPublish(ctx, publishKindHistory)
 	defer func() { end(1, err) }()
-	spanCtx, cancel := context.WithTimeout(spanCtx, h.timeout)
+	hardCtx, stop := context.WithTimeout(spanCtx, h.timeout)
+	defer stop()
+	spanCtx, cancel := context.WithTimeout(hardCtx, h.timeout-h.timeout/recordSlack)
 	defer cancel()
-	deadline, _ := spanCtx.Deadline()
 
-	var (
+	type outcome struct {
 		failed int
 		first  error
-	)
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		defer observability.Crash("mq_history")
+		failed, first := h.submit(spanCtx, rows, opts)
+		done <- outcome{failed, first}
+	}()
+	var failed int
+	var first error
+	select {
+	case o := <-done:
+		failed, first = o.failed, o.first
+	case <-hardCtx.Done():
+		// Still inside a publish: nothing says which rows were stored, so
+		// none is reported as recorded.
+		failed, first = total, fmt.Errorf("the history write did not return: %w", hardCtx.Err())
+	}
+	switch {
+	case failed == 0:
+		return nil
+	case noAnswer(first) || errors.Is(first, jetstream.ErrAsyncPublishTimeout) || errors.Is(first, context.DeadlineExceeded):
+		return fmt.Errorf("%w: %d of %d rows not recorded: %w", ErrUnavailable, failed, total, first)
+	}
+	return fmt.Errorf("%d of %d rows not recorded: %w", failed, total, first)
+}
+
+// recordSlack is the part of a record's timeout, one over it, that its
+// submission gives up ahead of the timeout, so that a history that merely
+// does not answer is reported by its count of rows, and only a publish held
+// in the socket is cut off by the timeout itself.
+const recordSlack = 10
+
+// submit is record's work: it publishes rows in order, a window at a time,
+// and waits for each window's answers, until ctx is done. It returns how
+// many rows were not stored, and the first reason.
+func (h historyWriter) submit(ctx context.Context, rows []*nats.Msg, opts []jetstream.PublishOpt) (failed int, first error) {
+	deadline, _ := ctx.Deadline()
 	lose := func(err error) {
 		failed++
 		if first == nil {
@@ -128,18 +176,12 @@ func (h historyWriter) record(ctx context.Context, msgs []*Message, subjectOf fu
 			case <-f.Ok():
 			case err := <-f.Err():
 				lose(err)
-			case <-spanCtx.Done():
-				lose(spanCtx.Err())
+			case <-ctx.Done():
+				lose(ctx.Err())
 			}
 		}
 	}
-	switch {
-	case failed == 0:
-		return nil
-	case noAnswer(first) || errors.Is(first, jetstream.ErrAsyncPublishTimeout):
-		return fmt.Errorf("%w: %d of %d rows not recorded: %w", ErrUnavailable, failed, total, first)
-	}
-	return fmt.Errorf("%d of %d rows not recorded: %w", failed, total, first)
+	return failed, first
 }
 
 // acceptedAt is when the ingest queue accepted the event a history row holds:
