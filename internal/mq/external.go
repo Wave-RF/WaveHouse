@@ -109,6 +109,12 @@ type ExternalNATS struct {
 	// deferredConsumers is the consumer each table's deferred rows are read
 	// through, by topic key, once FetchDeferred has made or found it.
 	deferredConsumers sync.Map // string → jetstream.Consumer
+	// deferredReads is this process's reading of each table's deferred
+	// rows, by topic key.
+	deferredReads sync.Map // string → *deferredRead
+	// lookStream asks the server for a stream, for publishError; nil is
+	// the JetStream context's own lookup.
+	lookStream func(ctx context.Context, stream string) error
 	// apiPrefix is the JetStream API's subject prefix, the domain's if set.
 	apiPrefix string
 	// activeWithin overrides each durable's pinned_ttl as the window
@@ -693,7 +699,11 @@ func (e *ExternalNATS) publishError(stream string, err error) error {
 	if errors.Is(err, jetstream.ErrNoStreamResponse) && e.nc.IsConnected() {
 		ctx, cancel := context.WithTimeout(context.Background(), e.topo.PublishTimeout)
 		defer cancel()
-		if _, serr := e.js.Stream(ctx, stream); errors.Is(serr, jetstream.ErrStreamNotFound) {
+		look := e.lookStream
+		if look == nil {
+			look = func(ctx context.Context, stream string) error { _, err := e.js.Stream(ctx, stream); return err }
+		}
+		if serr := look(ctx, stream); errors.Is(serr, jetstream.ErrStreamNotFound) {
 			e.lostTopology("stream " + stream + " does not exist")
 			return fmt.Errorf("%w: stream %s does not exist: %w", ErrUnavailable, stream, err)
 		}

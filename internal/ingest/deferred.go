@@ -88,6 +88,12 @@ const (
 	// before it asks again: the claims find a unit theirs alone within a
 	// tick.
 	deferredElsewhereWait = time.Second
+	// deferredFetchGrace is how far past its bound a fetch of deferred rows
+	// can run when the broker is slow to end the pull: the client reads what
+	// the server sent for a second after the wait it asked for, so that no
+	// row is dropped on its way. A flush keeps that much clear of the time
+	// its batch's INSERT needs.
+	deferredFetchGrace = time.Second + 100*time.Millisecond
 	// deferredScanEvery is how often the worker lists the tables with deferred
 	// rows.
 	deferredScanEvery = 5 * time.Second

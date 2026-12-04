@@ -30,8 +30,10 @@ import (
 // which removes it, or naked, which puts it back: at once, or for a delayed
 // nak once the test calls due.
 type deferredQueue struct {
-	mu   sync.Mutex
-	rows map[mq.Topic][]*deferredRow
+	// fetchBy is the deadline the last fetch was given.
+	fetchBy time.Time
+	mu      sync.Mutex
+	rows    map[mq.Topic][]*deferredRow
 	// room is how many more rows Defer stores; negative is no limit. full is
 	// the topics it stores none on.
 	room int
@@ -79,10 +81,11 @@ func (h *deferredQueue) Defer(_ context.Context, msgs []*mq.Message) ([]bool, er
 	return stored, err
 }
 
-func (h *deferredQueue) FetchDeferred(_ context.Context, table mq.Topic, limit int) ([]*mq.Message, bool, error) {
+func (h *deferredQueue) FetchDeferred(ctx context.Context, table mq.Topic, limit int) ([]*mq.Message, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.fetches++
+	h.fetchBy, _ = ctx.Deadline()
 	if h.fetchErr != nil {
 		return nil, false, h.fetchErr
 	}
@@ -711,6 +714,30 @@ func TestTableBatcher_MovingABatchBehindKeepsTheReadsTime(t *testing.T) {
 	b.outcome = &flushOutcome{deferred: true, at: due}
 	b.settle()
 	assert.Equal(t, due, b.readAfter)
+}
+
+// A read of deferred rows ahead of a batch stops fetching early enough that
+// the longest a fetch can run still leaves the batch's INSERT its time.
+func TestFlushBatch_AFetchLeavesTheBatchItsInsertTime(t *testing.T) {
+	t.Parallel()
+	w, h, _, _, wait := deferringWorker(t)
+	h.seed(t, "events", 1)
+	lim, ok := w.limits(tenant.Default)
+	lim.InsertTimeout = 10 * time.Second
+	// A batch old enough that its INSERT's time, not the read's second, is
+	// what ends the read: 300 ms from now.
+	now := w.clock()
+	started := now.Add(-w.flushDeadline(now).Sub(now) + lim.InsertTimeout + deferredFetchGrace + 300*time.Millisecond)
+	w.flushBatch(context.Background(), tenant.Default, "events", parseAll(t, w, ingestMsgs(t, "events", 2)...), lim, ok, started, triggerSize, false,
+		deferredState{has: true, read: true})
+	wait()
+	require.Positive(t, h.fetched())
+	h.mu.Lock()
+	by := h.fetchBy
+	h.mu.Unlock()
+	latest := w.flushDeadline(started).Add(-lim.InsertTimeout - deferredFetchGrace)
+	assert.False(t, by.IsZero(), "a fetch is bounded")
+	assert.False(t, by.After(latest.Add(50*time.Millisecond)), "fetch bound %s, latest %s", by, latest)
 }
 
 func TestRunsByColumns(t *testing.T) {

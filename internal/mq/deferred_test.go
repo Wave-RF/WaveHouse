@@ -171,7 +171,7 @@ func TestExternalNATS_DeferredRowsLeaveTheirShard(t *testing.T) {
 	assert.Zero(t, f.streamMsgs(t, "WH_DEFERRED"))
 	s, err := f.admin.Stream(t.Context(), "WH_DEFERRED")
 	require.NoError(t, err)
-	assert.Zero(t, s.CachedInfo().State.Consumers, "a drained table's consumer is deleted")
+	assert.Equal(t, 1, s.CachedInfo().State.Consumers, "a drained table keeps its consumer, which expires once idle: no look that found it empty takes it from a reader given a row since")
 	has, err = e.HasDeferred(t.Context(), table)
 	require.NoError(t, err)
 	assert.False(t, has)
@@ -307,6 +307,92 @@ func TestExternalNATS_DeferredRowsHaveOneReader(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"c", "d"}, dataOf(rest))
 	ackAll(t, rest)
+}
+
+// The server drops a consumer's pin when its leader changes, with the last
+// reader's unsettled rows not yet due. A process that was not the table's
+// reader takes no row while some are given out and not settled, pin or no
+// pin, so it does not write the rows behind them first.
+func TestExternalNATS_ANewReaderWaitsForUnsettledRows(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	a, b := f.broker(t, nil), f.broker(t, nil)
+	table := Topic{Tenant: "acme", Table: "unpinned"}
+	for _, d := range []string{"a", "b", "c", "d"} {
+		require.NoError(t, a.Publish(t.Context(), table, []byte(d)))
+	}
+	msgs := delivered(t, a, 4)
+	stored, err := a.Defer(t.Context(), msgs)
+	require.NoError(t, err)
+	require.Equal(t, 4, kept(stored))
+	ackAll(t, msgs)
+
+	first, _, err := a.FetchDeferred(t.Context(), table, 2)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "b"}, dataOf(first))
+
+	// The pin goes, as at a leader change.
+	key, err := tableKey(table)
+	require.NoError(t, err)
+	s, err := f.admin.Stream(t.Context(), "WH_DEFERRED")
+	require.NoError(t, err)
+	require.NoError(t, s.UnpinConsumer(t.Context(), deferredConsumerName(key), natsPriorityGroup))
+
+	for range 3 {
+		other, drained, err := b.FetchDeferred(t.Context(), table, 2)
+		require.NoError(t, err)
+		assert.Empty(t, other, "rows a and b are still their reader's")
+		assert.False(t, drained)
+	}
+
+	// Settled, there is nothing to wait for: the table is the next reader's.
+	ackAll(t, first)
+	var rest []*Message
+	require.Eventually(t, func() bool {
+		rest, _, err = b.FetchDeferred(t.Context(), table, 2)
+		return err == nil && len(rest) > 0
+	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, []string{"c", "d"}, dataOf(rest))
+	ackAll(t, rest)
+}
+
+// Naming a deferred write's failure may ask the server about the stream, and
+// that too is inside the publish timeout: Defer returns by it whatever the
+// lookup does.
+func TestExternalNATS_DeferIsBoundedThroughItsStreamLookup(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, func(c *NATSConfig) { c.Topology.PublishTimeout = time.Second })
+	table := Topic{Tenant: "acme", Table: "lookup"}
+	require.NoError(t, e.Publish(t.Context(), table, []byte("a")))
+	msgs := delivered(t, e, 1)
+
+	looked := make(chan struct{}, 1)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	e.lookStream = func(context.Context, string) error {
+		select {
+		case looked <- struct{}{}:
+		default:
+		}
+		<-release // a lookup that never answers
+		return nil
+	}
+	// No stream takes the row: the publish gets no stream's answer.
+	require.NoError(t, f.admin.DeleteStream(t.Context(), "WH_DEFERRED"))
+
+	began := time.Now()
+	stored, err := e.Defer(t.Context(), msgs)
+	took := time.Since(began)
+	require.ErrorIs(t, err, ErrUnavailable)
+	assert.Zero(t, kept(stored))
+	assert.Less(t, took, 2*time.Second, "the publish timeout bounds the call, the lookup included")
+	select {
+	case <-looked:
+	default:
+		t.Fatal("the failure was named without the stream lookup this test is about")
+	}
+	ackAll(t, msgs)
 }
 
 // A fetch whose caller has almost no time left loses no row: what the server

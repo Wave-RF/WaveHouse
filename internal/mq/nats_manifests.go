@@ -519,7 +519,7 @@ func natsPermissions(t NATSTopology, domain string) natsPermissionSet {
 	// by a hash: the stream is the only token an entry can fix. Their acks go
 	// to $JS.ACK.<stream>.… (v1) or $JS.ACK.<domain>.<account hash>.<stream>.…
 	// (v2), as a shard durable's do.
-	allow = append(allow, api("CONSUMER.CREATE."+deferred+".>", "CONSUMER.MSG.NEXT."+deferred+".>", "CONSUMER.DELETE."+deferred+".>")...)
+	allow = append(allow, api("CONSUMER.CREATE."+deferred+".>", "CONSUMER.MSG.NEXT."+deferred+".>")...)
 	allow = append(allow, "$JS.ACK."+deferred+".>", "$JS.ACK.*.*."+deferred+".>")
 	lease := "$KV." + kv + "." + leaseKeyPrefix + ">"
 	allow = append(allow, lease)

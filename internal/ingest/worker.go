@@ -1114,14 +1114,15 @@ func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName s
 			return flushOutcome{deferred: true, at: d.after}
 		}
 		// A read ends in time for the batch to be settled inside its own ack
-		// wait: no fetch once one INSERT of the batch's would no longer fit,
-		// and no INSERT of deferred rows past the batch's deadline.
+		// wait: no fetch once one INSERT of the batch's would no longer fit
+		// behind the longest a fetch can run (deferredFetchGrace), and no
+		// INSERT of deferred rows past the batch's deadline.
 		until, limit := now, time.Time{}
 		if d.read {
 			until = until.Add(deferredReadFor)
 			if len(msgs) > 0 {
 				limit = w.flushDeadline(started)
-				if last := limit.Add(-lim.InsertTimeout); last.Before(until) {
+				if last := limit.Add(-lim.InsertTimeout - deferredFetchGrace); last.Before(until) {
 					until = last
 				}
 			}

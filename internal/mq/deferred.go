@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -45,7 +46,7 @@ const (
 	// then a hash of its topic key: a name cannot hold the key's dots.
 	deferredConsumerPrefix = "deferred-"
 	// deferredInactiveThreshold is how long the server keeps a table's deferred
-	// consumer no one fetches from. A table whose ClickHouse stays away is
+	// consumer no one fetches from, which is all that removes one. A table whose ClickHouse stays away is
 	// fetched once a backoff at most (ingest.retry_backoff_max, 30 s in the
 	// seed), so it is long; a consumer that expires anyway is created again
 	// by the next fetch, with every row of the table to deliver.
@@ -195,8 +196,8 @@ func (e *ExternalNATS) submitDeferred(ctx context.Context, rows []*nats.Msg) (st
 			}
 			futures = append(futures, f)
 		}
-		// Every answer is waited for, so a later Defer never finds this one's
-		// rows still in flight.
+		// Every answer is waited for while ctx lasts, so a later Defer does
+		// not find this one's rows still in flight.
 		for i, f := range futures {
 			var ferr error
 			select {
@@ -253,9 +254,8 @@ func deferredConsumerGone(err error) bool {
 		errors.Is(err, nats.ErrNoResponders)
 }
 
-// FetchDeferred implements Deferrer. A table none of whose rows is deferred
-// has its consumer deleted, so the deferred stream carries consumers only for
-// the tables with rows on it.
+// FetchDeferred implements Deferrer. A table's consumer outlives its rows,
+// and expires once idle (deferredInactiveThreshold).
 func (e *ExternalNATS) FetchDeferred(ctx context.Context, table Topic, limit int) ([]*Message, bool, error) {
 	key, err := tableKey(table)
 	if err != nil {
@@ -270,24 +270,37 @@ func (e *ExternalNATS) FetchDeferred(ctx context.Context, table Topic, limit int
 			}
 			return nil, false, err
 		}
-		msgs, err = e.fetchDeferred(ctx, c, limit)
+		read := e.deferredRead(key)
+		var info *jetstream.ConsumerInfo
+		if !read.reading(e.topo.AckWait + deferredPinMargin) {
+			// Not the table's reader of late: rows another reader was given
+			// and has not settled come first (deferredRead).
+			if info, err = c.Info(ctx); err == nil && read.held(info.NumAckPending > 0, e.topo.AckWait+deferredPinMargin) {
+				return nil, false, nil
+			}
+		}
+		if err == nil {
+			var lost bool
+			if msgs, lost, err = e.fetchDeferred(ctx, c, limit); lost {
+				read.lost()
+			}
+		}
 		if err == nil && len(msgs) > 0 {
+			read.got()
 			return msgs, false, nil
 		}
 		if err == nil && ctx.Err() != nil {
 			return nil, false, nil // the caller is out of time: not known to be drained
 		}
-		var info *jetstream.ConsumerInfo
 		if err == nil {
 			info, err = c.Info(ctx)
 		}
 		switch {
 		case err == nil:
-			if info.NumPending > 0 || info.NumAckPending > 0 {
-				return nil, false, nil
-			}
-			e.dropDeferredConsumer(key, c)
-			return nil, true, nil
+			// A drained table keeps its consumer, which expires once idle:
+			// deleting it on a look that found it empty could take it from
+			// under a reader given a row since.
+			return nil, info.NumPending == 0 && info.NumAckPending == 0, nil
 		case ctx.Err() != nil:
 			return nil, false, nil
 		case deferredConsumerGone(err) && attempt == 0:
@@ -303,13 +316,13 @@ func (e *ExternalNATS) FetchDeferred(ctx context.Context, table Topic, limit int
 // the consumer's pinned reader, and none for one whose pin has lapsed and
 // gone to another (the client forgets the pin id, so its next fetch asks
 // afresh).
-func (e *ExternalNATS) fetchDeferred(ctx context.Context, c jetstream.Consumer, limit int) ([]*Message, error) {
+func (e *ExternalNATS) fetchDeferred(ctx context.Context, c jetstream.Consumer, limit int) (msgs []*Message, lost bool, err error) {
 	wait := deferredFetchWait
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = min(wait, time.Until(deadline))
 	}
 	if ctx.Err() != nil || wait <= 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	// The server's wait is what ctx bounds, never the client's reading: a
 	// row the server sent is read here even when ctx ends on its way, or it
@@ -318,9 +331,8 @@ func (e *ExternalNATS) fetchDeferred(ctx context.Context, c jetstream.Consumer, 
 	// its wait at most.
 	batch, err := c.Fetch(limit, jetstream.FetchMaxWait(wait), jetstream.FetchPriorityGroup(natsPriorityGroup))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var msgs []*Message
 	base := context.WithoutCancel(ctx)
 	for m := range batch.Messages() {
 		key, ok := natsTopicKey(e.topo.Prefix, m.Subject())
@@ -331,21 +343,74 @@ func (e *ExternalNATS) fetchDeferred(ctx context.Context, c jetstream.Consumer, 
 		msg.accepted = acceptedAt(m)
 		msgs = append(msgs, msg)
 	}
-	if err := batch.Error(); err != nil && len(msgs) == 0 &&
-		!errors.Is(err, nats.ErrTimeout) && !errors.Is(err, jetstream.ErrPinIDMismatch) {
-		return nil, err
+	err = batch.Error()
+	lost = errors.Is(err, jetstream.ErrPinIDMismatch)
+	if err != nil && len(msgs) == 0 && !lost && !errors.Is(err, nats.ErrTimeout) {
+		return nil, false, err
 	}
-	return msgs, nil
+	return msgs, lost, nil
 }
 
-// dropDeferredConsumer deletes a drained table's consumer, best effort: one
-// left behind expires, and a row deferred for the table meanwhile is found by
-// the next listing.
-func (e *ExternalNATS) dropDeferredConsumer(key string, c jetstream.Consumer) {
-	e.deferredConsumers.CompareAndDelete(key, c)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_ = e.js.DeleteConsumer(ctx, e.deferred, deferredConsumerName(key))
+// deferredRead is what this process knows of its reading of one table's
+// deferred rows. The pin keeps two processes from being given rows at once,
+// but the server drops a pin when the consumer's leader changes, with the
+// last reader's unsettled rows not yet due. So a process that has not been
+// the table's reader of late looks before it fetches: while the consumer
+// has rows given out and not settled, it takes none, for the ack wait and
+// a margin from when it first saw them at most. By then each is settled or
+// due again, and a due row is delivered ahead of the rows behind it.
+type deferredRead struct {
+	mu sync.Mutex
+	// rows is when this process was last given rows of the table.
+	rows time.Time
+	// unsettled is when it first found rows given out that it had not been
+	// given, zero when it last found none.
+	unsettled time.Time
+}
+
+func (e *ExternalNATS) deferredRead(key string) *deferredRead {
+	r, _ := e.deferredReads.LoadOrStore(key, &deferredRead{})
+	return r.(*deferredRead)
+}
+
+// reading reports whether the process was given rows within the pin's time.
+func (r *deferredRead) reading(within time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.rows.IsZero() && time.Since(r.rows) < within
+}
+
+func (r *deferredRead) got() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rows, r.unsettled = time.Now(), time.Time{}
+}
+
+// lost is a fetch the server refused as another reader's.
+func (r *deferredRead) lost() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rows = time.Time{}
+}
+
+// held reports whether the process must leave the table alone: pending is
+// whether the consumer has rows given out and not settled, wait how long
+// such rows are waited for.
+func (r *deferredRead) held(pending bool, wait time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case !pending:
+		r.unsettled = time.Time{}
+		return false
+	case r.unsettled.IsZero():
+		r.unsettled = time.Now()
+		return true
+	case time.Since(r.unsettled) < wait:
+		return true
+	}
+	r.unsettled = time.Time{}
+	return false
 }
 
 // HasDeferred implements Deferrer: whether the stream holds a row on either
