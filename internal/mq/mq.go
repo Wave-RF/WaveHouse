@@ -52,9 +52,11 @@ func (t Topic) key() string {
 type Message struct {
 	Ctx  context.Context
 	Data []byte
-	// Timestamp is when this process received the message from the broker,
-	// before any wait of its own for the handler: the nearest it has to the
-	// delivery its ack wait counts from.
+	// Timestamp is when this process received the message from the broker:
+	// the nearest it has to the delivery its ack wait counts from. On an
+	// external NATS that is the fetch, before the message's wait for the
+	// handler; on the embedded broker it is the client library handing the
+	// message to the handler, after whatever it fetched ahead has waited.
 	Timestamp time.Time
 	// topicKey is the key of the topic the message was published on, kept in
 	// the form the broker delivered it, so parking it (DeadLetter) is a prefix
