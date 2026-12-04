@@ -76,7 +76,9 @@ func tableKey(topic Topic) (string, error) {
 // socket that has stalled, so the rows are submitted on a goroutine of their
 // own, and a call still held in a publish at the timeout returns without it,
 // reporting no row stored. One the stream did store then comes back from its
-// shard and is deferred again, which the stream drops as a duplicate.
+// shard: deferred again, the stream drops it as a duplicate; written from
+// there instead, because its ClickHouse is back, it is written twice, as
+// after any publish whose outcome is not known.
 func (e *ExternalNATS) Defer(ctx context.Context, msgs []*Message) (stored []bool, err error) {
 	if len(msgs) == 0 {
 		return []bool{}, nil

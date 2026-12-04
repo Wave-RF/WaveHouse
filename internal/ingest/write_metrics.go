@@ -69,9 +69,10 @@ const (
 	// trigger having asked for it yet (one that had keeps its trigger, queued).
 	triggerShutdown = "shutdown"
 	// triggerNone: no trigger sized or timed the batch. Its tenant had no
-	// limits and no pool, so it was flushed at its first row to be parked
-	// (tableBatcher.add); named apart so a target of 0 never reads as a
-	// size flush.
+	// limits, so it was flushed at its first row (tableBatcher.add): to be
+	// parked when it has no pool either, or deferred when it has one, over a
+	// queue that defers. Named apart so a target of 0 never reads as a size
+	// flush.
 	triggerNone = "none"
 )
 
@@ -106,7 +107,7 @@ func newWriteMetrics(m metric.Meter) (writeMetrics, error) {
 	)
 	flushes, err4 := m.Int64Counter(
 		"wavehouse_ingest_flushes_total",
-		metric.WithDescription("Batches the ingest worker flushed, by what asked for the flush: size (the rows' JSON reached ingest.max_batch_bytes), timer (ingest.max_batch_wait_ms passed since the first row), shutdown (what the table held when the worker stopped), or none (the batch of a tenant with neither limits nor a pool, no longer served or served with both refused, flushed at its first row to be parked); and by queued, whether the batch waited behind the table's previous flush before its own started"),
+		metric.WithDescription("Batches the ingest worker flushed, by what asked for the flush: size (the rows' JSON reached ingest.max_batch_bytes), timer (ingest.max_batch_wait_ms passed since the first row), shutdown (what the table held when the worker stopped), or none (the batch of a tenant with no ingest limits adopted, flushed at its first row with nothing to size or time it: parked when the tenant has no pool either, no longer served or served with both refused, and deferred when it has one, over a queue that defers); and by queued, whether the batch waited behind the table's previous flush before its own started"),
 	)
 	isolations, err5 := m.Int64Counter(
 		"wavehouse_ingest_isolations_total",
