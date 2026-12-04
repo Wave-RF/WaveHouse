@@ -61,6 +61,11 @@ const (
 	// have.
 	deferredSettle = 500 * time.Millisecond
 	deferredPoll   = 25 * time.Millisecond
+	// deferredHandBack is how long a table's deferred rows are left alone
+	// after some were handed back with no backoff behind them: a hand-back is
+	// not awaited, and a fetch that reached the queue ahead of it would be
+	// given the rows behind them. A backoff's least wait.
+	deferredHandBack = retryBase / 2
 	// deferredScanEvery is how often the worker lists the tables with deferred
 	// rows.
 	deferredScanEvery = 5 * time.Second
@@ -155,6 +160,12 @@ func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName
 				w.keepDeferred(ctx, tableName, unwritten, reason)
 				return deferredWaiting, wait, reason
 			}
+			if reason == retryDeadline {
+				// The flush handed the rows it ran out of time for back
+				// itself, with no backoff to keep the next fetch away
+				// until that has landed.
+				return deferredWaiting, deferredHandBack, reason
+			}
 			batch, bytes, settleBy = nil, 0, time.Time{}
 			continue
 		}
@@ -183,7 +194,7 @@ func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName
 // where a delay on the rows themselves would let a read that came sooner
 // fetch the newer rows first and write the table out of order. The nak is
 // not awaited: the backoff's wait, half a second at least, is what lets it
-// land before the next fetch. reason labels the retry counter, as in
+// land before the next fetch, and deferredHandBack where no backoff opened. reason labels the retry counter, as in
 // retryLater.
 func (w *IngestWorker) keepDeferred(ctx context.Context, tableName string, msgs []parsedMsg, reason string) {
 	if len(msgs) == 0 {

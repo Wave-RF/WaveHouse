@@ -1103,7 +1103,7 @@ func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName s
 // A batch begun with no limits (ok false) is returned whole. The rows a
 // flush had not written when its batch's ack wait was nearly out are handed
 // back here, at once, and not returned (flushDeadline): they are not
-// waiting for ClickHouse.
+// waiting for ClickHouse. reason is then retryDeadline, with no row.
 func (w *IngestWorker) writeBatch(ctx context.Context, t chconn.Target, tableName string, msgs []parsedMsg, lim Limits, ok bool, started time.Time, waited bool) (unwritten []parsedMsg, wait time.Duration, reason string) {
 	if len(msgs) == 0 {
 		return nil, 0, ""
@@ -1163,7 +1163,7 @@ func (w *IngestWorker) writeBatch(ctx context.Context, t chconn.Target, tableNam
 			slog.WarnContext(ctx, "flush stopped ahead of its batch's ack wait; the rows it had not written, or whose INSERT it cut off, go back to the queue",
 				"tenant", id, "table", tableName, "rows", len(unsettled), "batch_age", w.clock().Sub(started), "ack_wait", w.consumer.AckWait, "queued", waited)
 			w.retryLater(ctx, tableName, unsettled, 0, retryDeadline)
-			return nil, 0, ""
+			return nil, 0, retryDeadline
 		}
 		class := chconn.Classify(err)
 		failed, scope := pool, "ClickHouse"

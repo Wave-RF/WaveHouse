@@ -523,6 +523,23 @@ func TestFlushBatch_DeferredRowsAreBatchedToTheByteTarget(t *testing.T) {
 	assert.Equal(t, []int{1, 2, 3, 4, 5}, insertedIDs(rt)[3])
 }
 
+// A deferred batch whose flush ran out of time is handed back with no
+// backoff, so the table is left alone for a moment before its next read: a
+// fetch that overtook the hand-back would be given the rows behind it.
+func TestFlushBatch_ADeferredBatchOutOfTimeIsNotRereadAtOnce(t *testing.T) {
+	t.Parallel()
+	w, h, rt, _, wait := deferringWorker(t)
+	// A worker clock far ahead of the rows' receipt: their ack wait is out.
+	w.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	h.seed(t, "events", 1, 2)
+
+	out := flushDeferred(w, "events", nil, true, true)
+	wait()
+	assert.Equal(t, flushOutcome{deferred: true, again: deferredHandBack}, out)
+	assert.Zero(t, rt.Hits(), "no INSERT is sent past the deadline")
+	assert.Equal(t, []int{1, 2}, h.deferred(t, "events"), "the rows stay deferred")
+}
+
 // A stop reads no deferred row back: the table's remainder is moved behind
 // them, so the next owner writes the table in order.
 func TestFlushBatch_AStopReadsNothingBack(t *testing.T) {
