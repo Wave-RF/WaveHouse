@@ -20,13 +20,15 @@ import (
 // holds, under the row's subject without the partition and shard, and each
 // allowing direct gets, which a replay reads its waiting rows by; the history
 // stream (limits retention) the ingest workers record every written row on,
-// for SSE replay; one dead-letter stream; and, for coord.backend=nats, a KV
+// for SSE replay; one dead-letter stream; one deferred stream (work-queue
+// retention), where the rows of a table whose ClickHouse cannot take them
+// wait off their shard (Deferrer); and, for coord.backend=nats, a KV
 // bucket holding the leases (Leases). The operator creates all of it
 // (WriteNATSManifests renders it as nack CRs); WaveHouse only checks it
 // (verifyNATSTopology) and never repairs it.
 type NATSTopology struct {
 	// Prefix leads every subject: <prefix>.ingest.<p>.…, <prefix>.live.…,
-	// <prefix>.hist.… and <prefix>.dlq.….
+	// <prefix>.hist.…, <prefix>.dlq.… and <prefix>.deferred.….
 	Prefix string
 	// Partitions is N, the number of ingest partition streams.
 	Partitions int
@@ -130,6 +132,11 @@ func (t NATSTopology) validate() error {
 	if !natsBucketName.MatchString(t.HistoryStream) {
 		return fmt.Errorf("history stream %q must be a name of [a-zA-Z0-9_-]", t.HistoryStream)
 	}
+	// The deferred stream's name is the topology's own, and one name is one
+	// stream.
+	if t.HistoryStream == t.streamName("DEFERRED") {
+		return fmt.Errorf("history stream %q is the deferred stream's name; name the history another", t.HistoryStream)
+	}
 	if !natsBucketName.MatchString(t.coordBucket()) {
 		return fmt.Errorf("coord bucket %q must be a KV bucket name of [a-zA-Z0-9_-]", t.coordBucket())
 	}
@@ -163,8 +170,10 @@ func (t NATSTopology) coordBucket() string {
 	return DefaultNATSCoordBucket(t.Prefix)
 }
 
-// streamName is the name the generated manifests give a stream of kind. Only
-// the history's is binding; the others are found by subject.
+// streamName is the name the generated manifests give a stream of kind. The
+// deferred stream's is binding, as the history's own is (HistoryStream): the
+// user's permissions name the stream of the consumers WaveHouse creates. The
+// others are found by subject.
 func (t NATSTopology) streamName(kind string) string {
 	return strings.ToUpper(t.Prefix) + "_" + kind
 }
@@ -285,12 +294,15 @@ type topologyVerifier struct {
 	findings []Finding
 	// perms is the connection's refused publishes, nil to skip probing the
 	// user's permissions; probe is the shard durables found, to probe,
-	// partitions the partition streams found, direct the ones of them that
-	// allow direct gets, and history whether the history stream was found.
+	// partitions the partition streams found, direct the streams, partitions
+	// and the deferred one, that allow direct gets, history whether the
+	// history stream was found, and deferred the deferred stream's name, ""
+	// for none to probe.
 	perms              *natsPermissionWatch
 	probe              []natsUnit
 	partitions, direct []string
 	history            bool
+	deferred           string
 }
 
 func (v *topologyVerifier) add(sev FindingSeverity, object, field, format string, args ...any) {
@@ -302,8 +314,9 @@ func (v *topologyVerifier) add(sev FindingSeverity, object, field, format string
 // server unreachable, a request refused); a missing stream or consumer is a
 // finding. With perms, the publishes the server refused js's connection, it
 // also probes that the connecting user may pull from and unpin every shard
-// durable, read every partition's waiting rows, record on the history and
-// subscribe to the live subject (probePermissions).
+// durable, read every partition's waiting rows, record on the history, defer
+// a row on the deferred stream and create the consumer it is read back through,
+// and subscribe to the live subject (probePermissions).
 func verifyNATSTopology(ctx context.Context, js jetstream.JetStream, t NATSTopology, perms *natsPermissionWatch) ([]Finding, error) {
 	t = t.withDefaults()
 	if err := t.validate(); err != nil {
@@ -330,6 +343,9 @@ func verifyNATSTopology(ctx context.Context, js jetstream.JetStream, t NATSTopol
 		return nil, err
 	}
 	if err := v.dlq(ctx); err != nil {
+		return nil, err
+	}
+	if err := v.deferredStream(ctx); err != nil {
 		return nil, err
 	}
 	if t.CoordBucket != "" {
@@ -800,6 +816,81 @@ func (v *topologyVerifier) dlq(ctx context.Context) error {
 	}
 	if cfg.PersistMode == jetstream.AsyncPersistMode {
 		v.add(FindingRecommended, obj, "persist_mode", "is async; a crash of the server process loses parked rows it acked")
+	}
+	v.replicas(obj, cfg.Replicas)
+	return nil
+}
+
+// deferredStream checks the stream the rows of a table whose ClickHouse cannot
+// take them are moved to (Deferrer): a work queue, so a row leaves at its ack
+// and a table's consumer may filter on that table alone, that refuses rather
+// than drops when it is full.
+func (v *topologyVerifier) deferredStream(ctx context.Context) error {
+	t := v.t
+	obj := "stream " + t.streamName("DEFERRED")
+	s, err := v.stream(ctx, obj, t.streamName("DEFERRED"))
+	if s == nil || err != nil {
+		return err
+	}
+	cfg := s.CachedInfo().Config
+	// The permission probe publishes to it and waits for the server's
+	// refusal, which a stream that acks nothing never sends (below).
+	if !cfg.NoAck {
+		v.deferred = cfg.Name
+	}
+	req := func(field, format string, args ...any) { v.add(FindingRequired, obj, field, format, args...) }
+	rec := func(field, format string, args ...any) { v.add(FindingRecommended, obj, field, format, args...) }
+
+	if subjects := natsDeferredSubjects(t.Prefix); !slices.Equal(cfg.Subjects, []string{subjects}) {
+		req("subjects", "are %q; must be exactly %q, where the ingest workers move the rows a ClickHouse cannot take", cfg.Subjects, subjects)
+	}
+	if cfg.Retention != jetstream.WorkQueuePolicy {
+		req("retention", "is %s; must be workqueue, so a deferred row is kept until the ingest worker acks it and each table's rows are read through a consumer of their own", cfg.Retention)
+	}
+	if cfg.Discard != jetstream.DiscardNew {
+		req("discard", "is %s; must be new, so a full deferred stream refuses a row, which then stays on its shard, rather than dropping an unwritten one", cfg.Discard)
+	}
+	if cfg.MaxBytes <= 0 {
+		req("max_bytes", "is unlimited; must be set, to bound the disk")
+	}
+	if cfg.MaxAge != 0 {
+		req("max_age", "is %s; must be unset, since an age limit drops unwritten rows", cfg.MaxAge)
+	}
+	if cfg.Storage != jetstream.FileStorage {
+		req("storage", "is %s; must be file", cfg.Storage)
+	}
+	// A row deferred again before its ack landed comes back within the shard
+	// durable's ack wait, and must still be a duplicate then.
+	if cfg.Duplicates < t.AckWait {
+		req("duplicate_window", "is %s; must be at least the %s ack wait (mq.ack_wait), so a row deferred again on redelivery is stored once", cfg.Duplicates, t.AckWait)
+	}
+	if cfg.NoAck {
+		req("no_ack", "is set; publishes must be acknowledged")
+	}
+	if cfg.Sealed {
+		req("sealed", "is set; the deferred stream must take publishes")
+	}
+	if cfg.Mirror != nil || len(cfg.Sources) > 0 {
+		req("sources", "are set; the deferred stream must have no sources or mirror")
+	}
+	if cfg.RePublish != nil {
+		req("republish", "is set; must be unset, or a deferred row reaches every live SSE stream a second time")
+	}
+	// A work queue takes one consumer a subject, so a replay reads the rows
+	// deferred for its table by direct get, as it reads a partition's.
+	if cfg.AllowDirect {
+		v.direct = append(v.direct, cfg.Name)
+	} else {
+		req("allow_direct", "is unset; must be set, or an SSE replay cannot read the rows deferred for its table")
+	}
+	switch {
+	case cfg.MaxMsgsPerSubject > 0 && !cfg.DiscardNewPerSubject:
+		req("discard_new_per_subject", "is unset while max_msgs_per_subject is %d; must be set, or a topic at its cap loses its oldest unwritten rows", cfg.MaxMsgsPerSubject)
+	case cfg.MaxMsgsPerSubject <= 0:
+		rec("max_msgs_per_subject", "set it with discard_new_per_subject, so one topic cannot fill the deferred stream for every tenant")
+	}
+	if cfg.PersistMode == jetstream.AsyncPersistMode {
+		req("persist_mode", "is async; must be default, or an ack precedes the write and a crash of the server process loses unwritten rows")
 	}
 	v.replicas(obj, cfg.Replicas)
 	return nil

@@ -19,10 +19,11 @@ import (
 //	<prefix>.live.<tenant>.<table>[.<scope>]             republished by each partition; no stream holds it
 //	<prefix>.hist.<tenant>.<table>[.<scope>]             written by the ingest worker
 //	<prefix>.dlq.<tenant>.<table>[.<scope>]              not partitioned (low volume)
+//	<prefix>.deferred.<tenant>.<table>[.<scope>]         rows moved off a shard until they can be written
 //
-// The tail after the shard (or after live, hist or dlq) is the topic key, the
-// same one the embedded broker writes, so parking or recording a message is
-// still a prefix swap.
+// The tail after the shard (or after live, hist, dlq or deferred) is the topic
+// key, the same one the embedded broker writes, so parking or recording a
+// message is still a prefix swap.
 
 // subjectPrefixPattern is the grammar of a subject prefix: one lowercase
 // token, so it can neither split nor wildcard a subject, and uppercased it is
@@ -137,6 +138,16 @@ func natsWaitingSubject(prefix string, p int, t Topic) (string, error) {
 // natsDLQSubjects is every subject of the shared dead-letter stream.
 func natsDLQSubjects(prefix string) string { return prefix + ".dlq.>" }
 
+// natsDeferredSubjects is every subject of the deferred stream.
+func natsDeferredSubjects(prefix string) string { return prefix + ".deferred.>" }
+
+// natsDeferredFilters is the subjects a table's deferred rows are on, whatever
+// their scope: what the consumer its rows are read back through filters on.
+// key is the table's topic key, with no scope.
+func natsDeferredFilters(prefix, key string) []string {
+	return []string{prefix + ".deferred." + key, prefix + ".deferred." + key + ".*"}
+}
+
 // natsIngestSubject is where topic t is published among n partitions of v
 // shards, and the partition that holds it.
 func natsIngestSubject(prefix string, n, v int, t Topic) (string, int, error) {
@@ -150,9 +161,9 @@ func natsDLQSubject(prefix string, t Topic) (string, error) {
 	return subject(prefix+".dlq.", t)
 }
 
-// natsTopicKey is the topic key a subject under prefix carries — the
-// partition and shard, the live, the hist or the dlq token stripped — false
-// for a subject of none of those kinds.
+// natsTopicKey is the topic key a subject under prefix carries — the partition
+// and shard, the live, the hist, the dlq or the deferred token stripped —
+// false for a subject of none of those kinds.
 func natsTopicKey(prefix, subj string) (string, bool) {
 	rest, ok := strings.CutPrefix(subj, prefix+".")
 	if !ok {
@@ -165,6 +176,9 @@ func natsTopicKey(prefix, subj string) (string, bool) {
 		return key, key != ""
 	}
 	if key, ok := strings.CutPrefix(rest, "live."); ok {
+		return key, key != ""
+	}
+	if key, ok := strings.CutPrefix(rest, "deferred."); ok {
 		return key, key != ""
 	}
 	rest, ok = strings.CutPrefix(rest, "ingest.")

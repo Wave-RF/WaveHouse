@@ -27,13 +27,20 @@ type NATSManifestOptions struct {
 	// streams' max_bytes together must fit in it.
 	FileStore int64
 	// PartitionMaxBytes caps each ingest partition: the backlog of unwritten
-	// rows its tenants share (default 15% of FileStore). It does not follow
-	// the partition count, so lowering N (a larger partition while the
-	// removed ones drain) never needs more store than before; at the defaults
-	// four partitions, the history and the DLQ reserve three quarters of
-	// FileStore, the quarter left being headroom for the Raft logs, the lease
-	// bucket and the store's own overhead.
+	// rows its tenants share (default 12% of FileStore). It does not follow
+	// the partition count, so lowering N (a larger partition while the removed
+	// ones drain) never needs more store than before; at the defaults four
+	// partitions, the deferred stream, the history and the DLQ reserve three
+	// quarters of FileStore, the quarter left being headroom for the Raft
+	// logs, the lease bucket and the store's own overhead.
 	PartitionMaxBytes int64
+	// DeferredMaxBytes caps the deferred stream: the rows, of every partition,
+	// that were moved off their shard because their ClickHouse could not take
+	// them (default 12% of FileStore, a partition's). A row is on its
+	// partition or on the deferred stream, never both for long, so the two
+	// together bound the unwritten backlog; once the deferred stream is full a
+	// refused row stays on its shard.
+	DeferredMaxBytes int64
 	// MaxMsgsPerSubject caps one topic's backlog in a partition (default
 	// 1,000,000).
 	MaxMsgsPerSubject int64
@@ -60,18 +67,18 @@ const DefaultNATSFileStore int64 = 100 << 30
 // reserved is what the streams reserve on each server holding a replica of
 // every one: their max_bytes together.
 func (o NATSManifestOptions) reserved() int64 {
-	return int64(o.Topology.Partitions)*o.PartitionMaxBytes + o.HistoryMaxBytes + o.DLQMaxBytes
+	return int64(o.Topology.Partitions)*o.PartitionMaxBytes + o.DeferredMaxBytes + o.HistoryMaxBytes + o.DLQMaxBytes
 }
 
 // fits reports streams that together reserve more than the file store, which
 // the server would refuse one of.
 func (o NATSManifestOptions) fits() error {
-	if o.FileStore < 0 || o.PartitionMaxBytes <= 0 || o.HistoryMaxBytes <= 0 || o.DLQMaxBytes <= 0 {
+	if o.FileStore < 0 || o.PartitionMaxBytes <= 0 || o.DeferredMaxBytes <= 0 || o.HistoryMaxBytes <= 0 || o.DLQMaxBytes <= 0 {
 		return errors.New("the file store and every stream's max bytes must be positive")
 	}
 	if r := o.reserved(); r > o.FileStore {
-		return fmt.Errorf("the streams reserve %s (%d partitions of %s, history %s, dlq %s), more than the %s file store, and JetStream refuses a stream that does not fit: raise --file-store with the servers' volumes, or lower --partition-max-bytes",
-			FormatStoreSize(r), o.Topology.Partitions, FormatStoreSize(o.PartitionMaxBytes), FormatStoreSize(o.HistoryMaxBytes), FormatStoreSize(o.DLQMaxBytes), FormatStoreSize(o.FileStore))
+		return fmt.Errorf("the streams reserve %s (%d partitions of %s, deferred %s, history %s, dlq %s), more than the %s file store, and JetStream refuses a stream that does not fit: raise --file-store with the servers' volumes, or lower --partition-max-bytes or --deferred-max-bytes",
+			FormatStoreSize(r), o.Topology.Partitions, FormatStoreSize(o.PartitionMaxBytes), FormatStoreSize(o.DeferredMaxBytes), FormatStoreSize(o.HistoryMaxBytes), FormatStoreSize(o.DLQMaxBytes), FormatStoreSize(o.FileStore))
 	}
 	return nil
 }
@@ -119,6 +126,10 @@ func FormatStoreSize(n int64) string {
 	return strconv.FormatInt(n, 10)
 }
 
+// streamSharePercent is the part of the file store each ingest partition,
+// and the deferred stream, reserves by default.
+const streamSharePercent = 12
+
 func (o NATSManifestOptions) withDefaults() NATSManifestOptions {
 	o.Topology = o.Topology.withDefaults()
 	if o.Replicas == 0 {
@@ -140,7 +151,10 @@ func (o NATSManifestOptions) withDefaults() NATSManifestOptions {
 		o.DLQMaxBytes = o.FileStore / 20
 	}
 	if o.PartitionMaxBytes == 0 {
-		o.PartitionMaxBytes = o.FileStore / 100 * 15
+		o.PartitionMaxBytes = o.FileStore / 100 * streamSharePercent
+	}
+	if o.DeferredMaxBytes == 0 {
+		o.DeferredMaxBytes = o.FileStore / 100 * streamSharePercent
 	}
 	if o.DLQMaxMsgsPerSubject == 0 {
 		o.DLQMaxMsgsPerSubject = 100_000
@@ -230,8 +244,8 @@ func nackDuration(d time.Duration) string {
 }
 
 // natsManifestObjects is the topology as nack CRs: each partition and its
-// shard durables, then the history, the dead-letter stream and the lease
-// bucket.
+// shard durables, then the deferred stream, the history, the dead-letter stream
+// and the lease bucket.
 func natsManifestObjects(o NATSManifestOptions) []nackObject {
 	o = o.withDefaults()
 	t := o.Topology
@@ -288,6 +302,28 @@ func natsManifestObjects(o NATSManifestOptions) []nackObject {
 		}
 	}
 	objs = append(objs, nackObject{
+		APIVersion: "jetstream.nats.io/v1beta2", Kind: "Stream", Metadata: nackMetadata{Name: lower("deferred")},
+		// A work queue like the partitions, with their caps and duplicate
+		// window, and no republish: a deferred row reached the live subject
+		// when its partition stored it. It carries no durable: WaveHouse reads
+		// each table's rows through a consumer of its own making.
+		Spec: nackStream{
+			Name:              t.streamName("DEFERRED"),
+			Subjects:          []string{natsDeferredSubjects(t.Prefix)},
+			Retention:         "workqueue",
+			Discard:           "new",
+			DiscardPerSubject: true,
+			MaxBytes:          o.DeferredMaxBytes,
+			MaxMsgsPerSubject: o.MaxMsgsPerSubject,
+			Storage:           "file",
+			Replicas:          o.Replicas,
+			DuplicateWindow:   nackDuration(max(2*time.Minute, t.AckWait)),
+			DenyPurge:         true,
+			DenyDelete:        true,
+			AllowDirect:       true,
+			PreventDelete:     true,
+		},
+	}, nackObject{
 		APIVersion: "jetstream.nats.io/v1beta2", Kind: "Stream", Metadata: nackMetadata{Name: lower("history")},
 		Spec: nackStream{
 			Name:      t.HistoryStream,
@@ -325,8 +361,11 @@ func natsManifestObjects(o NATSManifestOptions) []nackObject {
 func manifestFlags(o NATSManifestOptions) string {
 	t := o.Topology
 	flags := fmt.Sprintf("--partitions %d --shards %d --prefix %s --replicas %d --file-store %s", t.Partitions, t.Shards, t.Prefix, o.Replicas, FormatStoreSize(o.FileStore))
-	if o.PartitionMaxBytes != o.FileStore/100*15 {
+	if o.PartitionMaxBytes != o.FileStore/100*streamSharePercent {
 		flags += " --partition-max-bytes " + FormatStoreSize(o.PartitionMaxBytes)
+	}
+	if o.DeferredMaxBytes != o.FileStore/100*streamSharePercent {
+		flags += " --deferred-max-bytes " + FormatStoreSize(o.DeferredMaxBytes)
 	}
 	if t.IngestConsumer != DefaultNATSIngestConsumer {
 		flags += " --ingest-consumer " + t.IngestConsumer
@@ -367,9 +406,11 @@ func WriteNATSManifests(w io.Writer, o NATSManifestOptions) error {
 # %d ingest partition(s) with work-queue retention, each split into %d shards
 # with a pinned-client durable per shard (%s-<shard>), republishing every row
 # it stores to the live subject (%s, which no stream holds) and allowing
-# direct gets; the %s history stream, which the ingest workers record every
-# written row on; the dead-letter stream; and the %s KV bucket that
-# coord.backend=nats holds its leases in.
+# direct gets; the deferred stream, a work queue the ingest workers move a
+# table's rows to, off their shard, while its ClickHouse cannot take them;
+# the %s history stream, which the ingest workers record every written row
+# on; the dead-letter stream; and the %s KV bucket that coord.backend=nats
+# holds its leases in.
 # Generated by: wavehouse mq manifests %s
 # Sized for a JetStream file store (max_file_store) of %s on every server:
 # the streams' maxBytes reserve %s of it, and JetStream refuses a stream that
@@ -380,8 +421,9 @@ func WriteNATSManifests(w io.Writer, o NATSManifestOptions) error {
 # to at least the longest stream.gap_window_minutes among the tenants served.
 # WaveHouse publishes nothing until all of it exists, so apply order is free:
 # a partition keeps every row until the ingest worker acks it, even while its
-# durable is missing, and the history is best effort (a row written while it
-# is unavailable reaches ClickHouse but not SSE replay).
+# durable is missing, the deferred stream likewise, and the history is best effort
+# (a row written while it is unavailable reaches ClickHouse but not SSE
+# replay).
 `, t.Partitions, t.Shards, t.IngestConsumer, natsLiveSubjects(t.Prefix), t.HistoryStream, t.coordBucket(), manifestFlags(o), FormatStoreSize(o.FileStore), FormatStoreSize(o.reserved()), nackDuration(o.HistoryMaxAge)); err != nil {
 		return err
 	}
@@ -422,10 +464,12 @@ func natsAPIPrefix(domain string) string {
 // and list consumer names, pull from, unpin and reset each shard durable and
 // ack what it delivers, read a stream's messages without a consumer (a
 // replay reads a partition's waiting rows so), create, pull from and delete
-// the auto-expiring consumers it reads the history through, and read and
-// write the lease keys in the coord bucket (a KV write is a publish to the
-// key's subject; a read, a direct get). It cannot create, change, purge or
-// delete a stream, nor create a durable on a partition.
+// the auto-expiring consumers it reads the history through, publish to the
+// deferred subjects and create, pull from and ack the auto-expiring
+// consumer it reads each table's deferred rows through, and read and write the
+// lease keys in the coord bucket (a KV write is a publish to the key's
+// subject; a read, a direct get). It cannot create, change, purge or delete a
+// stream, nor create a consumer on a partition.
 //
 // The reads without a consumer name the stream by a wildcard, as the shard
 // durables' entries do, so that a partition a lower N left behind is covered:
@@ -438,7 +482,7 @@ func natsAPIPrefix(domain string) string {
 // leafnode) checks it as sent, so each is allowed and denied in both forms.
 func natsPermissions(t NATSTopology, domain string) natsPermissionSet {
 	t = t.withDefaults()
-	h, kv := t.HistoryStream, t.coordBucket()
+	h, deferred, kv := t.HistoryStream, t.streamName("DEFERRED"), t.coordBucket()
 	api := func(subjects ...string) []string {
 		var out []string
 		for _, s := range subjects {
@@ -449,7 +493,7 @@ func natsPermissions(t NATSTopology, domain string) natsPermissionSet {
 		}
 		return out
 	}
-	allow := []string{t.Prefix + ".ingest.>", natsHistorySubjects(t.Prefix), t.Prefix + ".dlq.>"}
+	allow := []string{t.Prefix + ".ingest.>", natsHistorySubjects(t.Prefix), t.Prefix + ".dlq.>", natsDeferredSubjects(t.Prefix)}
 	allow = append(allow, api("INFO", "STREAM.NAMES", "STREAM.INFO.*", "CONSUMER.INFO.*.*", "CONSUMER.NAMES.*")...)
 	allow = append(allow, api("DIRECT.GET.*", "STREAM.MSG.GET.*")...)
 	// One entry per shard durable: a NATS wildcard is a whole token, so
@@ -471,6 +515,12 @@ func natsPermissions(t NATSTopology, domain string) natsPermissionSet {
 		allow = append(allow, "$JS.ACK.*.*.*."+natsShardDurable(t.IngestConsumer, s)+".>")
 	}
 	allow = append(allow, api("CONSUMER.CREATE."+h+".>", "CONSUMER.MSG.NEXT."+h+".>", "CONSUMER.DELETE."+h+".>")...)
+	// The deferred stream's consumers are WaveHouse's own, one a table, named
+	// by a hash: the stream is the only token an entry can fix. Their acks go
+	// to $JS.ACK.<stream>.… (v1) or $JS.ACK.<domain>.<account hash>.<stream>.…
+	// (v2), as a shard durable's do.
+	allow = append(allow, api("CONSUMER.CREATE."+deferred+".>", "CONSUMER.MSG.NEXT."+deferred+".>")...)
+	allow = append(allow, "$JS.ACK."+deferred+".>", "$JS.ACK.*.*."+deferred+".>")
 	lease := "$KV." + kv + "." + leaseKeyPrefix + ">"
 	allow = append(allow, lease)
 	if domain != "" {
@@ -504,7 +554,7 @@ func WriteNATSPermissions(w io.Writer, t NATSTopology, jsDomain string) error {
 	if jsDomain != "" {
 		domain = ", JetStream domain " + jsDomain
 	}
-	if _, err := fmt.Fprintf(w, "# The wavehouse user's permissions for prefix %s, %d shard(s), history stream %s\n# and lease bucket %s%s. Generated by: wavehouse mq permissions\n", t.Prefix, t.Shards, t.HistoryStream, t.coordBucket(), domain); err != nil {
+	if _, err := fmt.Fprintf(w, "# The wavehouse user's permissions for prefix %s, %d shard(s), history stream %s,\n# deferred stream %s and lease bucket %s%s. Generated by: wavehouse mq permissions\n", t.Prefix, t.Shards, t.HistoryStream, t.streamName("DEFERRED"), t.coordBucket(), domain); err != nil {
 		return err
 	}
 	enc := yaml.NewEncoder(w)

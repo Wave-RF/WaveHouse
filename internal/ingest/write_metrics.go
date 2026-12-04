@@ -69,9 +69,11 @@ const (
 	// trigger having asked for it yet (one that had keeps its trigger, queued).
 	triggerShutdown = "shutdown"
 	// triggerNone: no trigger sized or timed the batch. Its tenant had no
-	// limits and no pool, so it was flushed at its first row to be parked
-	// (tableBatcher.add); named apart so a target of 0 never reads as a
-	// size flush.
+	// limits, so it was flushed at its first row (tableBatcher.add). That is
+	// all the trigger says. What becomes of the rows is decided after: parked
+	// when the tenant has no pool either, and otherwise deferred, or handed
+	// back to the queue where they cannot be. Named apart so a target of 0
+	// never reads as a size flush.
 	triggerNone = "none"
 )
 
@@ -106,7 +108,7 @@ func newWriteMetrics(m metric.Meter) (writeMetrics, error) {
 	)
 	flushes, err4 := m.Int64Counter(
 		"wavehouse_ingest_flushes_total",
-		metric.WithDescription("Batches the ingest worker flushed, by what asked for the flush: size (the rows' JSON reached ingest.max_batch_bytes), timer (ingest.max_batch_wait_ms passed since the first row), shutdown (what the table held when the worker stopped), or none (the batch of a tenant with neither limits nor a pool, no longer served or served with both refused, flushed at its first row to be parked); and by queued, whether the batch waited behind the table's previous flush before its own started"),
+		metric.WithDescription("Batches the ingest worker flushed, by what asked for the flush: size (the rows' JSON reached ingest.max_batch_bytes), timer (ingest.max_batch_wait_ms passed since the first row), shutdown (what the table held when the worker stopped), or none (the batch of a tenant with no ingest limits adopted, flushed at its first row with nothing to size or time it, whatever then becomes of its rows: parked when the tenant has no pool either, no longer served or served with both refused, and otherwise deferred, or handed back to the queue where they cannot be); and by queued, whether the batch waited behind the table's previous flush before its own started"),
 	)
 	isolations, err5 := m.Int64Counter(
 		"wavehouse_ingest_isolations_total",
@@ -141,7 +143,8 @@ func zeroWorkerCounters() {
 		observability.Values("reason", "malformed", "unknown_format", "unpairable"),
 		observability.Values("disposition", "parked", "dropped"))...)
 	observability.ZeroCounter(retryCounter, carries, observability.LabelSets(
-		observability.Values("reason", "backoff", "unconfigured", retryDeadline, chconn.Unavailable.String(), chconn.Denied.String(), chconn.Unknown.String()))...)
+		observability.Values("reason", "backoff", "unconfigured", retryDeadline, retryDeferred, chconn.Unavailable.String(), chconn.Denied.String(), chconn.Unknown.String()))...)
+	observability.ZeroCounter(deferredCounter, carries)
 }
 
 // lineBytes is the size of pm's line in an INSERT body: its JSON and the

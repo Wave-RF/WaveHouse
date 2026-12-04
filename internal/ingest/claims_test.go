@@ -149,6 +149,9 @@ type fakeProc struct {
 	// extra, when set, is this process's own list of extras, as a process
 	// that last refreshed it at another time than the others would have.
 	extra []string
+	// contested, when set, makes each unit's consumer an mq.UnitHolder that
+	// reports another consumer holding the unit while it is true.
+	contested *atomic.Bool
 }
 
 func (p *fakeProc) IngestUnits() ([]string, []string) {
@@ -192,7 +195,22 @@ func (p *fakeProc) CreateConsumer(_ context.Context, cfg mq.ConsumerConfig) (mq.
 		return nil, errors.New("no such durable")
 	}
 	p.f.record(p.name, "create", u)
-	return &fakeUnitConsumer{p: p, unit: u, failed: make(chan error, 1), maxHeld: cfg.MaxHeld}, nil
+	cons := &fakeUnitConsumer{p: p, unit: u, failed: make(chan error, 1), maxHeld: cfg.MaxHeld}
+	if p.contested != nil {
+		return contestedConsumer{fakeUnitConsumer: cons, contested: p.contested}, nil
+	}
+	return cons, nil
+}
+
+// contestedConsumer is a fakeUnitConsumer that can say whether another
+// consumer holds its unit.
+type contestedConsumer struct {
+	*fakeUnitConsumer
+	contested *atomic.Bool
+}
+
+func (c contestedConsumer) Uncontested(context.Context) (bool, error) {
+	return !c.contested.Load(), nil
 }
 
 type fakeUnitConsumer struct {

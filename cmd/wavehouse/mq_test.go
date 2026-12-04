@@ -40,13 +40,16 @@ func TestRunMQ_ExitCodes(t *testing.T) {
 		"bad file store":    {[]string{"manifests", "--file-store", "100GB"}, 2},
 		"zero file store":   {[]string{"manifests", "--file-store", "0"}, 2},
 		"bad partition cap": {[]string{"manifests", "--partition-max-bytes", "lots"}, 2},
-		"over the store":    {[]string{"manifests", "--partitions", "6"}, 1},
-		"resized to fit":    {[]string{"manifests", "--partitions", "6", "--partition-max-bytes", "10Gi"}, 0},
+		"bad deferred cap":  {[]string{"manifests", "--deferred-max-bytes", "lots"}, 2},
+		"over the store":    {[]string{"manifests", "--partitions", "7"}, 1},
+		"resized to fit":    {[]string{"manifests", "--partitions", "7", "--partition-max-bytes", "10Gi"}, 0},
+		"deferred resized":  {[]string{"manifests", "--partitions", "7", "--deferred-max-bytes", "1Gi"}, 0},
 		"zero timeout":      {[]string{"manifests", "--publish-timeout", "0s"}, 2},
 		"zero ack wait":     {[]string{"manifests", "--ack-wait", "0s"}, 2},
 		"zero ack pending":  {[]string{"manifests", "--max-ack-pending", "0"}, 2},
 		"bad consumer":      {[]string{"manifests", "--ingest-consumer", "a.b"}, 1},
 		"bad history":       {[]string{"manifests", "--history-stream", "A B"}, 1},
+		"history collides":  {[]string{"manifests", "--history-stream", "WH_DEFERRED"}, 1},
 		"bad js domain":     {[]string{"permissions", "--js-domain", "a.b"}, 1},
 	}
 	for name, tc := range cases {

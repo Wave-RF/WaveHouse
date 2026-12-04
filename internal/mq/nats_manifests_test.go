@@ -40,11 +40,15 @@ func TestShippedManifests_FitTheShippedFileStore(t *testing.T) {
 func TestWriteNATSManifests_RefusesStreamsOverTheFileStore(t *testing.T) {
 	t.Parallel()
 	var b bytes.Buffer
-	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 5}}))
-	err := WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 6}})
-	require.ErrorContains(t, err, "reserve 105Gi (6 partitions of 15Gi, history 10Gi, dlq 5Gi), more than the 100Gi file store")
-	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 6}, PartitionMaxBytes: 10 << 30}))
-	err = WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1}, PartitionMaxBytes: 86 << 30})
+	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 6}}))
+	err := WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 7}})
+	require.ErrorContains(t, err, "reserve 111Gi (7 partitions of 12Gi, deferred 12Gi, history 10Gi, dlq 5Gi), more than the 100Gi file store")
+	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 7}, PartitionMaxBytes: 10 << 30}))
+	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 7}, DeferredMaxBytes: 1 << 30}))
+	assert.Contains(t, b.String(), "--deferred-max-bytes 1Gi\n", "a deferred size that is not the default is recorded")
+	err = WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1}, PartitionMaxBytes: 74 << 30})
+	require.ErrorContains(t, err, "more than the 100Gi file store")
+	err = WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1}, DeferredMaxBytes: 74 << 30})
 	require.ErrorContains(t, err, "more than the 100Gi file store")
 
 	one, two := NATSManifestOptions{Topology: NATSTopology{Partitions: 1}}.withDefaults(), NATSManifestOptions{Topology: NATSTopology{Partitions: 2}}.withDefaults()
@@ -181,6 +185,10 @@ func TestVerifyNATSTopology_ProbeLeavesTheDurablesAlone(t *testing.T) {
 	h, err := f.admin.Stream(t.Context(), "WH_HISTORY")
 	require.NoError(t, err)
 	assert.Zero(t, h.CachedInfo().State.Msgs, "the history's probe stored nothing")
+	deferred, err := f.admin.Stream(t.Context(), "WH_DEFERRED")
+	require.NoError(t, err)
+	assert.Zero(t, deferred.CachedInfo().State.Msgs, "the deferred stream's probe stored nothing")
+	assert.Zero(t, deferred.CachedInfo().State.Consumers, "and created no consumer")
 }
 
 // A refusal seen before a probe says nothing about it: permissions change,

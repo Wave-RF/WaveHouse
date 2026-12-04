@@ -67,7 +67,11 @@ type Message struct {
 	// accepted is when the ingest queue stored the message, zero when the
 	// message did not come off it: what Recorder files it under, so a replay
 	// can still tell when it was accepted once it is written.
-	accepted    time.Time
+	accepted time.Time
+	// origin names the message's place on the ingest queue, empty when it did
+	// not come off it: what Deferrer.Defer stores it under, so that deferring
+	// a redelivery of a message already deferred stores nothing twice.
+	origin      string
 	doubleAckFn func(ctx context.Context) error
 	ackFn       func() error
 	nakFn       func() error
@@ -317,6 +321,58 @@ func (s UnitState) Unowned() bool {
 	return (s.Pending > 0 || s.AckPending > 0) && !s.Held
 }
 
+// Deferrer is implemented by a broker whose ingest queue caps the messages a
+// delivery unit has delivered and not yet had settled, for every table of the
+// unit together: a table whose rows cannot be written now, and are handed back
+// for a later retry, would take that cap from the tables beside it. Its
+// deferred queue is where such a table's messages wait instead, per table and
+// in order, off the unit and its cap, until whoever owns the table's unit
+// reads them back.
+type Deferrer interface {
+	// Defer stores msgs, messages a Consumer delivered, on the deferred queue
+	// of each one's table, in the order given, with the time the ingest queue
+	// accepted it, and reports which it stored, one answer a message. It
+	// acks nothing: the caller acks each one stored once Defer returns, which
+	// takes it off its unit, and a message it did not store is still the
+	// unit's to redeliver. A message stored after one that was not is still
+	// reported stored: left on its unit as well, it would be written from
+	// both. A message deferred again before its ack landed, inside the
+	// deferred queue's duplicate window, is stored once. The error is the
+	// first message's that was not stored: ErrQueueFull when the deferred
+	// queue or the table's share of it is full, ErrUnavailable when the
+	// broker cannot take it now.
+	Defer(ctx context.Context, msgs []*Message) (stored []bool, err error)
+	// FetchDeferred returns up to limit of the messages deferred for table
+	// (its Tenant and Table; every scope), oldest first, without waiting for
+	// any. Each is settled like a Consumer's: an ack takes it off the deferred
+	// queue, and a nak leaves it there to be fetched again, ahead of the
+	// table's messages not fetched yet, or, with a delay, no sooner than
+	// that and behind whatever is fetched meanwhile. With none to return,
+	// drained reports whether the table has none deferred at all, fetched
+	// and unsettled ones included.
+	FetchDeferred(ctx context.Context, table Topic, limit int) (msgs []*Message, drained bool, err error)
+	// HasDeferred reports whether table has any message on the deferred
+	// queue, fetched or not, without fetching one.
+	HasDeferred(ctx context.Context, table Topic) (bool, error)
+	// DeferredTables lists every table with messages on the deferred queue,
+	// each as a Topic of no scope.
+	DeferredTables(ctx context.Context) ([]Topic, error)
+	// DeferredUnit names the unit of a Sharded broker's queue table lives in,
+	// whose owner reads the table's deferred messages back; "" on a broker that
+	// is not Sharded.
+	DeferredUnit(table Topic) string
+}
+
+// UnitHolder is implemented by a consumer of a Sharded broker's units that
+// can say whether another consumer still holds one of them. Uncontested
+// reports that none does: each unit is held by this consumer, or by nobody.
+// A unit is consumed from the moment it is assigned, and delivered only once
+// its previous holder lets go, so until then that holder may still be
+// writing what it received.
+type UnitHolder interface {
+	Uncontested(ctx context.Context) (bool, error)
+}
+
 // Releaser is implemented by a consumer of a Sharded broker's units. Release
 // gives the units up so that their next owner is served at once, rather than
 // once the broker judges this consumer gone: call it after Consume's stop,
@@ -466,7 +522,9 @@ type Replayer interface {
 	// queue accepted at or after since and the broker still holds: the ones
 	// already written that the history keeps (Recorder), in the order they
 	// were written, then the ones still waiting in the queue to be written,
-	// whatever their age, in the order they were accepted. An event written
+	// whatever their age, in the order they were accepted, but for the ones
+	// a Deferrer holds deferred, which come after the rest though they were
+	// accepted before them. An event written
 	// while the replay runs may be sent twice; none the broker holds until
 	// the replay ends is left out. It ends when send returns false or
 	// everything stored when it began has been sent: what is accepted

@@ -75,14 +75,46 @@ func TestNewNATS_RefusesPermissionsAnEarlierReleaseGenerated(t *testing.T) {
 	require.ErrorAs(t, err, &te)
 	for _, want := range []string{
 		"required: stream WH_HISTORY: permissions: the connecting user may not publish to wh.hist.$probe.$probe, so no written row is recorded for SSE replay",
-		"required: stream WH_INGEST_3: permissions: the connecting user may not publish to $JS.API.DIRECT.GET.WH_INGEST_3, so an SSE replay cannot read the rows waiting on this partition",
+		"required: stream WH_INGEST_3: permissions: the connecting user may not publish to $JS.API.DIRECT.GET.WH_INGEST_3, so an SSE replay cannot read the rows waiting on this stream",
+		"required: stream WH_DEFERRED: permissions: the connecting user may not publish to $JS.API.DIRECT.GET.WH_DEFERRED, so an SSE replay cannot read the rows waiting on this stream",
 		"required: subject wh.live.>: permissions: the connecting user may not subscribe to wh.live.>, so no event reaches a live SSE stream",
 		"wavehouse mq permissions --shards 8",
 	} {
 		assert.Contains(t, err.Error(), want)
 	}
-	assert.Equal(t, 1+4+1, countRequired(te.Findings), "the history, each partition once, and the live subject: %v", te.Findings)
+	assert.Equal(t, 1+4+1+1, countRequired(te.Findings), "the history, each partition and the deferred stream once, and the live subject: %v", te.Findings)
 	assert.Zero(t, f.streamMsgs(t, "WH_HISTORY"), "the probe stored nothing")
+}
+
+// Boot refuses permissions generated before the deferred stream (#702), which
+// let the wavehouse user neither defer a row nor create or pull from the
+// consumer it is read back through. Without the check the broker boots, and the rows of a
+// table whose ClickHouse refuses them stay on its shard as they did before.
+func TestNewNATS_RefusesPermissionsWithoutTheHeldStream(t *testing.T) {
+	t.Parallel()
+	current := natsPermissions(NATSTopology{Shards: 8}, "")
+	for name, drop := range map[string]string{"publish": "wh.deferred.>", "consumer": "$JS.API.CONSUMER.CREATE.WH_DEFERRED.>", "pull": "$JS.API.CONSUMER.MSG.NEXT.WH_DEFERRED.>"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			earlier := current
+			earlier.PublishAllow = slices.DeleteFunc(slices.Clone(current.PublishAllow), func(s string) bool { return s == drop })
+			require.Len(t, earlier.PublishAllow, len(current.PublishAllow)-1)
+
+			f := newNATSFixtureFrom(t, valuesWithPermissionSet(t, earlier), nil)
+			f.apply(t, shippedTopology(t))
+			_, err := NewNATS(t.Context(), NATSConfig{
+				URLs: []string{f.server.ClientURL()}, User: "wavehouse", PasswordFile: writeSecret(t, fixturePassword("wavehouse")),
+				Topology: NATSTopology{Partitions: 4, Shards: 8}, TopologyWait: time.Second,
+			})
+			require.ErrorIs(t, err, ErrTopology)
+			var te *TopologyError
+			require.ErrorAs(t, err, &te)
+			assert.Contains(t, err.Error(), "required: stream WH_DEFERRED: permissions: the connecting user may not publish to ")
+			assert.Contains(t, err.Error(), "keeps them on its shard, where they hold back every table beside it")
+			assert.Equal(t, 1, countRequired(te.Findings), "%v", te.Findings)
+			assert.Zero(t, f.streamMsgs(t, "WH_DEFERRED"), "the probe stored nothing")
+		})
+	}
 }
 
 // A history grant written for a tenant token and a table token, which every

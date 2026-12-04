@@ -38,7 +38,8 @@ func withoutVersionAdvisory(findings []Finding) []Finding {
 }
 
 // replicaWarnings are what the shipped manifests at one replica leave: one
-// num_replicas recommendation per partition, the history and the DLQ.
+// num_replicas recommendation per partition, the deferred stream, the history
+// and the DLQ.
 func replicaWarnings(findings []Finding) bool {
 	findings = withoutVersionAdvisory(findings)
 	for _, f := range findings {
@@ -46,7 +47,7 @@ func replicaWarnings(findings []Finding) bool {
 			return false
 		}
 	}
-	return len(findings) == shippedSpec.Partitions+2
+	return len(findings) == shippedSpec.Partitions+3
 }
 
 // The shipped manifests pass the verifier, run as the wavehouse user with
@@ -64,7 +65,7 @@ func TestVerifyNATSTopology_ShippedManifestsPass(t *testing.T) {
 	findings, err = verifyNATSTopology(t.Context(), js, coordSpec, nil)
 	require.NoError(t, err)
 	findings = withoutVersionAdvisory(findings)
-	require.Len(t, findings, shippedSpec.Partitions+3, "findings: %v", findings)
+	require.Len(t, findings, shippedSpec.Partitions+4, "findings: %v", findings)
 	last := findings[len(findings)-1]
 	assert.Equal(t, "kv bucket wh_coord", last.Object)
 	assert.Equal(t, "num_replicas", last.Field)
@@ -77,9 +78,10 @@ const findingsServers = 4
 func TestVerifyNATSTopology_Findings(t *testing.T) {
 	t.Parallel()
 	const (
-		p0      = "WH_INGEST_0"
-		history = "WH_HISTORY"
-		dlq     = "WH_DLQ"
+		p0       = "WH_INGEST_0"
+		history  = "WH_HISTORY"
+		dlq      = "WH_DLQ"
+		deferred = "WH_DEFERRED"
 	)
 	// Four partitions, as shipped, of two shards: fewer consumers to create
 	// per case.
@@ -237,6 +239,36 @@ func TestVerifyNATSTopology_Findings(t *testing.T) {
 		{"dlq at one replica", nil, spec, want{FindingRecommended, dlq, "num_replicas", "sync_interval"}},
 		{"dlq persist_mode async", stream(dlq, func(s *jetstream.StreamConfig) { s.PersistMode = jetstream.AsyncPersistMode }), spec, rec(dlq, "persist_mode")},
 		{"dlq per-subject cap", stream(dlq, func(s *jetstream.StreamConfig) { s.MaxMsgsPerSubject = 0 }), spec, rec(dlq, "max_msgs_per_subject")},
+
+		// The deferred stream.
+		{"deferred missing", func(_ *testing.T, tp *fixtureTopology) { tp.drop(deferred) }, spec, req(deferred, "name")},
+		{"deferred subjects", stream(deferred, func(s *jetstream.StreamConfig) { s.Subjects = []string{"wh.deferred.acme.>"} }), spec, req(deferred, "subjects")},
+		{"deferred subjects wider", stream(deferred, func(s *jetstream.StreamConfig) { s.Subjects = []string{"wh.deferred.>", "wh.other.>"} }), spec, req(deferred, "subjects")},
+		{"deferred retention", stream(deferred, func(s *jetstream.StreamConfig) { s.Retention = jetstream.LimitsPolicy }), spec, req(deferred, "retention")},
+		{"deferred discard", stream(deferred, func(s *jetstream.StreamConfig) {
+			s.Discard, s.DiscardNewPerSubject = jetstream.DiscardOld, false
+		}), spec, req(deferred, "discard")},
+		{"deferred max_bytes", stream(deferred, func(s *jetstream.StreamConfig) { s.MaxBytes = -1 }), spec, req(deferred, "max_bytes")},
+		{"deferred max_age", stream(deferred, func(s *jetstream.StreamConfig) { s.MaxAge = time.Hour }), spec, req(deferred, "max_age")},
+		{"deferred storage", stream(deferred, func(s *jetstream.StreamConfig) { s.Storage = jetstream.MemoryStorage }), spec, req(deferred, "storage")},
+		{"deferred duplicate_window", stream(deferred, func(s *jetstream.StreamConfig) { s.Duplicates = time.Second }), spec, req(deferred, "duplicate_window")},
+		{"deferred duplicate window against the ack wait", nil, NATSTopology{Partitions: 4, Shards: 2, AckWait: 3 * time.Minute}, want{FindingRequired, deferred, "duplicate_window", "mq.ack_wait"}},
+		{"deferred no_ack", stream(deferred, func(s *jetstream.StreamConfig) { s.NoAck = true }), spec, req(deferred, "no_ack")},
+		{"deferred sources a partition", stream(deferred, func(s *jetstream.StreamConfig) {
+			s.Sources = []*jetstream.StreamSource{{Name: p0}}
+		}), spec, req(deferred, "sources")},
+		{"deferred republishes", stream(deferred, func(s *jetstream.StreamConfig) {
+			s.RePublish = &jetstream.RePublish{Source: "wh.deferred.>", Destination: "wh.live.>"}
+		}), spec, req(deferred, "republish")},
+		{"deferred allow_direct", stream(deferred, func(s *jetstream.StreamConfig) { s.AllowDirect = false }), spec, req(deferred, "allow_direct")},
+		{"deferred per-subject cap", stream(deferred, func(s *jetstream.StreamConfig) {
+			s.MaxMsgsPerSubject, s.DiscardNewPerSubject = 0, false
+		}), spec, rec(deferred, "max_msgs_per_subject")},
+		{"deferred per-subject cap evicting", stream(deferred, func(s *jetstream.StreamConfig) {
+			s.MaxMsgsPerSubject, s.DiscardNewPerSubject = 1000, false
+		}), spec, req(deferred, "discard_new_per_subject")},
+		{"deferred persist_mode async", stream(deferred, func(s *jetstream.StreamConfig) { s.PersistMode = jetstream.AsyncPersistMode }), spec, req(deferred, "persist_mode")},
+		{"deferred at one replica", nil, spec, want{FindingRecommended, deferred, "num_replicas", "sync_interval"}},
 	}
 	// A few servers, each emptied between the cases that borrow it: a server
 	// per case costs more than the unit suite's per-package timeout can spare,
