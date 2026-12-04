@@ -629,6 +629,16 @@ func TestFlushBatch_AFailedHandBackKeepsTheTableUnreadForTheAckWait(t *testing.T
 	wait()
 	assert.True(t, out.deferred)
 	assert.GreaterOrEqual(t, out.again, w.consumer.AckWait)
+
+	// The same for rows a flush ran out of time for, which open no backoff.
+	late, lh, _, _, lwait := deferringWorker(t)
+	late.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	lh.seed(t, "events", 1)
+	lh.nakErr = errors.New("no connection")
+	out = flushDeferred(late, "events", nil, true, true)
+	lwait()
+	assert.True(t, out.deferred)
+	assert.GreaterOrEqual(t, out.again, late.consumer.AckWait)
 }
 
 // A flush a batch's own trigger starts keeps the wait the last flush asked

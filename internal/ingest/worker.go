@@ -1170,7 +1170,8 @@ func (w *IngestWorker) flushBatch(ctx context.Context, id tenant.ID, tableName s
 // A batch begun with no limits (ok false) is returned whole. The rows a
 // flush had not written when its batch's ack wait was nearly out are handed
 // back here, at once, and not returned (flushDeadline): they are not
-// waiting for ClickHouse. reason is then retryDeadline, with no row.
+// waiting for ClickHouse. reason is then retryDeadline, with no row; an
+// ordered batch's are returned under it instead, for the caller to hand back.
 //
 // limit, when set, ends the flush's INSERTs sooner than the batch's own ack
 // wait would. ordered writes the batch's rows in the order given, one INSERT
@@ -1241,6 +1242,11 @@ func (w *IngestWorker) writeBatch(ctx context.Context, t chconn.Target, tableNam
 			pool.releaseProbe(poolProbe)
 			slog.WarnContext(ctx, "flush stopped ahead of its batch's ack wait; the rows it had not written, or whose INSERT it cut off, go back to the queue",
 				"tenant", id, "table", tableName, "rows", len(unsettled), "batch_age", w.clock().Sub(started), "ack_wait", w.consumer.AckWait, "queued", waited)
+			if ordered {
+				// Rows read back in order are their reader's to hand back,
+				// which has to know of a hand-back that failed (readDeferred).
+				return unsettled, deferredHandBack, retryDeadline
+			}
 			w.retryLater(ctx, tableName, unsettled, 0, retryDeadline)
 			return nil, 0, retryDeadline
 		}

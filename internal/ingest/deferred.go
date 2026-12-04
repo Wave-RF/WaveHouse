@@ -200,12 +200,6 @@ func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName
 			if len(unwritten) > 0 {
 				return keep(unwritten, wait, reason)
 			}
-			if reason == retryDeadline {
-				// The flush handed the rows it ran out of time for back
-				// itself, with no backoff to keep the next fetch away
-				// until that has landed.
-				return keep(nil, deferredHandBack, reason)
-			}
 			if len(fetched) > 0 && !w.clock().Before(until) {
 				return keep(nil, deferredHandBack, retryDeferred)
 			}
