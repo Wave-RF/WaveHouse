@@ -17,8 +17,9 @@ import (
 // seedIngestLimits is what the seed's config.json adopts as.
 var seedIngestLimits = ingest.Limits{MaxBatchBytes: 262144, MaxBatchWait: 5 * time.Second, InsertTimeout: 30 * time.Second, RetryBackoffMax: 30 * time.Second}
 
-// A batch's wait plus its insert deadline must stay under mq.ack_wait, or
-// the queue redelivers the rows of a batch still inserting. The settings
+// A batch's wait plus its insert deadline must stay under mq.ack_wait less
+// the margin a flush stops ahead of it (a tenth, at most 5s), or the queue
+// redelivers the rows of a batch still inserting. The settings
 // directory cannot see boot config, so the ingest process checks it: at
 // boot over a flat directory a violation refuses to start, naming both
 // values; the boundary is strict.
@@ -29,7 +30,7 @@ func TestNew_IngestLimitsOverAckWaitRefuseBoot(t *testing.T) {
 	_, err := New(t.Context(), Options{Config: cfg})
 	require.ErrorContains(t, err, "ingest limits: tenant 0: ingest.max_batch_wait_ms 5000 plus clickhouse.insert_timeout 30 is not under mq.ack_wait 35s")
 
-	cfg.MQ.AckWait = 36 * time.Second
+	cfg.MQ.AckWait = 39 * time.Second // 35.1s once a tenth is kept back
 	a := newApp(t, cfg, Options{})
 	lim, ok := a.ingestLimits.For(tenant.Default)
 	require.True(t, ok)
@@ -170,8 +171,14 @@ func TestIngestLimits_ForReconcilesAServedTenantOnMiss(t *testing.T) {
 func TestCheckIngestLimits(t *testing.T) {
 	t.Parallel()
 	lim := ingest.Limits{MaxBatchWait: 5 * time.Second, InsertTimeout: 30 * time.Second}
-	require.NoError(t, checkIngestLimits(lim, 36*time.Second))
+	// The flush stops a tenth of the ack wait ahead of it, at most 5s, and the
+	// sum must fit what that leaves: 35.1s of 39s, 34.2s of 38s.
+	require.NoError(t, checkIngestLimits(lim, 39*time.Second))
+	assert.ErrorContains(t, checkIngestLimits(lim, 38*time.Second), "is not under mq.ack_wait 38s less the 3.8s a flush stops ahead of it")
 	assert.ErrorContains(t, checkIngestLimits(lim, 35*time.Second), "is not under mq.ack_wait 35s")
+	// At the default 60s the margin is its 5s cap: the sum must be under 55s.
+	require.NoError(t, checkIngestLimits(ingest.Limits{MaxBatchWait: 5 * time.Second, InsertTimeout: 49 * time.Second}, time.Minute))
+	assert.ErrorContains(t, checkIngestLimits(ingest.Limits{MaxBatchWait: 5 * time.Second, InsertTimeout: 50 * time.Second}, time.Minute), "less the 5s a flush stops ahead of it")
 	assert.ErrorContains(t, checkIngestLimits(lim, time.Minute/2), "not under mq.ack_wait 30s")
 
 	huge := int64(30_000_000_000) // 30s written in nanoseconds, a count the validator refuses in a file: its conversion wraps

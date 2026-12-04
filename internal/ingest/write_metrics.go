@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -88,7 +89,7 @@ var workerMetrics, _ = newWriteMetrics(otel.Meter("wavehouse-ingest"))
 func newWriteMetrics(m metric.Meter) (writeMetrics, error) {
 	insertSeconds, err1 := m.Float64Histogram(
 		"wavehouse_ingest_insert_duration_seconds",
-		metric.WithDescription("Duration of each INSERT the ingest worker sent to ClickHouse, by mode (batch, or isolated for one row of a batch that fell back) and result (ok, or the failure's class: rejected, unavailable, denied, unknown)"),
+		metric.WithDescription("Duration of each INSERT the ingest worker sent to ClickHouse, by mode (batch, or isolated for one row of a batch that fell back) and result (ok, the failure's class: rejected, unavailable, denied, unknown, or deadline for an INSERT the flush cut off ahead of the ack wait)"),
 		metric.WithUnit("s"),
 		metric.WithExplicitBucketBoundaries(insertBuckets...),
 	)
@@ -140,7 +141,7 @@ func zeroWorkerCounters() {
 		observability.Values("reason", "malformed", "unknown_format", "unpairable"),
 		observability.Values("disposition", "parked", "dropped"))...)
 	observability.ZeroCounter(retryCounter, carries, observability.LabelSets(
-		observability.Values("reason", "backoff", "unconfigured", chconn.Unavailable.String(), chconn.Denied.String(), chconn.Unknown.String()))...)
+		observability.Values("reason", "backoff", "unconfigured", retryDeadline, chconn.Unavailable.String(), chconn.Denied.String(), chconn.Unknown.String()))...)
 }
 
 // lineBytes is the size of pm's line in an INSERT body: its JSON and the
@@ -157,18 +158,27 @@ func bodyBytes(msgs []parsedMsg) int {
 	return n
 }
 
-// insert sends one INSERT under the tenant's insert deadline and records it:
-// its duration and result, and for a bulk INSERT its row count and its
-// body's bytes. A tenant with no ClickHouse connection makes no request, so
-// it records nothing.
-func (w *IngestWorker) insert(ctx context.Context, tableName string, columns []string, msgs []parsedMsg, mode string, timeout time.Duration) error {
+// insert sends one INSERT under timeout and records it: its duration and
+// result, and for a bulk INSERT its row count and its body's bytes. A tenant
+// with no ClickHouse connection makes no request, so it records nothing.
+// cutOff, when not nil, reports after a timeout whether it was the flush's
+// own, its deadline having ended the INSERT ahead of the tenant's timeout
+// (insertBy):
+// the INSERT then fails with errFlushDeadline and is recorded under the
+// retry reason its rows are counted under, not as ClickHouse unavailable.
+func (w *IngestWorker) insert(ctx context.Context, tableName string, columns []string, msgs []parsedMsg, mode string, timeout time.Duration, cutOff func() bool) error {
 	start := time.Now()
 	err := w.insertToClickHouse(ctx, tableName, columns, msgs, timeout)
 	if errors.Is(err, errNoTarget) {
 		return err
 	}
 	result := "ok"
-	if err != nil {
+	switch {
+	case err == nil:
+	case cutOff != nil && errors.Is(err, context.DeadlineExceeded) && cutOff():
+		err = fmt.Errorf("%w: %w", errFlushDeadline, err)
+		result = retryDeadline
+	default:
 		result = chconn.Classify(err).String()
 	}
 	workerMetrics.insertSeconds.Record(ctx, time.Since(start).Seconds(), observability.MetricAttrs(ctx,
