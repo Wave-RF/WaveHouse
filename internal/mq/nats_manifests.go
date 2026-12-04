@@ -465,7 +465,7 @@ func natsAPIPrefix(domain string) string {
 // ack what it delivers, read a stream's messages without a consumer (a
 // replay reads a partition's waiting rows so), create, pull from and delete
 // the auto-expiring consumers it reads the history through, publish to the
-// deferred subjects and create, pull from, ack and delete the auto-expiring
+// deferred subjects and create, pull from and ack the auto-expiring
 // consumer it reads each table's deferred rows through, and read and write the
 // lease keys in the coord bucket (a KV write is a publish to the key's
 // subject; a read, a direct get). It cannot create, change, purge or delete a

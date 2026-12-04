@@ -356,6 +356,26 @@ func TestExternalNATS_ANewReaderWaitsForUnsettledRows(t *testing.T) {
 	ackAll(t, rest)
 }
 
+// A process that is not a table's reader of late holds off only while a row
+// given out may not be due again: the server counts a row handed back as
+// given out until it is delivered again, so a table whose last delivery is
+// an ack wait old is read at once, its own handed-back rows included.
+func TestDeferredHeld(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	at := func(ago time.Duration) *time.Time { last := now.Add(-ago); return &last }
+	info := func(pending int, last *time.Time) *jetstream.ConsumerInfo {
+		return &jetstream.ConsumerInfo{NumAckPending: pending, TimeStamp: now, Delivered: jetstream.SequenceInfo{Last: last}}
+	}
+	const wait = 65 * time.Second
+	assert.False(t, deferredHeld(info(0, at(time.Second)), wait), "nothing given out")
+	assert.False(t, deferredHeld(info(3, nil), wait), "nothing ever delivered")
+	assert.True(t, deferredHeld(info(3, at(time.Second)), wait), "a row given out a second ago may be a reader's still")
+	assert.True(t, deferredHeld(info(1, at(wait-time.Second)), wait))
+	assert.False(t, deferredHeld(info(3, at(wait)), wait), "every row given out is due again")
+	assert.False(t, deferredHeld(info(3, at(time.Hour)), wait), "a long backoff's own handed-back rows hold nothing")
+}
+
 // Naming a deferred write's failure may ask the server about the stream, and
 // that too is inside the publish timeout: Defer returns by it whatever the
 // lookup does.
