@@ -752,7 +752,7 @@ func (b *tableBatcher) add(ctx context.Context, pm parsedMsg) {
 		}
 		// A tenant with no limits and no pool — no longer served, or served
 		// with both refused — has its rows flushed at once, zero limits, to
-		// be parked (flushTable); so has one with a pool and no limits over
+		// be parked (writeBatch); so has one with a pool and no limits over
 		// a queue that can defer rows, to be deferred.
 		b.limits, b.ok, b.started = lim, ok, b.received(pm)
 		if ok {
@@ -1228,7 +1228,7 @@ func groupByColumns(msgs []parsedMsg) [][]parsedMsg {
 // them all.
 //
 // err is non-nil when ClickHouse could not take a request — the bulk insert or
-// any isolated row (see flushTable) — or when the flush ran out of time
+// any isolated row (see writeBatch) — or when the flush ran out of time
 // (errFlushDeadline), and unsettled is then every row not yet acked,
 // dead-lettered or left for redelivery: the whole group, or what isolation
 // had not reached. A rejected row is settled; it never makes err.

@@ -188,14 +188,14 @@ func (w *IngestWorker) readDeferred(ctx context.Context, id tenant.ID, tableName
 }
 
 // keepDeferred hands rows read from the deferred queue, and not written, back
-// to it, with no delay: the queue then returns them ahead of the table's
-// rows it has not handed out yet, so whenever the table is next read, its
-// oldest rows come first. The backoff decides when that is (readDeferred),
-// where a delay on the rows themselves would let a read that came sooner
-// fetch the newer rows first and write the table out of order. The nak is
-// not awaited: the backoff's wait, half a second at least, is what lets it
-// land before the next fetch, and deferredHandBack where no backoff opened. reason labels the retry counter, as in
-// retryLater.
+// to it, with no delay: the queue then returns them ahead of the table's rows
+// it has not handed out yet, so whenever the table is next read, its oldest
+// rows come first. The backoff decides when that is (readDeferred), where a
+// delay on the rows themselves would let a read that came sooner fetch the
+// newer rows first and write the table out of order. The nak is not awaited:
+// the backoff's wait, half a second at least, is what lets it land before the
+// next fetch, and deferredHandBack where no backoff opened. reason labels the
+// retry counter, as in retryLater.
 func (w *IngestWorker) keepDeferred(ctx context.Context, tableName string, msgs []parsedMsg, reason string) {
 	if len(msgs) == 0 {
 		return
