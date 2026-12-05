@@ -201,10 +201,10 @@ func TestExternalNATS_ADuplicatePublishAddsNoSizeSample(t *testing.T) {
 }
 
 // The same when the answer to a publish is lost and its retry is answered as
-// a duplicate. Under a caller's idempotency key the row may be one an earlier
-// publish stored and counted, so it adds no sample; under an id of the
-// publish's own it can only be this publish's row, and is counted once.
-func TestExternalNATS_ARetriedDuplicateIsCountedOnceAtMost(t *testing.T) {
+// a duplicate. A row counted already adds no sample, however its key is
+// repeated; a row this publish's own lost attempt stored is counted once,
+// under a caller's idempotency key or without one.
+func TestExternalNATS_ARetriedDuplicateIsCountedOnce(t *testing.T) {
 	t.Parallel()
 	f := shippedFixture(t)
 	e := f.broker(t, nil)
@@ -213,6 +213,7 @@ func TestExternalNATS_ARetriedDuplicateIsCountedOnceAtMost(t *testing.T) {
 	require.NoError(t, err)
 	key, ok := natsTopicKey("wh", subj)
 	require.True(t, ok)
+	stream := shippedPartition(mustPartition(topic))
 	wide := bytes.Repeat([]byte("x"), 64<<10)
 	require.NoError(t, e.Publish(t.Context(), topic, wide, WithIdempotencyKey("order-1")))
 	mean := e.usage.meanSize(key)
@@ -220,20 +221,31 @@ func TestExternalNATS_ARetriedDuplicateIsCountedOnceAtMost(t *testing.T) {
 	flaky := &flakyPublish{JetStream: e.js}
 	e.js = flaky
 	// An older key, small bodies, every first answer lost: each retry is
-	// answered as a duplicate of the wide row, and adds nothing.
-	for range 16 {
+	// answered as a duplicate of the wide row, which is counted already.
+	for range 3 {
 		flaky.lose.Store(1)
 		require.NoError(t, e.Publish(t.Context(), topic, []byte("x"), WithIdempotencyKey("order-1")))
 	}
-	assert.Equal(t, uint64(1), f.streamMsgs(t, shippedPartition(mustPartition(topic))))
-	assert.Equal(t, mean, e.usage.meanSize(key), "a retried duplicate under an older key is no new sample")
+	assert.Equal(t, uint64(1), f.streamMsgs(t, stream))
+	assert.Equal(t, mean, e.usage.meanSize(key), "a retried duplicate of a counted row is no new sample")
 
-	// No key: the retry's duplicate is this publish's own row, stored once
-	// and counted once.
+	// A new key whose first answer is lost: the row is stored by that
+	// attempt, the retry is answered as its duplicate, and it is counted,
+	// once. Wide rows that went uncounted would leave the topic looking
+	// small, and its bytes charged to its neighbours.
+	flaky.lose.Store(1)
+	require.NoError(t, e.Publish(t.Context(), topic, []byte("x"), WithIdempotencyKey("order-2")))
+	assert.Equal(t, uint64(2), f.streamMsgs(t, stream))
+	half := e.usage.meanSize(key)
+	assert.InDelta(t, float64(mean)/2, float64(half), 200, "the new row's sample")
+	require.NoError(t, e.Publish(t.Context(), topic, wide, WithIdempotencyKey("order-2")))
+	assert.Equal(t, half, e.usage.meanSize(key), "and no more for repeating its key")
+
+	// No key at all: the same.
 	flaky.lose.Store(1)
 	require.NoError(t, e.Publish(t.Context(), topic, []byte("x")))
-	assert.Equal(t, uint64(2), f.streamMsgs(t, shippedPartition(mustPartition(topic))))
-	assert.InDelta(t, float64(mean)/2, float64(e.usage.meanSize(key)), 200)
+	assert.Equal(t, uint64(3), f.streamMsgs(t, stream))
+	assert.InDelta(t, float64(mean)/3, float64(e.usage.meanSize(key)), 200)
 }
 
 // A process that publishes nothing reads nothing, and a tenant with no budget

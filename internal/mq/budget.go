@@ -115,6 +115,9 @@ type tenantBudgets struct {
 	reading atomic.Pointer[budgetReading]
 	// sizes is the mean size of each topic's messages, by topic key.
 	sizes sync.Map // string → *sizeMean
+	// counted is the highest stream sequence of a row counted in each
+	// topic's mean, by topic key (counts).
+	counted sync.Map // string → *atomic.Uint64
 	// streams is the partitions' handles, by stream name. Under mu, as are
 	// refused and failing.
 	mu      sync.Mutex
@@ -144,6 +147,31 @@ type sizeMean struct {
 	// retired is set, under mu, by the reading that drops the mean: nothing
 	// is added to it from then on (live).
 	retired bool
+}
+
+// counts reports whether the row a publish to key was answered with is to be
+// counted toward key's size, and takes it as counted. A row the stream stored
+// for this publish is. So is one the stream answered as a duplicate when its
+// sequence is past every row this process has counted for the topic: it is
+// this publish's own, stored by an attempt whose answer was lost, or a row
+// another process stored, which waits uncounted here either way. A duplicate
+// at or under that sequence is a row counted already, and is not counted
+// again, however often its idempotency key is repeated.
+func (b *tenantBudgets) counts(key string, at stored) bool {
+	v, ok := b.counted.Load(key)
+	if !ok {
+		v, _ = b.counted.LoadOrStore(key, &atomic.Uint64{})
+	}
+	high := v.(*atomic.Uint64)
+	for {
+		seen := high.Load()
+		if at.seq <= seen {
+			return !at.duplicate
+		}
+		if high.CompareAndSwap(seen, at.seq) {
+			return true
+		}
+	}
 }
 
 // noteSize counts one stored message of size bytes toward key's mean.

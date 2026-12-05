@@ -209,6 +209,22 @@ func TestTenantBudgets_ARowStoredAsItsMeanIsDroppedIsKept(t *testing.T) {
 	wg.Wait()
 }
 
+// A row is counted toward its topic's size once: when the stream stored it
+// for the publish, or answered it as a duplicate of a row past everything
+// this process has counted for the topic, and never as a duplicate of a row
+// at or under that.
+func TestTenantBudgets_CountsEachRowOnce(t *testing.T) {
+	t.Parallel()
+	var b tenantBudgets
+	assert.True(t, b.counts("acme.t", stored{seq: 10}))
+	assert.False(t, b.counts("acme.t", stored{seq: 10, duplicate: true}), "its key repeated")
+	assert.False(t, b.counts("acme.t", stored{seq: 4, duplicate: true}), "an older row's key repeated")
+	assert.True(t, b.counts("acme.t", stored{seq: 12, duplicate: true}), "a row a lost attempt stored")
+	assert.False(t, b.counts("acme.t", stored{seq: 12, duplicate: true}), "once")
+	assert.True(t, b.counts("acme.t", stored{seq: 11}), "a row stored is counted, whatever answer came first")
+	assert.True(t, b.counts("acme.other", stored{seq: 3, duplicate: true}), "each topic by itself")
+}
+
 // A tenant is refused past its budget wherever it publishes, and past its share
 // of a nearly full partition in that partition only, whatever its
 // budget. Its neighbours, and a partition with room, are not.
