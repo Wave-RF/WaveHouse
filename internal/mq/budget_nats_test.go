@@ -183,21 +183,19 @@ func TestExternalNATS_ADuplicatePublishAddsNoSizeSample(t *testing.T) {
 	topic := Topic{Tenant: "acme", Table: "dup"}
 	subj, _, err := natsIngestSubject("wh", 4, 8, topic)
 	require.NoError(t, err)
-	key, ok := natsTopicKey("wh", subj)
-	require.True(t, ok)
 	wide := bytes.Repeat([]byte("x"), 64<<10)
 	require.NoError(t, e.Publish(t.Context(), topic, wide, WithIdempotencyKey("order-1")))
-	mean := e.usage.meanSize(key)
+	mean := e.usage.meanSize(subj)
 	require.Greater(t, mean, int64(64<<10))
 	for range 64 {
 		require.NoError(t, e.Publish(t.Context(), topic, []byte("x"), WithIdempotencyKey("order-1")), "a duplicate is still a success")
 	}
 	assert.Equal(t, uint64(1), f.streamMsgs(t, shippedPartition(mustPartition(topic))), "one row is stored")
-	assert.Equal(t, mean, e.usage.meanSize(key), "and one size counted")
+	assert.Equal(t, mean, e.usage.meanSize(subj), "and one size counted")
 	// A new row counts as before: a small one halves the mean, near enough.
 	require.NoError(t, e.Publish(t.Context(), topic, []byte("x"), WithIdempotencyKey("order-2")))
 	assert.Equal(t, uint64(2), f.streamMsgs(t, shippedPartition(mustPartition(topic))))
-	assert.InDelta(t, float64(mean)/2, float64(e.usage.meanSize(key)), 200)
+	assert.InDelta(t, float64(mean)/2, float64(e.usage.meanSize(subj)), 200)
 }
 
 // The same when the answer to a publish is lost and its retry is answered as
@@ -215,12 +213,10 @@ func TestExternalNATS_ARetriedDuplicateIsCountedOnce(t *testing.T) {
 	topic := Topic{Tenant: "acme", Table: "retried"}
 	subj, _, err := natsIngestSubject("wh", 4, 8, topic)
 	require.NoError(t, err)
-	key, ok := natsTopicKey("wh", subj)
-	require.True(t, ok)
 	stream := shippedPartition(mustPartition(topic))
 	wide := bytes.Repeat([]byte("x"), 64<<10)
 	require.NoError(t, e.Publish(t.Context(), topic, wide, WithIdempotencyKey("order-1")))
-	mean := e.usage.meanSize(key)
+	mean := e.usage.meanSize(subj)
 
 	flaky := &flakyPublish{JetStream: e.js}
 	e.js = flaky
@@ -231,7 +227,7 @@ func TestExternalNATS_ARetriedDuplicateIsCountedOnce(t *testing.T) {
 		require.NoError(t, e.Publish(t.Context(), topic, []byte("x"), WithIdempotencyKey("order-1")))
 	}
 	assert.Equal(t, uint64(1), f.streamMsgs(t, stream))
-	assert.Equal(t, mean, e.usage.meanSize(key), "a retried duplicate of a counted row is no new sample")
+	assert.Equal(t, mean, e.usage.meanSize(subj), "a retried duplicate of a counted row is no new sample")
 
 	// A new key whose first answer is lost: the row is stored by that
 	// attempt, the retry is answered as its duplicate, and it is counted,
@@ -240,21 +236,23 @@ func TestExternalNATS_ARetriedDuplicateIsCountedOnce(t *testing.T) {
 	flaky.lose.Store(1)
 	require.NoError(t, e.Publish(t.Context(), topic, []byte("x"), WithIdempotencyKey("order-2")))
 	assert.Equal(t, uint64(2), f.streamMsgs(t, stream))
-	half := e.usage.meanSize(key)
+	half := e.usage.meanSize(subj)
 	assert.InDelta(t, float64(mean)/2, float64(half), 200, "the new row's sample")
 	require.NoError(t, e.Publish(t.Context(), topic, wide, WithIdempotencyKey("order-2")))
-	assert.Equal(t, half, e.usage.meanSize(key), "and no more for repeating its key")
+	assert.Equal(t, half, e.usage.meanSize(subj), "and no more for repeating its key")
 
 	// No key at all: the same.
 	flaky.lose.Store(1)
 	require.NoError(t, e.Publish(t.Context(), topic, []byte("x")))
 	assert.Equal(t, uint64(3), f.streamMsgs(t, stream))
-	assert.InDelta(t, float64(mean)/3, float64(e.usage.meanSize(key)), 200)
+	assert.InDelta(t, float64(mean)/3, float64(e.usage.meanSize(subj)), 200)
 }
 
 // A process that fitted a backlog it did not store takes those rows as
 // counted: repeats of their keys, sent with small bodies, are answered as
 // duplicates and add no sample, so the wide backlog stays charged as wide.
+// The backlog is stored after the process's first reading of the partition,
+// so it is the fit, not that first reading, that has to count the rows.
 func TestExternalNATS_RepeatsOfAFittedBacklogAddNoSample(t *testing.T) {
 	t.Parallel()
 	f := shippedFixture(t)
@@ -262,26 +260,50 @@ func TestExternalNATS_RepeatsOfAFittedBacklogAddNoSample(t *testing.T) {
 	topic := Topic{Tenant: "acme", Table: "fitted"}
 	subj, _, err := natsIngestSubject("wh", 4, 8, topic)
 	require.NoError(t, err)
-	key, ok := natsTopicKey("wh", subj)
-	require.True(t, ok)
+	stream := shippedPartition(mustPartition(topic))
+
+	fresh := f.broker(t, func(c *NATSConfig) { c.budgetEvery = 50 * time.Millisecond })
+	// A publish to another topic starts its readings: the first finds the
+	// partition empty.
+	require.NoError(t, fresh.Publish(t.Context(), Topic{Tenant: "globex", Table: "other"}, []byte("x")))
+	require.Eventually(t, func() bool { _, ok := fresh.usage.seen.Load(stream); return ok }, 5*time.Second, 10*time.Millisecond)
+	base, _ := fresh.usage.seen.Load(stream)
+
 	wide := bytes.Repeat([]byte("x"), 64<<10)
 	keys := []string{"order-1", "order-2", "order-3", "order-4"}
 	for _, k := range keys {
 		require.NoError(t, old.Publish(t.Context(), topic, wide, WithIdempotencyKey(k)))
 	}
-
-	fresh := f.broker(t, func(c *NATSConfig) { c.budgetEvery = 50 * time.Millisecond })
-	// A publish to another topic starts its readings, which fit the backlog.
-	require.NoError(t, fresh.Publish(t.Context(), Topic{Tenant: "globex", Table: "other"}, []byte("x")))
-	require.Eventually(t, func() bool { return fresh.usage.meanSize(key) > 64<<10 }, 5*time.Second, 20*time.Millisecond, "the backlog is fitted")
-	mean := fresh.usage.meanSize(key)
+	require.Eventually(t, func() bool { return fresh.usage.meanSize(subj) > 64<<10 }, 5*time.Second, 20*time.Millisecond, "the backlog is fitted")
+	mean := fresh.usage.meanSize(subj)
+	require.Greater(t, fresh.usage.fittedTo(subj), base.(uint64), "the rows are past what the first reading saw")
 
 	// The older keys again, oldest first, with small bodies.
 	for _, k := range keys {
 		require.NoError(t, fresh.Publish(t.Context(), topic, []byte("x"), WithIdempotencyKey(k)))
 	}
-	assert.Equal(t, uint64(4), f.streamMsgs(t, shippedPartition(mustPartition(topic))), "nothing new is stored")
-	assert.Equal(t, mean, fresh.usage.meanSize(key), "and nothing new is counted")
+	assert.Equal(t, uint64(4), f.streamMsgs(t, stream), "nothing new is stored")
+	assert.Equal(t, mean, fresh.usage.meanSize(subj), "and nothing new is counted")
+}
+
+// A repeat that is counted, a row another process stored that this one had
+// no sample of, is counted at the size of the row the stream holds, whatever
+// body the repeat itself carried.
+func TestExternalNATS_ACountedRepeatIsSizedByTheStoredRow(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	old := f.broker(t, nil)
+	topic := Topic{Tenant: "acme", Table: "resized"}
+	subj, _, err := natsIngestSubject("wh", 4, 8, topic)
+	require.NoError(t, err)
+	// No readings during the test, as after one that found the stream empty.
+	fresh := f.broker(t, func(c *NATSConfig) { c.budgetEvery = time.Hour })
+	fresh.usage.seen.Store(shippedPartition(mustPartition(topic)), uint64(0))
+
+	wide := bytes.Repeat([]byte("x"), 64<<10)
+	require.NoError(t, old.Publish(t.Context(), topic, wide, WithIdempotencyKey("order-1")))
+	require.NoError(t, fresh.Publish(t.Context(), topic, []byte("x"), WithIdempotencyKey("order-1")))
+	assert.Equal(t, messageSize(subj, len(wide)), fresh.usage.meanSize(subj), "the stored row's size, not the repeat's one byte")
 }
 
 // A process that publishes nothing reads nothing, and a tenant with no budget

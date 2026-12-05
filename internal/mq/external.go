@@ -594,9 +594,23 @@ func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, op
 	// Only a stored row counts toward its topic's size, and once at most: a
 	// refused one changes nothing of what waits, and neither does a publish
 	// the partition answers as a repeat of a row already counted.
-	if key, ok := natsTopicKey(e.topo.Prefix, subj); ok && e.usage.counts(e.partitions[p], subj, at) {
-		e.usage.noteSize(key, messageSize(subj, len(data)))
+	if !e.usage.counts(e.partitions[p], subj, at) {
+		return nil
 	}
+	size := len(data)
+	if at.repeat {
+		// The row the stream holds under the key, not this publish's
+		// body, which need not be the same: read where the answer says
+		// it is, and counted only if it is there, on this subject.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.topo.PublishTimeout)
+		stored, on, ok := e.storedPayload(rctx, e.partitions[p], msgGet{Seq: at.seq})
+		cancel()
+		if !ok || on != subj {
+			return nil
+		}
+		size = stored
+	}
+	e.usage.noteSize(subj, messageSize(subj, size))
 	return nil
 }
 

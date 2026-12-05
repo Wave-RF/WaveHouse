@@ -113,7 +113,10 @@ type tenantBudgets struct {
 	every time.Duration
 	// reading is the last reading, replaced whole.
 	reading atomic.Pointer[budgetReading]
-	// sizes is the mean size of each topic's messages, by topic key.
+	// sizes is the mean size of the messages waiting on each subject. By
+	// subject, which names its partition: a topic with rows on two
+	// partitions, after the partition count changed, is sized on each from
+	// that partition's own rows.
 	sizes sync.Map // string → *sizeMean
 	// counted is the highest stream sequence of a row taken as counted in
 	// its topic's mean, by subject (counts).
@@ -147,6 +150,9 @@ type sizeMean struct {
 	// fitted is whether samples of the server's messages were mixed in
 	// for the waiting rows the mean did not count (fitSize).
 	fitted bool
+	// fitSeq is the stream's last sequence at that fit, 0 for none: the
+	// rows up to it that waited then are in the mean already.
+	fitSeq uint64
 	// retired is set, under mu, by the reading that drops the mean: nothing
 	// is added to it from then on (live).
 	retired bool
@@ -178,8 +184,11 @@ type sizeMean struct {
 // be counted for the one row, when the repeat is answered first.
 func (b *tenantBudgets) counts(stream, subj string, at stored) bool {
 	if !at.repeat {
+		// Counted, unless a fit already stands for it: a reading that
+		// came between the stream storing the row and this answer found
+		// it waiting, and weighed it with the rest.
 		b.mark(subj, at.seq)
-		return true
+		return at.seq > b.fittedTo(subj)
 	}
 	base, ok := b.seen.Load(stream)
 	if !ok || at.seq <= base.(uint64) {
@@ -207,12 +216,12 @@ func (b *tenantBudgets) mark(subj string, seq uint64) bool {
 	}
 }
 
-// noteSize counts one stored message of size bytes toward key's mean.
-func (b *tenantBudgets) noteSize(key string, size int64) {
-	b.live(key, func(m *sizeMean) { m.sum, m.n, m.at = m.sum+size, m.n+1, time.Now() })
+// noteSize counts one stored message of size bytes toward subj's mean.
+func (b *tenantBudgets) noteSize(subj string, size int64) {
+	b.live(subj, func(m *sizeMean) { m.sum, m.n, m.at = m.sum+size, m.n+1, time.Now() })
 }
 
-// live runs change on key's mean, under its lock, making one if key has none.
+// live runs change on a subject's mean, under its lock, making one if it has none.
 // A mean that trimSizes has retired is never changed: its entry is dropped
 // and a new one made, so a row stored while a reading drops its topic's mean
 // starts the new mean and is not lost with the old one.
@@ -235,7 +244,7 @@ func (b *tenantBudgets) live(key string, change func(m *sizeMean)) {
 	}
 }
 
-// unfitted reports whether key's mean stands for fewer rows than the waiting
+// unfitted reports whether a subject's mean stands for fewer rows than the waiting
 // ones the server has for it, and has not been fitted to them yet: this
 // process has stored none of the topic's rows, or only some, beside a
 // backlog that others stored or that it stored before it restarted.
@@ -253,7 +262,7 @@ func (b *tenantBudgets) unfitted(key string, waiting uint64) bool {
 	return !m.fitted && m.n < int64(waiting) //nolint:gosec // G115: a subject's messages fit an int64
 }
 
-// fitSize fits key's mean to the waiting messages the server has for it,
+// fitSize fits subj's mean to the waiting messages the server has for it,
 // once: samples of them stand for every waiting row the mean does not
 // already count, so the rows this process stores from here on move the mean
 // by their part of the backlog, and a few small rows stored first do not
@@ -262,7 +271,7 @@ func (b *tenantBudgets) unfitted(key string, waiting uint64) bool {
 // last is the stream's last sequence at the reading: the fitted mean stands
 // for every row on subj up to it, so each of them is taken as counted, and a
 // publish answered as a repeat of one adds no sample of its own.
-func (b *tenantBudgets) fitSize(key, subj string, waiting, last uint64, samples ...int64) {
+func (b *tenantBudgets) fitSize(subj string, waiting, last uint64, samples ...int64) {
 	if len(samples) == 0 || waiting == 0 {
 		return
 	}
@@ -271,15 +280,32 @@ func (b *tenantBudgets) fitSize(key, subj string, waiting, last uint64, samples 
 	for _, size := range samples {
 		sum += size
 	}
-	b.live(key, func(m *sizeMean) {
+	b.live(subj, func(m *sizeMean) {
 		if w := int64(waiting); !m.fitted && m.n < w { //nolint:gosec // G115: a subject's messages fit an int64
 			m.sum, m.n, m.at = m.sum+sum/int64(len(samples))*(w-m.n), w, time.Now()
+			m.fitSeq = last
 		}
 		m.fitted = true
 	})
 }
 
-// meanSize is the mean size of key's messages, 0 when none is known.
+// fittedTo is the stream sequence up to which a fit stands for subj's rows,
+// 0 when its mean was not fitted.
+func (b *tenantBudgets) fittedTo(subj string) uint64 {
+	v, ok := b.sizes.Load(subj)
+	if !ok {
+		return 0
+	}
+	m := v.(*sizeMean)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.retired {
+		return 0
+	}
+	return m.fitSeq
+}
+
+// meanSize is the mean size of a subject's messages, 0 when none is known.
 func (b *tenantBudgets) meanSize(key string) int64 {
 	v, ok := b.sizes.Load(key)
 	if !ok {
@@ -295,7 +321,7 @@ func (b *tenantBudgets) meanSize(key string) int64 {
 }
 
 // trimSizes fits every mean to a reading begun at began, which found waiting
-// messages by topic key. A mean weighs no more rows than its topic has
+// messages by subject. A mean weighs no more rows than its topic has
 // waiting: its value is kept, and its weight cut to that. A topic with none
 // waiting loses its mean, its next messages starting a new one, unless a row
 // was stored on it since the reading began.
@@ -462,18 +488,11 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 			delete(b.streams, name)
 			return nil, fmt.Errorf("stream %s: %w", name, e.apiError(err))
 		}
-		for subj, n := range info.State.Subjects {
-			if key, ok := natsTopicKey(e.topo.Prefix, subj); ok {
-				waiting[key] += n
-			}
-		}
+		maps.Copy(waiting, info.State.Subjects)
 		b.seen.LoadOrStore(name, info.State.LastSeq)
 		e.learnSizes(ctx, name, info.State.LastSeq, info.State.Subjects)
 		shares := shareBytes(info.State.Bytes, info.State.Msgs, info.State.Subjects,
-			func(subj string) int64 {
-				key, _ := natsTopicKey(e.topo.Prefix, subj)
-				return b.meanSize(key)
-			},
+			b.meanSize,
 			func(subj string) (tenant.ID, bool) {
 				key, ok := natsTopicKey(e.topo.Prefix, subj)
 				if !ok {
@@ -501,8 +520,7 @@ func (e *ExternalNATS) learnSizes(ctx context.Context, stream string, last uint6
 	b := &e.usage
 	asked := 0
 	for _, subj := range slices.Sorted(maps.Keys(subjects)) {
-		key, ok := natsTopicKey(e.topo.Prefix, subj)
-		if !ok || !b.unfitted(key, subjects[subj]) {
+		if _, ok := natsTopicKey(e.topo.Prefix, subj); !ok || !b.unfitted(subj, subjects[subj]) {
 			continue
 		}
 		if asked++; asked > budgetLearnPerReading {
@@ -514,49 +532,50 @@ func (e *ExternalNATS) learnSizes(ctx context.Context, stream string, last uint6
 		// likely one of them, and the rows to fit are the older ones: the
 		// oldest alone.
 		which := []msgGet{{Seq: 1, NextBySubject: subj}, {LastBySubject: subj}}
-		if b.meanSize(key) > 0 {
+		if b.meanSize(subj) > 0 {
 			which = which[:1]
 		}
 		var samples []int64
 		for _, which := range which {
-			if payload, ok := e.storedPayload(ctx, stream, which); ok {
+			if payload, on, ok := e.storedPayload(ctx, stream, which); ok && on == subj {
 				samples = append(samples, messageSize(subj, payload))
 			}
 		}
-		b.fitSize(key, subj, subjects[subj], last, samples...)
+		b.fitSize(subj, subjects[subj], last, samples...)
 	}
 }
 
-// msgGet names one stored message of a stream: the last on a subject, or the
-// first on it from a sequence on.
+// msgGet names one stored message of a stream: the one at a sequence, the
+// last on a subject, or the first on it from a sequence on.
 type msgGet struct {
 	Seq           uint64 `json:"seq,omitempty"`
 	NextBySubject string `json:"next_by_subj,omitempty"`
 	LastBySubject string `json:"last_by_subj,omitempty"`
 }
 
-// storedPayload is the size of the message of stream that which names, false
-// when it holds none or could not say. It asks the stream itself (the
+// storedPayload is the size of the message of stream that which names, and
+// the subject it is on, false when it holds none or could not say. It asks the stream itself (the
 // message-get request the wavehouse user is granted per stream), as an SSE
 // replay's read of the waiting rows does.
-func (e *ExternalNATS) storedPayload(ctx context.Context, stream string, which msgGet) (int, bool) {
+func (e *ExternalNATS) storedPayload(ctx context.Context, stream string, which msgGet) (size int, subj string, ok bool) {
 	body, err := json.Marshal(which)
 	if err != nil {
-		return 0, false
+		return 0, "", false
 	}
 	m, err := e.nc.RequestWithContext(ctx, e.apiPrefix+"STREAM.MSG.GET."+stream, body)
 	if err != nil {
-		return 0, false
+		return 0, "", false
 	}
 	var resp struct {
 		Message *struct {
-			Data []byte `json:"data"`
+			Subject string `json:"subject"`
+			Data    []byte `json:"data"`
 		} `json:"message"`
 	}
 	if err := json.Unmarshal(m.Data, &resp); err != nil || resp.Message == nil {
-		return 0, false
+		return 0, "", false
 	}
-	return len(resp.Message.Data), true
+	return len(resp.Message.Data), resp.Message.Subject, true
 }
 
 // messageSize is roughly what the server stores for a message of payload

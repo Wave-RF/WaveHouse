@@ -116,12 +116,12 @@ func TestTenantBudgets_SamplesStandForTheBacklog(t *testing.T) {
 	var b tenantBudgets
 	assert.True(t, b.unfitted("acme.t", 99))
 	assert.False(t, b.unfitted("acme.t", 0), "nothing waits, nothing to fit")
-	b.fitSize("acme.t", "s.acme.t", 10, 0)
+	b.fitSize("acme.t", 10, 0)
 	assert.Zero(t, b.meanSize("acme.t"), "no sample, no size")
-	b.fitSize("acme.t", "s.acme.t", 99, 0, 60_000, 68_000)
+	b.fitSize("acme.t", 99, 0, 60_000, 68_000)
 	assert.Equal(t, int64(64_000), b.meanSize("acme.t"), "the oldest and the newest")
 	assert.False(t, b.unfitted("acme.t", 500), "fitted once")
-	b.fitSize("acme.t", "s.acme.t", 500, 0, 7)
+	b.fitSize("acme.t", 500, 0, 7)
 	assert.Equal(t, int64(64_000), b.meanSize("acme.t"))
 	b.noteSize("acme.t", 100)
 	assert.Equal(t, int64((99*64_000+100)/100), b.meanSize("acme.t"), "a wide backlog is still charged as wide after one small row")
@@ -136,7 +136,7 @@ func TestTenantBudgets_AFewStoredRowsDoNotStandForABacklog(t *testing.T) {
 	var b tenantBudgets
 	b.noteSize("acme.t", 100)
 	require.True(t, b.unfitted("acme.t", 11), "one row known of the eleven that wait")
-	b.fitSize("acme.t", "s.acme.t", 11, 0, 64_000, 64_000)
+	b.fitSize("acme.t", 11, 0, 64_000, 64_000)
 	assert.Equal(t, int64((100+10*64_000)/11), b.meanSize("acme.t"))
 	assert.False(t, b.unfitted("acme.t", 11))
 
@@ -235,17 +235,25 @@ func TestTenantBudgets_CountsEachRowOnce(t *testing.T) {
 
 	// A mean fitted to the stream stands for every row on the subject up to
 	// the stream's last sequence then: a repeat of one is counted already.
-	b.fitSize("acme.fitted", "wh.ingest.1.1.acme.fitted", 3, 650, 64_000)
+	b.fitSize("wh.ingest.1.1.acme.fitted", 3, 650, 64_000)
 	assert.False(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 648, repeat: true}))
-	assert.True(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 651, repeat: true}), "a row stored after the fit")
-	assert.True(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 649}), "a row stored for the publish")
+	assert.False(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 649}),
+		"a row the fit found waiting is in the mean already, when its own answer comes after the reading")
+	assert.True(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 652}), "a row stored after the fit, answered late")
+	assert.True(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 653, repeat: true}), "a keyed row stored after the fit")
 
 	// Sequences are a stream's own. A topic fitted on the partition it used
 	// to be in, at a high sequence, is not marked on the one it is in now,
 	// whose sequences start low.
-	b.fitSize("acme.moved", "wh.ingest.1.1.acme.moved", 3, 9_000_000, 64_000)
+	b.fitSize("wh.ingest.1.1.acme.moved", 3, 9_000_000, 64_000)
 	b.seen.Store("P2", uint64(0))
 	assert.True(t, b.counts("P2", "wh.ingest.2.1.acme.moved", stored{seq: 5, repeat: true}))
+	// And it is sized on each from that partition's own rows: the fit on
+	// one does not stand in the way of a fit on the other.
+	assert.True(t, b.unfitted("wh.ingest.2.1.acme.moved", 4))
+	b.fitSize("wh.ingest.2.1.acme.moved", 4, 5, 100)
+	assert.Equal(t, int64(64_000), b.meanSize("wh.ingest.1.1.acme.moved"))
+	assert.Equal(t, int64(100), b.meanSize("wh.ingest.2.1.acme.moved"))
 
 	// The limit of the rule: a keyed row whose lost attempt was overtaken by
 	// a later publish before its retry was answered goes uncounted. An
