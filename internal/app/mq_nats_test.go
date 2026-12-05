@@ -17,6 +17,7 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/mq/natstest"
 	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
+	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
 
 // natsConfig is testConfig on mq.backend: nats against url, connected as the
@@ -96,6 +97,28 @@ func TestNew_NATSChecksGapWindowsAgainstTheHistory(t *testing.T) { //nolint:para
 	_, adopted = a.tenants.Reload("test")
 	require.True(t, adopted)
 	assert.Equal(t, 1, warned(), "a reload checks the new window")
+}
+
+// Under mq.backend: nats each served tenant's mq.max_bytes_gb reaches the
+// broker, which keeps the budget itself on the shared partitions: at boot,
+// and again after a reload changes it.
+func TestNew_NATSHandsOverTenantByteBudgets(t *testing.T) {
+	t.Parallel()
+	srv := natstest.Start(t)
+	cfg := natsConfig(t, srv.URL())
+	cfg.Roles = config.AllRoles()
+	cfg.Coord.Backend = config.CoordNATS
+	rewriteSettings(t, cfg.Settings.Dir, map[string]any{"mq": map[string]any{"max_bytes_gb": 7}})
+	a := newApp(t, cfg, Options{})
+
+	broker, ok := a.MQ().(*mq.ExternalNATS)
+	require.True(t, ok)
+	assert.Equal(t, int64(7)<<30, broker.MaxBytes(tenant.Default), "the budget the broker refuses the tenant's publishes past")
+
+	rewriteSettings(t, cfg.Settings.Dir, map[string]any{"mq": map[string]any{"max_bytes_gb": 3}})
+	_, adopted := a.tenants.Reload("test")
+	require.True(t, adopted)
+	assert.Equal(t, int64(3)<<30, broker.MaxBytes(tenant.Default))
 }
 
 // /readyz consults the external broker in every process that has one, the

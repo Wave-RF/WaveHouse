@@ -19,9 +19,16 @@ import (
 // shared: a partition's max_bytes is every tenant's in it, and the server has
 // no byte limit per subject, only a message count (max_msgs_per_subject),
 // which bounds nothing once rows are wide. So the budget is kept here. Each
-// process that publishes samples what waits on the partitions, a tenant at a
-// time, and refuses the publishes of a tenant over its mq.max_bytes_gb with
-// ErrQueueFull, which is that tenant's 503 and no other's.
+// process that publishes reads what waits on the partitions, a tenant at a
+// time, and refuses with ErrQueueFull, which is that tenant's 503 and no
+// other's, the publishes of:
+//
+//   - a tenant with more than its mq.max_bytes_gb waiting, on all partitions
+//     together;
+//   - a tenant holding more than an even share of a partition that is nearly
+//     full, in that partition. This one needs no budget to be the right size:
+//     a budget larger than a partition would otherwise let its tenant fill
+//     the partition, which refuses every tenant in it.
 //
 // The server reports a stream's bytes, and its messages per subject, not its
 // bytes per subject. A partition's bytes are shared out among its subjects by
@@ -36,10 +43,44 @@ const (
 	budgetSampleEvery = 2 * time.Second
 	// budgetSampleTimeout bounds one reading.
 	budgetSampleTimeout = 5 * time.Second
+	// budgetStaleAfter is how many readings may fail before the last one is
+	// no longer acted on: a tenant is not kept refused, or let through, on
+	// what the partitions held a while ago.
+	budgetStaleAfter = 5
+	// budgetCrowdedPercent is how full a partition is, of its max_bytes,
+	// when it starts refusing the tenants that hold more than an even share
+	// of it. What is left is the other tenants', and covers what is
+	// published between two readings.
+	budgetCrowdedPercent = 80
 	// budgetSizeWeight is the weight, as a divisor, a publish has in a
 	// topic's mean size.
 	budgetSizeWeight = 8
 )
+
+// budgetReading is what waited on the partitions at one time.
+type budgetReading struct {
+	at time.Time
+	// waiting is each tenant's bytes on all partitions together.
+	waiting map[tenant.ID]int64
+	// partitions is each partition's reading, by stream name.
+	partitions map[string]partitionReading
+}
+
+// partitionReading is one partition's bytes, its max_bytes (0 for none), and
+// each tenant's share of the bytes.
+type partitionReading struct {
+	bytes, limit int64
+	tenants      map[tenant.ID]int64
+}
+
+// crowded reports whether id is refused in the partition: the partition is
+// nearly full, and id holds more than an even share of what is in it.
+func (p partitionReading) crowded(id tenant.ID) bool {
+	if p.limit <= 0 || len(p.tenants) == 0 || p.bytes*100 < p.limit*budgetCrowdedPercent {
+		return false
+	}
+	return p.tenants[id] > p.bytes/int64(len(p.tenants))
+}
 
 // tenantBudgets is the external broker's reading of each tenant's waiting
 // bytes, and what it has said of them.
@@ -47,19 +88,20 @@ type tenantBudgets struct {
 	// publishes is set by the first Publish: a process that publishes
 	// nothing reads nothing.
 	publishes atomic.Bool
-	// waiting is the last reading, bytes by tenant, replaced whole.
-	waiting atomic.Pointer[map[tenant.ID]int64]
+	// every is the time between readings.
+	every time.Duration
+	// reading is the last reading, replaced whole.
+	reading atomic.Pointer[budgetReading]
 	// sizes is the mean size of this process's publishes, by topic key.
 	sizes sync.Map // string → *atomic.Int64
 	// streams is the partitions' handles, by stream name. Under mu, as are
-	// over and unfenced.
+	// refused and failing.
 	mu      sync.Mutex
 	streams map[string]jetstream.Stream
-	// over is the tenants last found over budget, for the log.
-	over map[tenant.ID]bool
-	// unfenced is how many tenants' budgets were last found no smaller than
-	// a partition, for the log.
-	unfenced int
+	// refused is why each tenant was last found refused, for the log.
+	refused map[tenant.ID]string
+	// failing is whether the last reading failed, for the log.
+	failing bool
 }
 
 // noteSize counts one publish of size bytes toward key's mean.
@@ -85,17 +127,30 @@ func (b *tenantBudgets) meanSize(key string) int64 {
 	return 0
 }
 
-// overBudget refuses a publish for id while its waiting rows are over its
-// budget, as last read. A tenant with no budget recorded, and any tenant
-// before the first reading, is not refused.
-func (e *ExternalNATS) overBudget(id tenant.ID) error {
-	budget := e.MaxBytes(id)
-	waiting := e.usage.waiting.Load()
-	if budget <= 0 || waiting == nil {
+// current is the reading to act on at now: the last one, unless there is
+// none or it is older than budgetStaleAfter readings.
+func (b *tenantBudgets) current(now time.Time) *budgetReading {
+	r := b.reading.Load()
+	if r == nil || now.Sub(r.at) > budgetStaleAfter*b.every {
 		return nil
 	}
-	if held := (*waiting)[id]; held > budget {
+	return r
+}
+
+// overBudget refuses a publish for id to the partition stream holds, on the
+// current reading: id has more than budget waiting (0 is no budget), or
+// holds more than an even share of a partition that is nearly full. With no
+// current reading nothing is refused.
+func (r *budgetReading) overBudget(id tenant.ID, budget int64, stream string) error {
+	if r == nil {
+		return nil
+	}
+	if held := r.waiting[id]; budget > 0 && held > budget {
 		return fmt.Errorf("%w: tenant %s has about %d bytes waiting to be written, over its mq.max_bytes_gb budget of %d", ErrQueueFull, id, held, budget)
+	}
+	if p := r.partitions[stream]; p.crowded(id) {
+		return fmt.Errorf("%w: partition %s is at %d of its %d bytes, and tenant %s holds about %d of them, more than an even share among its %d tenants",
+			ErrQueueFull, stream, p.bytes, p.limit, id, p.tenants[id], len(p.tenants))
 	}
 	return nil
 }
@@ -106,9 +161,10 @@ func (e *ExternalNATS) overBudget(id tenant.ID) error {
 // to bytes. subjects is messages by subject; size is a subject's mean size,
 // 0 when unknown, and owner its tenant, false for a subject that is no
 // tenant's topic.
-func shareBytes(into map[tenant.ID]int64, bytes, msgs uint64, subjects map[string]uint64, size func(subj string) int64, owner func(subj string) (tenant.ID, bool)) {
+func shareBytes(bytes, msgs uint64, subjects map[string]uint64, size func(subj string) int64, owner func(subj string) (tenant.ID, bool)) map[tenant.ID]int64 {
+	shares := make(map[tenant.ID]int64)
 	if bytes == 0 || msgs == 0 {
-		return
+		return shares
 	}
 	mean := float64(bytes) / float64(msgs)
 	weights := make(map[tenant.ID]float64)
@@ -127,17 +183,18 @@ func shareBytes(into map[tenant.ID]int64, bytes, msgs uint64, subjects map[strin
 		total += w
 	}
 	if total <= 0 {
-		return
+		return shares
 	}
 	for id, w := range weights {
-		into[id] += int64(float64(bytes) * w / total)
+		shares[id] = int64(float64(bytes) * w / total)
 	}
+	return shares
 }
 
 // sampleBudgets reads what waits on every partition and replaces the
-// reading. A partition that cannot be read leaves the last reading as it is:
-// half a reading would let a tenant through, or refuse one, on what the
-// other half held.
+// reading. A partition that cannot be read leaves the last reading as it is,
+// to go stale if the next ones fail too: half a reading would let a tenant
+// through, or refuse one, on what the other half held.
 func (e *ExternalNATS) sampleBudgets() {
 	if !e.usage.publishes.Load() || !e.nc.IsConnected() {
 		return
@@ -147,32 +204,49 @@ func (e *ExternalNATS) sampleBudgets() {
 	b := &e.usage
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	r, err := e.readBudgets(ctx)
+	if e.stopping.Err() != nil {
+		return
+	}
+	if err != nil {
+		if !b.failing {
+			slog.Warn("mq: could not read what waits on the partitions; tenant byte budgets go by the last reading for a few more, then refuse nothing until one succeeds",
+				"component", "nats", "error", err)
+		}
+		b.failing = true
+		return
+	}
+	if b.failing {
+		slog.Info("mq: what waits on the partitions is read again; tenant byte budgets apply", "component", "nats")
+	}
+	b.failing = false
+	b.reading.Store(r)
+	e.reportBudgets(r)
+}
+
+// readBudgets is one reading of every partition. Under usage.mu.
+func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) {
+	b := &e.usage
 	if b.streams == nil {
 		b.streams = make(map[string]jetstream.Stream)
 	}
-	waiting := make(map[tenant.ID]int64)
-	smallest := int64(0)
+	r := &budgetReading{at: time.Now(), waiting: make(map[tenant.ID]int64), partitions: make(map[string]partitionReading)}
 	filter := e.topo.Prefix + ".ingest.>"
 	for _, name := range slices.Compact(slices.Sorted(slices.Values(e.partitions))) {
 		s := b.streams[name]
 		if s == nil {
 			var err error
 			if s, err = e.js.Stream(ctx, name); err != nil {
-				slog.Debug("mq: could not read a partition for the tenant budgets; the last reading stands", "component", "nats", "stream", name, "error", err)
-				return
+				return nil, fmt.Errorf("stream %s: %w", name, e.apiError(err))
 			}
 			b.streams[name] = s
 		}
 		info, err := s.Info(ctx, jetstream.WithSubjectFilter(filter))
 		if err != nil {
 			delete(b.streams, name)
-			slog.Debug("mq: could not read a partition for the tenant budgets; the last reading stands", "component", "nats", "stream", name, "error", err)
-			return
+			return nil, fmt.Errorf("stream %s: %w", name, e.apiError(err))
 		}
-		if limit := info.Config.MaxBytes; limit > 0 && (smallest == 0 || limit < smallest) {
-			smallest = limit
-		}
-		shareBytes(waiting, info.State.Bytes, info.State.Msgs, info.State.Subjects,
+		shares := shareBytes(info.State.Bytes, info.State.Msgs, info.State.Subjects,
 			func(subj string) int64 {
 				key, _ := natsTopicKey(e.topo.Prefix, subj)
 				return b.meanSize(key)
@@ -185,50 +259,41 @@ func (e *ExternalNATS) sampleBudgets() {
 				t := parseTopicKey(key)
 				return t.Tenant, t.Tenant != ""
 			})
+		r.partitions[name] = partitionReading{bytes: int64(info.State.Bytes), limit: info.Config.MaxBytes, tenants: shares} //nolint:gosec // G115: a stream's bytes fit an int64
+		for id, n := range shares {
+			r.waiting[id] += n
+		}
 	}
-	b.waiting.Store(&waiting)
-	e.reportBudgets(waiting, smallest)
+	return r, nil
 }
 
-// reportBudgets logs the tenants that went over their budget or came back
-// under it since the last reading, and how many budgets are no smaller than
-// the smallest partition (smallest, 0 for no limit) when that has changed:
-// such a tenant fills a partition before its budget refuses it. Under
-// usage.mu.
-func (e *ExternalNATS) reportBudgets(waiting map[tenant.ID]int64, smallest int64) {
+// reportBudgets logs the tenants refused since the last reading and the ones
+// no longer refused. Under usage.mu.
+func (e *ExternalNATS) reportBudgets(r *budgetReading) {
 	b := &e.usage
-	over := make(map[tenant.ID]bool)
-	unfenced := 0
-	e.budgets.Range(func(k, v any) bool {
-		id, budget := k.(tenant.ID), v.(int64)
-		if budget <= 0 {
-			return true
-		}
-		if smallest > 0 && budget >= smallest {
-			unfenced++
-		}
-		if waiting[id] > budget {
-			over[id] = true
-		}
-		return true
-	})
-	for _, id := range slices.Sorted(maps.Keys(over)) {
-		if !b.over[id] {
-			slog.Warn("mq: a tenant's waiting rows are over its mq.max_bytes_gb; its ingest is refused until they are under it again",
-				"component", "nats", "tenant", id.String(), "waiting_bytes", waiting[id], "budget_bytes", e.MaxBytes(id))
+	refused := make(map[tenant.ID]string)
+	for id, held := range r.waiting {
+		if budget := e.MaxBytes(id); budget > 0 && held > budget {
+			refused[id] = "over its mq.max_bytes_gb"
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(b.over)) {
-		if !over[id] {
-			slog.Info("mq: a tenant's waiting rows are under its mq.max_bytes_gb again", "component", "nats", "tenant", id.String())
+	for _, name := range slices.Sorted(maps.Keys(r.partitions)) {
+		for id := range r.partitions[name].tenants {
+			if _, over := refused[id]; !over && r.partitions[name].crowded(id) {
+				refused[id] = "over an even share of nearly full partition " + name
+			}
 		}
 	}
-	b.over = over
-	if unfenced != b.unfenced {
-		if unfenced > 0 {
-			slog.Warn("mq: tenants have an mq.max_bytes_gb no smaller than a partition's max_bytes; one of them can fill a partition, and so refuse its other tenants, before its own budget refuses it",
-				"component", "nats", "tenants", unfenced, "smallest_partition_bytes", smallest)
+	for _, id := range slices.Sorted(maps.Keys(refused)) {
+		if b.refused[id] != refused[id] {
+			slog.Warn("mq: a tenant's ingest is refused until its waiting rows are written: it is "+refused[id],
+				"component", "nats", "tenant", id.String(), "waiting_bytes", r.waiting[id], "budget_bytes", e.MaxBytes(id))
 		}
-		b.unfenced = unfenced
 	}
+	for _, id := range slices.Sorted(maps.Keys(b.refused)) {
+		if _, still := refused[id]; !still {
+			slog.Info("mq: a tenant's ingest is no longer refused for its waiting rows", "component", "nats", "tenant", id.String())
+		}
+	}
+	b.refused = refused
 }

@@ -436,6 +436,7 @@ func (e *ExternalNATS) readExtras(ctx context.Context) error {
 func (e *ExternalNATS) watch(recheck, budget time.Duration) {
 	topology := time.NewTicker(recheck)
 	defer topology.Stop()
+	e.usage.every = budget
 	budgets := time.NewTicker(budget)
 	defer budgets.Stop()
 	for {
@@ -570,8 +571,9 @@ func (e *ExternalNATS) track(stop func()) (untrack func()) {
 // by the topology's PublishTimeout per attempt. A publish that gets no answer
 // is sent again up to twice with the same Nats-Msg-Id — the caller's
 // WithIdempotencyKey when given — which the partition's duplicate window
-// stores once. A tenant over its byte budget (SetMaxBytes), a partition at
-// max_bytes, or a topic at its max_msgs_per_subject, is ErrQueueFull; no answer, a lost connection, or a
+// stores once. A tenant over its byte budget (SetMaxBytes) or over an even
+// share of a nearly full partition (budget.go), a partition at max_bytes, or
+// a topic at its max_msgs_per_subject, is ErrQueueFull; no answer, a lost connection, or a
 // partition stream that is gone is ErrUnavailable. It never creates anything.
 func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, opts ...PublishOpt) error {
 	subj, p, err := natsIngestSubject(e.topo.Prefix, e.topo.Partitions, e.topo.Shards, topic)
@@ -582,7 +584,7 @@ func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, op
 	if key, ok := natsTopicKey(e.topo.Prefix, subj); ok {
 		e.usage.noteSize(key, len(data))
 	}
-	if err := e.overBudget(topic.Tenant); err != nil {
+	if err := e.usage.current(time.Now()).overBudget(topic.Tenant, e.MaxBytes(topic.Tenant), e.partitions[p]); err != nil {
 		// Counted and traced as the publish it refused.
 		_, end := beginPublish(ctx, publishKindIngest)
 		end(0, err)

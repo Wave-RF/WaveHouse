@@ -78,6 +78,46 @@ func TestExternalNATS_ATenantOverItsByteBudgetIsRefusedAlone(t *testing.T) {
 		10*time.Second, 50*time.Millisecond, "under its budget again, acme publishes")
 }
 
+// A tenant whose budget is larger than its partition is fenced all the same:
+// once the partition is nearly full, the tenant holding more than an even
+// share of it is refused there, and its neighbour keeps publishing into what
+// is left.
+func TestExternalNATS_ANearlyFullPartitionRefusesItsLargestTenant(t *testing.T) {
+	t.Parallel()
+	f := newNATSFixture(t)
+	tp := shippedTopology(t)
+	wide := Topic{Tenant: "acme", Table: "wide"}
+	p := mustPartition(wide)
+	tp.stream(t, shippedPartition(p)).MaxBytes = 1 << 20
+	f.apply(t, tp)
+	e := f.broker(t, func(c *NATSConfig) { c.budgetEvery = 50 * time.Millisecond })
+	narrow := samePartition(t, "globex", p)
+	// The seed's budget: fifty thousand times the partition.
+	require.NoError(t, e.SetMaxBytes(t.Context(), "acme", 50<<30))
+	require.NoError(t, e.SetMaxBytes(t.Context(), "globex", 50<<30))
+
+	require.NoError(t, e.Publish(t.Context(), narrow, []byte(`{"id":1}`)))
+	row := bytes.Repeat([]byte("x"), 32<<10)
+	refused := false
+	for range 60 {
+		err := e.Publish(t.Context(), wide, row)
+		if err != nil {
+			require.ErrorIs(t, err, ErrQueueFull)
+			require.ErrorContains(t, err, "even share", "refused by WaveHouse, with room left, not by a full partition")
+			refused = true
+			break
+		}
+		time.Sleep(60 * time.Millisecond) // a reading between publishes
+	}
+	require.True(t, refused, "acme is refused before it fills the partition")
+	for range 20 {
+		require.NoError(t, e.Publish(t.Context(), narrow, []byte(`{"id":2}`)), "its neighbour is not")
+	}
+	// Its tables in the other partitions are not refused either.
+	other := samePartition(t, "acme", (p+1)%4)
+	require.NoError(t, e.Publish(t.Context(), other, []byte("x")))
+}
+
 // A process that publishes nothing reads nothing, and a tenant with no budget
 // recorded is never refused by one.
 func TestExternalNATS_NoBudgetNoRefusal(t *testing.T) {
@@ -85,7 +125,7 @@ func TestExternalNATS_NoBudgetNoRefusal(t *testing.T) {
 	f := shippedFixture(t)
 	e := f.broker(t, func(c *NATSConfig) { c.budgetEvery = 20 * time.Millisecond })
 	time.Sleep(100 * time.Millisecond)
-	assert.Nil(t, e.usage.waiting.Load(), "nothing is read before the first publish")
+	assert.Nil(t, e.usage.reading.Load(), "nothing is read before the first publish")
 
 	topic := Topic{Tenant: "acme", Table: "free"}
 	row := bytes.Repeat([]byte("x"), 32<<10)
@@ -93,8 +133,8 @@ func TestExternalNATS_NoBudgetNoRefusal(t *testing.T) {
 		require.NoError(t, e.Publish(t.Context(), topic, row))
 	}
 	require.Eventually(t, func() bool {
-		w := e.usage.waiting.Load()
-		return w != nil && (*w)["acme"] >= 8*32<<10
+		r := e.usage.reading.Load()
+		return r != nil && r.waiting["acme"] >= 8*32<<10
 	}, 5*time.Second, 20*time.Millisecond, "what waits is read once the process publishes")
 	require.NoError(t, e.Publish(t.Context(), topic, row), "no budget, no refusal")
 }

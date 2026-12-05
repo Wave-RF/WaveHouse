@@ -337,9 +337,10 @@ type StreamConfig struct {
 type MQConfig struct {
 	// MaxBytesGB caps the tenant's ingest queue on the embedded queue, the
 	// rows not yet written (its dead-letter queue and its replay history get
-	// a tenth of it each, on top). Under mq.backend: nats it is recorded and
-	// enforces nothing: the streams' limits are the operator's, and a reload
-	// changes none. Must be >= 1. A reload updates the live queues in place:
+	// a tenth of it each, on top). Under mq.backend: nats it is what the tenant
+	// may have waiting on the shared partitions before its publishes are
+	// refused: the streams' limits are the operator's, and a reload changes
+	// none. Must be >= 1. A reload updates the live queues in place:
 	// growing takes effect immediately; shrinking below what is currently
 	// queued makes the ingest queue refuse new publishes (DiscardNew → 503
 	// backpressure) until the worker has written it back under the limit —
