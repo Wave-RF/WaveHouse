@@ -252,7 +252,10 @@ func TestExternalNATS_ARetriedDuplicateIsCountedOnce(t *testing.T) {
 // counted: repeats of their keys, sent with small bodies, are answered as
 // duplicates and add no sample, so the wide backlog stays charged as wide.
 // The backlog is stored after the process's first reading of the partition,
-// so it is the fit, not that first reading, that has to count the rows.
+// so that reading's floor is not what keeps them out. This is the property
+// end to end; the mark a fit raises is pinned by
+// TestTenantBudgets_CountsEachRowOnce, since here the fitted sequence and the
+// stored row's size would each keep the mean where it is without it.
 func TestExternalNATS_RepeatsOfAFittedBacklogAddNoSample(t *testing.T) {
 	t.Parallel()
 	f := shippedFixture(t)

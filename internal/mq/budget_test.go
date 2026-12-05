@@ -283,24 +283,56 @@ func TestTenantBudgets_ReleasesMarksPastTheDuplicateWindow(t *testing.T) {
 	assert.False(t, held("idle"))
 	assert.True(t, held("waiting"), "rows still wait on it")
 
-	// A publish that raises a mark as a reading drops it: the sequence is
-	// not lost with the dropped mark. markOn reports the mark it raised is
-	// no longer the subject's, and mark puts the sequence on the new one.
-	b.mark("raced", 5)
-	v, _ := b.counted.Load("raced")
-	old := v.(*countMark)
-	b.releaseMarks(map[string]uint64{}, 0, now.Add(time.Hour))
-	raised, current := b.markOn("raced", old, 9)
+	// A publish and a release of the same mark: whichever touches it first
+	// wins, and the sequence is never lost with a dropped mark.
+	//
+	// The publish first: a release that read the mark's older time cannot
+	// claim it any more.
+	touched := &countMark{}
+	touched.at.Store(now.Add(-time.Hour).UnixNano())
+	raised, live := touched.raise(9, now)
 	assert.True(t, raised)
-	assert.False(t, current, "the mark was dropped under it")
-	b.counted.Store("raced", old) // as loaded just before the drop
+	assert.True(t, live)
+	assert.False(t, touched.release(2*time.Minute, now.Add(time.Minute)), "asked after a minute ago")
+	assert.Equal(t, uint64(9), touched.seq.Load())
+
+	// The release first: nothing is raised on the released mark, and mark
+	// puts the sequence on the subject's next one.
+	released := &countMark{}
+	released.seq.Store(5)
+	released.at.Store(now.Add(-time.Hour).UnixNano())
+	require.True(t, released.release(2*time.Minute, now))
+	raised, live = released.raise(9, now)
+	assert.False(t, raised)
+	assert.False(t, live)
+	assert.Equal(t, uint64(5), released.seq.Load(), "left as it was")
+	b.counted.Store("raced", released) // still in the map: the release has not deleted it yet
+	assert.True(t, b.mark("raced", 9))
+	v, ok := b.counted.Load("raced")
+	require.True(t, ok)
+	assert.NotSame(t, released, v.(*countMark))
+	assert.Equal(t, uint64(9), v.(*countMark).seq.Load())
+	assert.False(t, b.mark("raced", 9), "and a repeat of the row finds it counted")
+
+	// Both at once, for the race detector: a sequence marked is on the
+	// subject's mark afterwards, whatever the releases did meanwhile.
 	var wg sync.WaitGroup
-	wg.Go(func() { b.releaseMarks(map[string]uint64{}, 0, now.Add(time.Hour)) })
-	assert.True(t, b.mark("raced", 12))
-	wg.Wait()
-	if v, ok := b.counted.Load("raced"); ok {
-		assert.Equal(t, uint64(12), v.(*countMark).seq.Load(), "whichever mark is the subject's holds the sequence")
+	stop := make(chan struct{})
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				b.releaseMarks(map[string]uint64{}, 0, time.Now().Add(time.Hour))
+			}
+		}
+	})
+	for seq := uint64(1); seq <= 2000; seq++ {
+		b.mark("busy", seq)
 	}
+	close(stop)
+	wg.Wait()
 }
 
 // A tenant is refused past its budget wherever it publishes, and past its share

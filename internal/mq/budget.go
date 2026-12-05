@@ -197,48 +197,66 @@ func (b *tenantBudgets) counts(stream, subj string, at stored) bool {
 // mark raises subj's highest counted sequence to seq, reporting whether seq
 // was past it.
 func (b *tenantBudgets) mark(subj string, seq uint64) bool {
-	past := false
-	for first := true; ; first = false {
+	for {
 		v, ok := b.counted.Load(subj)
 		if !ok {
 			v, _ = b.counted.LoadOrStore(subj, &countMark{})
 		}
-		raised, current := b.markOn(subj, v.(*countMark), seq)
-		if first {
-			past = raised
+		m := v.(*countMark)
+		if raised, live := m.raise(seq, time.Now()); live {
+			return raised
 		}
-		if current {
-			return past
-		}
-		// releaseMarks dropped the mark while it was raised: the sequence
-		// goes on the subject's new mark too, or a repeat of the row would
-		// find none and be counted again.
+		// releaseMarks has released this mark: the sequence goes on the
+		// subject's next one, or a repeat of the row would find no mark
+		// and be counted again.
+		b.counted.CompareAndDelete(subj, m)
 	}
-}
-
-// markOn raises m, which was subj's mark when it was loaded, to seq. raised is
-// whether seq was past it, and current whether m is still subj's mark.
-func (b *tenantBudgets) markOn(subj string, m *countMark, seq uint64) (raised, current bool) {
-	m.at.Store(time.Now().UnixNano())
-	for {
-		seen := m.seq.Load()
-		if seq <= seen {
-			break
-		}
-		if m.seq.CompareAndSwap(seen, seq) {
-			raised = true
-			break
-		}
-	}
-	cur, ok := b.counted.Load(subj)
-	return raised, ok && cur == m
 }
 
 // countMark is a subject's highest counted sequence, and when it was last
-// asked after.
+// asked after, in Unix nanoseconds, or markReleased once releaseMarks has
+// claimed it.
 type countMark struct {
 	seq atomic.Uint64
 	at  atomic.Int64
+}
+
+// markReleased is a mark's at once it has been released: nothing is raised
+// on it from then on.
+const markReleased = -1
+
+// raise raises the mark to seq, as asked after at now. raised is whether seq
+// was past it. live is false for a mark that has been released, which is left
+// as it is. Touching at first, by a swap a release also has to win, is what
+// keeps the two apart: once a raise has touched the mark, a release that read
+// the older time cannot claim it, and once a release has claimed it, no
+// raise lands on it.
+func (m *countMark) raise(seq uint64, now time.Time) (raised, live bool) {
+	for {
+		at := m.at.Load()
+		if at == markReleased {
+			return false, false
+		}
+		if m.at.CompareAndSwap(at, now.UnixNano()) {
+			break
+		}
+	}
+	for {
+		seen := m.seq.Load()
+		if seq <= seen {
+			return false, true
+		}
+		if m.seq.CompareAndSwap(seen, seq) {
+			return true, true
+		}
+	}
+}
+
+// release claims the mark for dropping if it was last asked after more than
+// window before now, reporting whether it did.
+func (m *countMark) release(window time.Duration, now time.Time) bool {
+	at := m.at.Load()
+	return at != markReleased && now.Sub(time.Unix(0, at)) > window && m.at.CompareAndSwap(at, markReleased)
 }
 
 // releaseMarks drops the mark of every subject that has nothing waiting and
@@ -248,7 +266,7 @@ type countMark struct {
 // dropped sooner would let such a repeat be counted a second time.
 func (b *tenantBudgets) releaseMarks(waiting map[string]uint64, window time.Duration, now time.Time) {
 	b.counted.Range(func(k, v any) bool {
-		if m := v.(*countMark); waiting[k.(string)] == 0 && now.Sub(time.Unix(0, m.at.Load())) > window {
+		if m := v.(*countMark); waiting[k.(string)] == 0 && m.release(window, now) {
 			b.counted.CompareAndDelete(k, m)
 		}
 		return true
