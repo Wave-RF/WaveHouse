@@ -88,9 +88,9 @@ func TestExternalNATS_ATenantOverItsByteBudgetIsRefusedAlone(t *testing.T) {
 }
 
 // A tenant whose budget is larger than its partition is fenced all the same:
-// once the partition is nearly full, the tenant holding more than an even
-// share of it is refused there, alone in it though it is, and its neighbour
-// keeps publishing into what is left.
+// once the partition is nearly full, the tenant holding more than its share
+// of it is refused there (alone in it, it holds everything in it), and its
+// neighbour keeps publishing into what is left.
 func TestExternalNATS_ANearlyFullPartitionRefusesItsLargestTenant(t *testing.T) {
 	t.Parallel()
 	f := newNATSFixture(t)

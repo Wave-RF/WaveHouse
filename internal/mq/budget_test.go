@@ -139,8 +139,8 @@ func TestTenantBudgets_AnEmptiedTopicStartsAfresh(t *testing.T) {
 	assert.Equal(t, int64(100), b.meanSize("acme.new"))
 }
 
-// A tenant is refused past its budget wherever it publishes, and past an even
-// share of a nearly full partition in that partition only, whatever its
+// A tenant is refused past its budget wherever it publishes, and past its share
+// of a nearly full partition in that partition only, whatever its
 // budget. Its neighbours, and a partition with room, are not.
 func TestBudgetReading_OverBudget(t *testing.T) {
 	t.Parallel()
