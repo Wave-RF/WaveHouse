@@ -475,12 +475,14 @@ func TestRoles_SeparateProcesses(t *testing.T) {
 	// Killed without releasing or resigning, C's shards go to B and F once
 	// its membership lease has gone unrenewed, and a batch published across
 	// the handover is written exactly once.
-	// Every row written is acked first. A row C wrote and had not yet acked
-	// when it died is redelivered at the takeover and written again, which
-	// is at-least-once delivery after a crash and not what this asserts.
-	require.Eventually(t, func() bool {
-		return metricSum(t, ingestB, `wavehouse_ingest_shard_ack_pending`)+metricSum(t, ingestC, `wavehouse_ingest_shard_ack_pending`)+metricSum(t, ingestF, `wavehouse_ingest_shard_ack_pending`) == 0
-	}, 30*time.Second, 200*time.Millisecond, "rows written and never acked")
+	// C settles every row it holds first. A row it wrote and had not yet
+	// acked when it died is redelivered at the takeover and written again,
+	// which is at-least-once delivery after a crash and not what this
+	// asserts. wavehouse_ingest_rows_held is the process's own live count of
+	// rows delivered to it and not yet settled.
+	require.Eventually(t, func() bool { return metricSum(t, ingestC, `wavehouse_ingest_rows_held`) == 0 },
+		30*time.Second, 100*time.Millisecond, "C still holds rows it has not settled")
+	time.Sleep(500 * time.Millisecond) // the acks it has just sent land
 	ingestC.kill(t)
 	killed := time.Now()
 	require.Eventually(t, func() bool { return shardsSplit(t, ingestB, ingestF) }, membershipLease+30*time.Second, 250*time.Millisecond,
