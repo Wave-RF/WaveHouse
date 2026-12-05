@@ -568,7 +568,8 @@ func (e *ExternalNATS) track(stop func()) (untrack func()) {
 }
 
 // Publish stores data on topic's subject in its table's partition and shard, bounded
-// by the topology's PublishTimeout per attempt. A publish that gets no answer
+// by the topology's PublishTimeout per attempt, and by one more for the read
+// of the stored row that follows a counted repeat (budget.go). A publish that gets no answer
 // is sent again up to twice with the same Nats-Msg-Id — the caller's
 // WithIdempotencyKey when given — which the partition's duplicate window
 // stores once. A tenant over its byte budget (SetMaxBytes) or over its
@@ -602,7 +603,7 @@ func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, op
 		// The row the stream holds under the key, not this publish's
 		// body, which need not be the same: read where the answer says
 		// it is, and counted only if it is there, on this subject.
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.topo.PublishTimeout)
+		rctx, cancel := context.WithTimeout(ctx, e.topo.PublishTimeout)
 		stored, on, ok := e.storedPayload(rctx, e.partitions[p], msgGet{Seq: at.seq})
 		cancel()
 		if !ok || on != subj {
@@ -610,7 +611,7 @@ func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, op
 		}
 		size = stored
 	}
-	e.usage.noteSize(subj, messageSize(subj, size))
+	e.usage.noteSize(subj, at.seq, messageSize(subj, size))
 	return nil
 }
 

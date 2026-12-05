@@ -72,11 +72,11 @@ func TestTenantBudgets_MeanSize(t *testing.T) {
 	var b tenantBudgets
 	assert.Zero(t, b.meanSize("acme.t"))
 	for range 100 {
-		b.noteSize("acme.t", 64_000)
+		b.noteSize("acme.t", 0, 64_000)
 	}
 	assert.Equal(t, int64(64_000), b.meanSize("acme.t"))
 	for range 25 {
-		b.noteSize("acme.t", 100)
+		b.noteSize("acme.t", 0, 100)
 	}
 	assert.Equal(t, int64((100*64_000+25*100)/125), b.meanSize("acme.t"), "what the 125 rows hold together, over 125")
 	assert.Zero(t, b.meanSize("acme.other"))
@@ -90,12 +90,12 @@ func TestTenantBudgets_ABusyTopicsMeanFollowsWhatWaits(t *testing.T) {
 	t.Parallel()
 	var b tenantBudgets
 	for range 100_000 {
-		b.noteSize("acme.t", 200)
+		b.noteSize("acme.t", 0, 200)
 	}
 	began := time.Now()
 	b.trimSizes(map[string]uint64{"acme.t": 10}, began) // ten of them wait: the rest are written
 	for range 90 {
-		b.noteSize("acme.t", 1<<20)
+		b.noteSize("acme.t", 0, 1<<20)
 	}
 	b.trimSizes(map[string]uint64{"acme.t": 100}, began)
 	assert.InDelta(t, float64(90<<20+10*200)/100, float64(b.meanSize("acme.t")), 1, "the hundred rows that wait")
@@ -123,7 +123,7 @@ func TestTenantBudgets_SamplesStandForTheBacklog(t *testing.T) {
 	assert.False(t, b.unfitted("acme.t", 500), "fitted once")
 	b.fitSize("acme.t", 500, 0, 7)
 	assert.Equal(t, int64(64_000), b.meanSize("acme.t"))
-	b.noteSize("acme.t", 100)
+	b.noteSize("acme.t", 0, 100)
 	assert.Equal(t, int64((99*64_000+100)/100), b.meanSize("acme.t"), "a wide backlog is still charged as wide after one small row")
 }
 
@@ -134,7 +134,7 @@ func TestTenantBudgets_SamplesStandForTheBacklog(t *testing.T) {
 func TestTenantBudgets_AFewStoredRowsDoNotStandForABacklog(t *testing.T) {
 	t.Parallel()
 	var b tenantBudgets
-	b.noteSize("acme.t", 100)
+	b.noteSize("acme.t", 0, 100)
 	require.True(t, b.unfitted("acme.t", 11), "one row known of the eleven that wait")
 	b.fitSize("acme.t", 11, 0, 64_000, 64_000)
 	assert.Equal(t, int64((100+10*64_000)/11), b.meanSize("acme.t"))
@@ -143,7 +143,7 @@ func TestTenantBudgets_AFewStoredRowsDoNotStandForABacklog(t *testing.T) {
 	// A mean that already counts all that waits is not sampled.
 	var all tenantBudgets
 	for range 5 {
-		all.noteSize("acme.t", 200)
+		all.noteSize("acme.t", 0, 200)
 	}
 	assert.False(t, all.unfitted("acme.t", 5))
 	assert.True(t, all.unfitted("acme.t", 6))
@@ -154,11 +154,11 @@ func TestTenantBudgets_AFewStoredRowsDoNotStandForABacklog(t *testing.T) {
 func TestTenantBudgets_AnEmptiedTopicStartsAfresh(t *testing.T) {
 	t.Parallel()
 	var b tenantBudgets
-	b.noteSize("acme.drained", 64_000)
-	b.noteSize("acme.waiting", 64_000)
+	b.noteSize("acme.drained", 0, 64_000)
+	b.noteSize("acme.waiting", 0, 64_000)
 	began := time.Now().Add(time.Millisecond)
 	time.Sleep(2 * time.Millisecond)
-	b.noteSize("acme.new", 100) // stored while the reading ran
+	b.noteSize("acme.new", 0, 100) // stored while the reading ran
 	b.trimSizes(map[string]uint64{"acme.waiting": 1}, began)
 	assert.Zero(t, b.meanSize("acme.drained"))
 	assert.Equal(t, int64(64_000), b.meanSize("acme.waiting"))
@@ -170,7 +170,7 @@ func TestTenantBudgets_AnEmptiedTopicStartsAfresh(t *testing.T) {
 func TestTenantBudgets_ARowStoredAsItsMeanIsDroppedIsKept(t *testing.T) {
 	t.Parallel()
 	var b tenantBudgets
-	b.noteSize("acme.t", 64_000)
+	b.noteSize("acme.t", 0, 64_000)
 	v, _ := b.sizes.Load("acme.t")
 	old := v.(*sizeMean)
 	b.trimSizes(map[string]uint64{}, time.Now().Add(time.Second)) // nothing waits: the mean is retired and dropped
@@ -181,7 +181,7 @@ func TestTenantBudgets_ARowStoredAsItsMeanIsDroppedIsKept(t *testing.T) {
 	// row is not added to it, to be lost with it, but starts a new mean.
 	b.sizes.Store("acme.t", old)
 	assert.Zero(t, b.meanSize("acme.t"), "a retired mean is no mean")
-	b.noteSize("acme.t", 100)
+	b.noteSize("acme.t", 0, 100)
 	assert.Equal(t, int64(100), b.meanSize("acme.t"))
 	old.mu.Lock()
 	assert.Equal(t, int64(1), old.n, "the retired mean took nothing more")
@@ -203,7 +203,7 @@ func TestTenantBudgets_ARowStoredAsItsMeanIsDroppedIsKept(t *testing.T) {
 		}
 	})
 	for range 2000 {
-		b.noteSize("acme.busy", 7)
+		b.noteSize("acme.busy", 0, 7)
 	}
 	close(stop)
 	wg.Wait()
@@ -237,9 +237,12 @@ func TestTenantBudgets_CountsEachRowOnce(t *testing.T) {
 	// the stream's last sequence then: a repeat of one is counted already.
 	b.fitSize("wh.ingest.1.1.acme.fitted", 3, 650, 64_000)
 	assert.False(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 648, repeat: true}))
-	assert.False(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 649}),
-		"a row the fit found waiting is in the mean already, when its own answer comes after the reading")
-	assert.True(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 652}), "a row stored after the fit, answered late")
+	// A row the fit found waiting is in the mean already, when its size is
+	// noted after the reading; one stored after the fit is added.
+	b.noteSize("wh.ingest.1.1.acme.fitted", 649, 100)
+	assert.Equal(t, int64(64_000), b.meanSize("wh.ingest.1.1.acme.fitted"))
+	b.noteSize("wh.ingest.1.1.acme.fitted", 652, 100)
+	assert.Equal(t, int64((3*64_000+100)/4), b.meanSize("wh.ingest.1.1.acme.fitted"))
 	assert.True(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 653, repeat: true}), "a keyed row stored after the fit")
 
 	// Sequences are a stream's own. A topic fitted on the partition it used
@@ -262,6 +265,23 @@ func TestTenantBudgets_CountsEachRowOnce(t *testing.T) {
 	assert.True(t, b.counts(stream, subj, stored{seq: 21}), "the publish that overtook")
 	assert.False(t, b.counts(stream, subj, stored{seq: 20, repeat: true}), "a keyed row overtaken goes without its sample")
 	assert.True(t, b.counts(stream, subj, stored{seq: 19}), "an unkeyed row overtaken is still counted")
+}
+
+// A subject's mark is kept while a repeat of one of its rows can still be
+// answered as a duplicate, and dropped after: rows waiting, or a publish
+// inside the streams' duplicate window, keep it.
+func TestTenantBudgets_ReleasesMarksPastTheDuplicateWindow(t *testing.T) {
+	t.Parallel()
+	var b tenantBudgets
+	b.mark("idle", 5)
+	b.mark("waiting", 5)
+	now := time.Now()
+	held := func(subj string) bool { _, ok := b.counted.Load(subj); return ok }
+	b.releaseMarks(map[string]uint64{"waiting": 1}, 2*time.Minute, now.Add(time.Minute))
+	assert.True(t, held("idle"), "inside the window")
+	b.releaseMarks(map[string]uint64{"waiting": 1}, 2*time.Minute, now.Add(3*time.Minute))
+	assert.False(t, held("idle"))
+	assert.True(t, held("waiting"), "rows still wait on it")
 }
 
 // A tenant is refused past its budget wherever it publishes, and past its share

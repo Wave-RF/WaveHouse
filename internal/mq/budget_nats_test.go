@@ -276,7 +276,9 @@ func TestExternalNATS_RepeatsOfAFittedBacklogAddNoSample(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return fresh.usage.meanSize(subj) > 64<<10 }, 5*time.Second, 20*time.Millisecond, "the backlog is fitted")
 	mean := fresh.usage.meanSize(subj)
-	require.Greater(t, fresh.usage.fittedTo(subj), base.(uint64), "the rows are past what the first reading saw")
+	last, err := f.admin.Stream(t.Context(), stream)
+	require.NoError(t, err)
+	require.Greater(t, last.CachedInfo().State.LastSeq, base.(uint64), "the rows are past what the first reading saw")
 
 	// The older keys again, oldest first, with small bodies.
 	for _, k := range keys {

@@ -120,7 +120,7 @@ type tenantBudgets struct {
 	sizes sync.Map // string → *sizeMean
 	// counted is the highest stream sequence of a row taken as counted in
 	// its topic's mean, by subject (counts).
-	counted sync.Map // string → *atomic.Uint64
+	counted sync.Map // string → *countMark
 	// seen is each partition's last sequence at this process's first
 	// reading of it, by stream name (counts).
 	seen sync.Map // string → uint64
@@ -184,11 +184,8 @@ type sizeMean struct {
 // be counted for the one row, when the repeat is answered first.
 func (b *tenantBudgets) counts(stream, subj string, at stored) bool {
 	if !at.repeat {
-		// Counted, unless a fit already stands for it: a reading that
-		// came between the stream storing the row and this answer found
-		// it waiting, and weighed it with the rest.
 		b.mark(subj, at.seq)
-		return at.seq > b.fittedTo(subj)
+		return true
 	}
 	base, ok := b.seen.Load(stream)
 	if !ok || at.seq <= base.(uint64) {
@@ -202,23 +199,56 @@ func (b *tenantBudgets) counts(stream, subj string, at stored) bool {
 func (b *tenantBudgets) mark(subj string, seq uint64) bool {
 	v, ok := b.counted.Load(subj)
 	if !ok {
-		v, _ = b.counted.LoadOrStore(subj, &atomic.Uint64{})
+		v, _ = b.counted.LoadOrStore(subj, &countMark{})
 	}
-	high := v.(*atomic.Uint64)
+	m := v.(*countMark)
+	m.at.Store(time.Now().UnixNano())
 	for {
-		seen := high.Load()
+		seen := m.seq.Load()
 		if seq <= seen {
 			return false
 		}
-		if high.CompareAndSwap(seen, seq) {
+		if m.seq.CompareAndSwap(seen, seq) {
 			return true
 		}
 	}
 }
 
+// countMark is a subject's highest counted sequence, and when it was last
+// asked after.
+type countMark struct {
+	seq atomic.Uint64
+	at  atomic.Int64
+}
+
+// releaseMarks drops the mark of every subject that has nothing waiting and
+// has not been published to for window, the longest the streams remember a
+// message id: a repeat of one of its rows can no longer be answered as a
+// duplicate, so there is nothing left for the mark to tell apart. A mark
+// dropped sooner would let such a repeat be counted a second time.
+func (b *tenantBudgets) releaseMarks(waiting map[string]uint64, window time.Duration, now time.Time) {
+	b.counted.Range(func(k, v any) bool {
+		if m := v.(*countMark); waiting[k.(string)] == 0 && now.Sub(time.Unix(0, m.at.Load())) > window {
+			b.counted.CompareAndDelete(k, m)
+		}
+		return true
+	})
+}
+
 // noteSize counts one stored message of size bytes toward subj's mean.
-func (b *tenantBudgets) noteSize(subj string, size int64) {
-	b.live(subj, func(m *sizeMean) { m.sum, m.n, m.at = m.sum+size, m.n+1, time.Now() })
+//
+// seq is the row's stream sequence. A row at or under the sequence a fit
+// stood for is in the mean already and adds nothing: a reading that came
+// between the stream storing the row and its size being noted found it
+// waiting, and weighed it with the rest. The fit sets that sequence under
+// the lock this takes, so the two cannot both count the row.
+func (b *tenantBudgets) noteSize(subj string, seq uint64, size int64) {
+	b.live(subj, func(m *sizeMean) {
+		if m.fitSeq != 0 && seq <= m.fitSeq {
+			return
+		}
+		m.sum, m.n, m.at = m.sum+size, m.n+1, time.Now()
+	})
 }
 
 // live runs change on a subject's mean, under its lock, making one if it has none.
@@ -287,22 +317,6 @@ func (b *tenantBudgets) fitSize(subj string, waiting, last uint64, samples ...in
 		}
 		m.fitted = true
 	})
-}
-
-// fittedTo is the stream sequence up to which a fit stands for subj's rows,
-// 0 when its mean was not fitted.
-func (b *tenantBudgets) fittedTo(subj string) uint64 {
-	v, ok := b.sizes.Load(subj)
-	if !ok {
-		return 0
-	}
-	m := v.(*sizeMean)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.retired {
-		return 0
-	}
-	return m.fitSeq
 }
 
 // meanSize is the mean size of a subject's messages, 0 when none is known.
@@ -473,6 +487,8 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 	}
 	r := &budgetReading{at: time.Now(), waiting: make(map[tenant.ID]int64), partitions: make(map[string]partitionReading)}
 	waiting := make(map[string]uint64)
+	// window is the longest any partition remembers a message id.
+	var window time.Duration
 	filter := e.topo.Prefix + ".ingest.>"
 	for _, name := range slices.Compact(slices.Sorted(slices.Values(e.partitions))) {
 		s := b.streams[name]
@@ -489,6 +505,7 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 			return nil, fmt.Errorf("stream %s: %w", name, e.apiError(err))
 		}
 		maps.Copy(waiting, info.State.Subjects)
+		window = max(window, info.Config.Duplicates)
 		b.seen.LoadOrStore(name, info.State.LastSeq)
 		e.learnSizes(ctx, name, info.State.LastSeq, info.State.Subjects)
 		shares := shareBytes(info.State.Bytes, info.State.Msgs, info.State.Subjects,
@@ -507,6 +524,7 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 		}
 	}
 	b.trimSizes(waiting, r.at)
+	b.releaseMarks(waiting, window, r.at)
 	return r, nil
 }
 
