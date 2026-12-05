@@ -159,10 +159,12 @@ type sizeMean struct {
 // or under that sequence is taken for a row counted already, however often
 // its key is sent again.
 //
-// That last is not exact. A keyed row whose first answer was lost, and that a
-// later publish to the topic overtook before its retry was answered, sits
-// under the mark uncounted, and goes without its sample. The error is always
-// a sample missing, never one too many, and leaves the mean where it was.
+// That last is not exact, either way, by one sample a time. A keyed row
+// whose first answer was lost, and that a later publish to the topic
+// overtook before its retry was answered, sits under the mark uncounted,
+// and goes without its sample. And two publishes of one key in flight at
+// once, which the ingest path's dedupe claim keeps apart, can both be
+// counted for the one row, when the repeat is answered first.
 func (b *tenantBudgets) counts(key string, at stored) bool {
 	v, ok := b.counted.Load(key)
 	if !ok {

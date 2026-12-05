@@ -229,7 +229,7 @@ func TestTenantBudgets_CountsEachRowOnce(t *testing.T) {
 	// unkeyed one in the same place is known to be the publish's own (no
 	// repeat), and is counted.
 	assert.True(t, b.counts("acme.t", stored{seq: 21}), "the publish that overtook")
-	assert.False(t, b.counts("acme.t", stored{seq: 20, repeat: true}), "a keyed row overtaken: a sample missing, never one too many")
+	assert.False(t, b.counts("acme.t", stored{seq: 20, repeat: true}), "a keyed row overtaken goes without its sample")
 	assert.True(t, b.counts("acme.t", stored{seq: 19}), "an unkeyed row overtaken is still counted")
 }
 
