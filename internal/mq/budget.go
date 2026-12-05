@@ -138,6 +138,9 @@ type sizeMean struct {
 	sum, n int64
 	// at is when it was last added to.
 	at time.Time
+	// fitted is whether samples of the server's messages were mixed in
+	// for the waiting rows the mean did not count (fitSize).
+	fitted bool
 }
 
 // noteSize counts one stored message of size bytes toward key's mean.
@@ -152,10 +155,27 @@ func (b *tenantBudgets) noteSize(key string, size int64) {
 	m.sum, m.n, m.at = m.sum+size, m.n+1, time.Now()
 }
 
-// seedSize gives key, with waiting messages on the server, a mean from
-// samples of them, unless it has one: the samples stand for all that waits,
-// so the rows this process then stores move the mean by their part of it.
-func (b *tenantBudgets) seedSize(key string, waiting uint64, samples ...int64) {
+// unfitted reports whether key's mean stands for fewer rows than the waiting
+// ones the server has for it, and has not been fitted to them yet: this
+// process has stored none of the topic's rows, or only some, beside a
+// backlog that others stored or that it stored before it restarted.
+func (b *tenantBudgets) unfitted(key string, waiting uint64) bool {
+	v, ok := b.sizes.Load(key)
+	if !ok {
+		return waiting > 0
+	}
+	m := v.(*sizeMean)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.fitted && m.n < int64(waiting) //nolint:gosec // G115: a subject's messages fit an int64
+}
+
+// fitSize fits key's mean to the waiting messages the server has for it,
+// once: samples of them stand for every waiting row the mean does not
+// already count, so the rows this process stores from here on move the mean
+// by their part of the backlog, and a few small rows stored first do not
+// stand for a wide backlog behind them.
+func (b *tenantBudgets) fitSize(key string, waiting uint64, samples ...int64) {
 	if len(samples) == 0 || waiting == 0 {
 		return
 	}
@@ -163,8 +183,14 @@ func (b *tenantBudgets) seedSize(key string, waiting uint64, samples ...int64) {
 	for _, size := range samples {
 		sum += size
 	}
-	n := int64(waiting) //nolint:gosec // G115: a subject's messages fit an int64
-	b.sizes.LoadOrStore(key, &sizeMean{sum: sum / int64(len(samples)) * n, n: n, at: time.Now()})
+	v, _ := b.sizes.LoadOrStore(key, &sizeMean{})
+	m := v.(*sizeMean)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if w := int64(waiting); !m.fitted && m.n < w { //nolint:gosec // G115: a subject's messages fit an int64
+		m.sum, m.n, m.at = m.sum+sum/int64(len(samples))*(w-m.n), w, time.Now()
+	}
+	m.fitted = true
 }
 
 // meanSize is the mean size of key's messages, 0 when none is known.
@@ -375,10 +401,10 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 	return r, nil
 }
 
-// learnSizes gives a size to subjects with waiting messages that this process
-// has stored nothing on, from each one's oldest and newest stored messages:
-// after a restart, or in a process other processes' tenants never reach, a backlog
-// is otherwise of unknown width. At most budgetLearnPerReading a reading; a
+// learnSizes fits the size of subjects whose waiting messages this process
+// did not store, or stored only some of, to samples of each one's stored
+// messages: after a restart, or in a process that other processes' tenants
+// never reach, a backlog is otherwise of unknown width. At most budgetLearnPerReading a reading; a
 // message gone meanwhile, or a read that fails, leaves the subject unknown
 // for now.
 func (e *ExternalNATS) learnSizes(ctx context.Context, stream string, subjects map[string]uint64) {
@@ -386,21 +412,28 @@ func (e *ExternalNATS) learnSizes(ctx context.Context, stream string, subjects m
 	asked := 0
 	for _, subj := range slices.Sorted(maps.Keys(subjects)) {
 		key, ok := natsTopicKey(e.topo.Prefix, subj)
-		if !ok || b.meanSize(key) > 0 {
+		if !ok || !b.unfitted(key, subjects[subj]) {
 			continue
 		}
 		if asked++; asked > budgetLearnPerReading {
 			return
 		}
 		// The oldest and the newest: two samples say more of a topic
-		// whose rows vary than one, and cost one more request.
+		// whose rows vary than one, and cost one more request. Where the
+		// process has stored rows of the topic already, the newest is
+		// likely one of them, and the rows to fit are the older ones: the
+		// oldest alone.
+		which := []msgGet{{Seq: 1, NextBySubject: subj}, {LastBySubject: subj}}
+		if b.meanSize(key) > 0 {
+			which = which[:1]
+		}
 		var samples []int64
-		for _, which := range []msgGet{{Seq: 1, NextBySubject: subj}, {LastBySubject: subj}} {
+		for _, which := range which {
 			if payload, ok := e.storedPayload(ctx, stream, which); ok {
 				samples = append(samples, messageSize(subj, payload))
 			}
 		}
-		b.seedSize(key, subjects[subj], samples...)
+		b.fitSize(key, subjects[subj], samples...)
 	}
 }
 

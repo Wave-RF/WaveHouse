@@ -113,14 +113,39 @@ func TestTenantBudgets_ABusyTopicsMeanFollowsWhatWaits(t *testing.T) {
 func TestTenantBudgets_SamplesStandForTheBacklog(t *testing.T) {
 	t.Parallel()
 	var b tenantBudgets
-	b.seedSize("acme.t", 10)
+	assert.True(t, b.unfitted("acme.t", 99))
+	assert.False(t, b.unfitted("acme.t", 0), "nothing waits, nothing to fit")
+	b.fitSize("acme.t", 10)
 	assert.Zero(t, b.meanSize("acme.t"), "no sample, no size")
-	b.seedSize("acme.t", 99, 60_000, 68_000)
+	b.fitSize("acme.t", 99, 60_000, 68_000)
 	assert.Equal(t, int64(64_000), b.meanSize("acme.t"), "the oldest and the newest")
-	b.seedSize("acme.t", 99, 7)
-	assert.Equal(t, int64(64_000), b.meanSize("acme.t"), "sampled once")
+	assert.False(t, b.unfitted("acme.t", 500), "fitted once")
+	b.fitSize("acme.t", 500, 7)
+	assert.Equal(t, int64(64_000), b.meanSize("acme.t"))
 	b.noteSize("acme.t", 100)
 	assert.Equal(t, int64((99*64_000+100)/100), b.meanSize("acme.t"), "a wide backlog is still charged as wide after one small row")
+}
+
+// The same when the process stores a row on the topic before it has read the
+// partitions, as one just started does for a tenant that keeps publishing:
+// its one small row does not stand for the wide backlog behind it, which the
+// samples are mixed in for.
+func TestTenantBudgets_AFewStoredRowsDoNotStandForABacklog(t *testing.T) {
+	t.Parallel()
+	var b tenantBudgets
+	b.noteSize("acme.t", 100)
+	require.True(t, b.unfitted("acme.t", 11), "one row known of the eleven that wait")
+	b.fitSize("acme.t", 11, 64_000, 64_000)
+	assert.Equal(t, int64((100+10*64_000)/11), b.meanSize("acme.t"))
+	assert.False(t, b.unfitted("acme.t", 11))
+
+	// A mean that already counts all that waits is not sampled.
+	var all tenantBudgets
+	for range 5 {
+		all.noteSize("acme.t", 200)
+	}
+	assert.False(t, all.unfitted("acme.t", 5))
+	assert.True(t, all.unfitted("acme.t", 6))
 }
 
 // A topic with nothing waiting starts its mean afresh, unless a row was

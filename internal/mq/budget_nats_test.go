@@ -157,6 +157,9 @@ func TestExternalNATS_AFreshProcessChargesAWideBacklogToItsTenant(t *testing.T) 
 	fresh := f.broker(t, func(c *NATSConfig) { c.budgetEvery = 50 * time.Millisecond })
 	require.NoError(t, fresh.SetMaxBytes(t.Context(), "acme", 256<<10))
 	require.NoError(t, fresh.SetMaxBytes(t.Context(), "globex", 256<<10))
+	// Its first publish is a small row of the wide tenant's, stored before
+	// it has read anything: that row does not stand for the backlog.
+	require.NoError(t, fresh.Publish(t.Context(), wide, []byte("x")))
 	for range 1000 {
 		require.NoError(t, fresh.Publish(t.Context(), narrow, []byte(`{"id":1}`)), "the tenant with small rows is never the one refused")
 	}
