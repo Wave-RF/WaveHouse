@@ -630,9 +630,9 @@ func (e *ExternalNATS) DeadLetter(ctx context.Context, msg *Message, opts ...Pub
 // stream. An ingest publish goes without: the partition republishes each row
 // with its headers, and the expectation would ride every copy to every
 // process reading the live feed. The publish, retries included, is one
-// mq.publish span of kind. stored is whether this publish put a row on the
-// stream, false when the stream answered that it held the message id
-// already.
+// mq.publish span of kind. stored is whether this publish is known to have
+// put a row on the stream: false when the stream answered that it already
+// held a message under the caller's idempotency key.
 func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, expect bool, data []byte, opts []PublishOpt) (stored bool, err error) {
 	spanCtx, end := beginPublish(ctx, kind)
 	attempts := 0
@@ -648,7 +648,9 @@ func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, e
 	// WithMsgID overwrites the header, so a caller's idempotency key must be
 	// the id itself; otherwise a fresh one keeps this publish's retries one.
 	id := headers.Get(idempotencyHeader)
-	if id == "" {
+	// fresh is an id no publish before this one has used.
+	fresh := id == ""
+	if fresh {
 		id = nuid.Next()
 	}
 	pubOpts := []jetstream.PublishOpt{
@@ -670,10 +672,14 @@ func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, e
 			return false, fmt.Errorf("%w: %s was stored by stream %s, not %s", ErrUnavailable, subj, ack.Stream, stream)
 		}
 		if err == nil {
-			// A duplicate on the first attempt is a row an earlier publish
-			// stored. One on a later attempt is taken for this publish's
-			// own, stored by an attempt that got no answer.
-			return !ack.Duplicate || attempt > 0, nil
+			// A duplicate of a fresh id can only be this publish's own
+			// row, stored by an attempt that got no answer. Under a
+			// caller's idempotency key it may as well be a row an earlier
+			// publish stored and counted, on any attempt, and is not
+			// counted again: where it was this publish's after all, its
+			// topic is one sample short, which a reading makes up for
+			// from the stream (budget.go, fitSize).
+			return !ack.Duplicate || fresh, nil
 		}
 		if ctx.Err() != nil {
 			return false, fmt.Errorf("publish: %w", ctx.Err())
