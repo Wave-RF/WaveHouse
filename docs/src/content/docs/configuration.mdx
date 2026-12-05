@@ -79,7 +79,7 @@ Read only with `mq.backend: nats`. WaveHouse connects to NATS you run and uses s
 
 Boot refuses a `nats` block with no URLs, a URL with credentials in it, more than one of `creds_file`, `nkey_seed_file` and `user`, half a certificate pair, a prefix outside the grammar, fewer than one partition, a shard count outside 1 to 256, an `ingest_consumer` or `history_stream` outside `[a-zA-Z0-9_-]`, or a timeout that is not positive. Durations take Go syntax (`5s`, `2m`).
 
-A tenant's [`mq.max_bytes_gb`](/settings-directory#message-queue) is not applied under `nats`: its events share a partition stream with other tenants, and that stream's limits, which you set, bound them. Boot logs a warning saying so.
+A tenant's [`mq.max_bytes_gb`](/settings-directory#message-queue) is applied under `nats` by WaveHouse itself, not by a stream of the tenant's own: its events share partition streams with other tenants, whose limits you set, and a tenant with more than its budget waiting on them, or more than its share of a nearly full partition, is refused alone ([Limits that differ from the embedded queue](/deployment#limits-that-differ-from-the-embedded-queue)).
 
 ### NATS leases (`coord.nats`)
 
@@ -120,7 +120,6 @@ Boot logs each of these at `WARN` rather than refusing. The first two are right 
 
 - **`mq.backend=nats` with `cache.backend=local`**, in a process running `api`: an event ingested on another replica never invalidates this one's cache, so its reads stay stale until the cached entry expires.
 - **`mq.backend=nats` with `dedupe.backend=pebble`**, in a process running `api`: an id seen by another replica is not seen by this one.
-- **`mq.backend=nats`**: `mq.max_bytes_gb` is not applied (above).
 - **`mq.nats` set with `mq.backend=embedded`**, or **`coord.nats` set with `coord.backend=local`**: the block is ignored.
 - **`cache.redis.addrs` set with `cache.backend=local`**, in a process running `api`: the block is ignored.
 - **`cache.redis.tls.insecure_skip_verify` on**, in a process running `api`: the cache accepts any certificate (see [Cache](#cache)).

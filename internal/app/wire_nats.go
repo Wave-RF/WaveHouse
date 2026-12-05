@@ -20,8 +20,10 @@ import (
 // wireNATSMQ connects to the operator's NATS (mq.backend: nats) and waits,
 // up to mq.nats.topology_wait, for the streams and durables it needs; a
 // topology still wrong then refuses boot with every finding. The operator
-// owns every limit, so a tenant's mq.max_bytes_gb is not handed over
-// (config.Warnings says so at boot).
+// owns the streams' limits, and the partitions are shared, so each served
+// tenant's mq.max_bytes_gb is handed over for the broker to keep itself
+// (mq.ExternalNATS.SetMaxBytes), at boot and after every reload, in the
+// processes that publish.
 func (a *App) wireNATSMQ(ctx context.Context) error {
 	n := a.cfg.MQ.NATS
 	broker, err := mq.NewNATS(ctx, mq.NATSConfig{
@@ -66,11 +68,17 @@ func (a *App) wireNATSMQ(ctx context.Context) error {
 	}
 	// The history's max_age is the operator's: the processes that replay
 	// hand over each served tenant's gap window, and a longer one is warned
-	// about.
+	// about. The same processes publish, and hand over each tenant's byte
+	// budget.
 	checkWindows := func() {
 		for id, store := range a.tenants.All() {
 			if err := broker.SetReplayWindow(a.stopCtx, id, store.GapWindow()); err != nil {
 				slog.Error("mq replay window not recorded", "tenant", id, "error", err)
+			}
+			if mb := store.MQMaxBytes(); mb != broker.MaxBytes(id) {
+				if err := broker.SetMaxBytes(a.stopCtx, id, mb); err != nil {
+					slog.Error("mq byte budget not recorded", "tenant", id, "error", err)
+				}
 			}
 		}
 	}

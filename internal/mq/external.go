@@ -55,6 +55,9 @@ type NATSConfig struct {
 	// activeWithin how recently a unit's durable must have delivered or had an
 	// ack to count as someone's (default its pinned_ttl).
 	recheckEvery, activeWithin time.Duration
+	// budgetEvery overrides how often the tenants' waiting bytes are read
+	// (tests).
+	budgetEvery time.Duration
 }
 
 // NATSTLS is the client side of TLS to the NATS servers.
@@ -114,8 +117,10 @@ type ExternalNATS struct {
 	units      []natsUnit
 	extras     atomic.Pointer[[]natsUnit]
 
-	budgets    sync.Map // tenant.ID → int64
-	budgetNote sync.Once
+	budgets sync.Map // tenant.ID → int64
+	// usage is what each tenant has waiting on the partitions, read while
+	// this process publishes, against those budgets (budget.go).
+	usage tenantBudgets
 	// replayWindows holds each tenant's replay window as last set, and
 	// warnedGap, per tenant warned about, the window it was warned for.
 	replayWindows sync.Map // tenant.ID → time.Duration
@@ -241,9 +246,10 @@ func NewNATS(ctx context.Context, cfg NATSConfig) (*ExternalNATS, error) {
 		return nil, fmt.Errorf("register mq gauges: %w", err)
 	}
 	e.stopping, e.stop = context.WithCancel(context.Background()) //nolint:gosec // G118: Close calls it
+	e.usage.every = orDefault(cfg.budgetEvery, budgetSampleEvery)
 	go func() {
 		defer observability.Crash("mq_external")
-		e.watch(orDefault(cfg.recheckEvery, topologyRecheck))
+		e.watch(orDefault(cfg.recheckEvery, topologyRecheck), e.usage.every)
 		close(e.loopDone)
 	}()
 	return e, nil
@@ -426,14 +432,19 @@ func (e *ExternalNATS) readExtras(ctx context.Context) error {
 	return nil
 }
 
-// watch re-checks the topology until Close.
-func (e *ExternalNATS) watch(recheck time.Duration) {
+// watch re-checks the topology, and reads the tenants' waiting bytes, until
+// Close.
+func (e *ExternalNATS) watch(recheck, budget time.Duration) {
 	topology := time.NewTicker(recheck)
 	defer topology.Stop()
+	budgets := time.NewTicker(budget)
+	defer budgets.Stop()
 	for {
 		select {
 		case <-e.stopping.Done():
 			return
+		case <-budgets.C:
+			e.sampleBudgets()
 		case <-topology.C:
 			e.recheck()
 		case <-e.rechecks:
@@ -557,18 +568,51 @@ func (e *ExternalNATS) track(stop func()) (untrack func()) {
 }
 
 // Publish stores data on topic's subject in its table's partition and shard, bounded
-// by the topology's PublishTimeout per attempt. A publish that gets no answer
+// by the topology's PublishTimeout per attempt, and by one more for the read
+// of the stored row that follows a counted repeat (budget.go). A publish that gets no answer
 // is sent again up to twice with the same Nats-Msg-Id — the caller's
 // WithIdempotencyKey when given — which the partition's duplicate window
-// stores once. A partition at max_bytes, or a topic at its
-// max_msgs_per_subject, is ErrQueueFull; no answer, a lost connection, or a
+// stores once. A tenant over its byte budget (SetMaxBytes) or over its
+// share of a nearly full partition (budget.go), a partition at max_bytes, or
+// a topic at its max_msgs_per_subject, is ErrQueueFull; no answer, a lost connection, or a
 // partition stream that is gone is ErrUnavailable. It never creates anything.
 func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, opts ...PublishOpt) error {
 	subj, p, err := natsIngestSubject(e.topo.Prefix, e.topo.Partitions, e.topo.Shards, topic)
 	if err != nil {
 		return err
 	}
-	return e.publish(ctx, publishKindIngest, subj, e.partitions[p], false, data, opts)
+	e.usage.publishes.Store(true)
+	if err := e.usage.current(time.Now()).overBudget(topic.Tenant, e.MaxBytes(topic.Tenant), e.partitions[p]); err != nil {
+		// Counted and traced as the publish it refused.
+		_, end := beginPublish(ctx, publishKindIngest)
+		end(0, err)
+		return err
+	}
+	at, err := e.publish(ctx, publishKindIngest, subj, e.partitions[p], false, data, opts)
+	if err != nil {
+		return err
+	}
+	// Only a stored row counts toward its topic's size, and once at most: a
+	// refused one changes nothing of what waits, and neither does a publish
+	// the partition answers as a repeat of a row already counted.
+	if !e.usage.counts(e.partitions[p], subj, at) {
+		return nil
+	}
+	size := len(data)
+	if at.repeat {
+		// The row the stream holds under the key, not this publish's
+		// body, which need not be the same: read where the answer says
+		// it is, and counted only if it is there, on this subject.
+		rctx, cancel := context.WithTimeout(ctx, e.topo.PublishTimeout)
+		stored, on, ok := e.storedPayload(rctx, e.partitions[p], msgGet{Seq: at.seq})
+		cancel()
+		if !ok || on != subj {
+			return nil
+		}
+		size = stored
+	}
+	e.usage.noteSize(subj, at.seq, messageSize(subj, size))
+	return nil
 }
 
 // DuplicateWindow is the shortest duplicate_window among the partitions: how
@@ -590,7 +634,8 @@ func (e *ExternalNATS) DuplicateWindow(ctx context.Context) (time.Duration, erro
 // DeadLetter parks msg's data on the shared dead-letter stream under its
 // topic, with a fresh Nats-Msg-Id. It does not ack msg.
 func (e *ExternalNATS) DeadLetter(ctx context.Context, msg *Message, opts ...PublishOpt) error {
-	return e.publish(ctx, publishKindDLQ, e.topo.Prefix+".dlq."+msg.topicKey, e.dlq, true, msg.Data, opts)
+	_, err := e.publish(ctx, publishKindDLQ, e.topo.Prefix+".dlq."+msg.topicKey, e.dlq, true, msg.Data, opts)
+	return err
 }
 
 // publish stores data on subj, which stream should hold. With expect the
@@ -600,8 +645,8 @@ func (e *ExternalNATS) DeadLetter(ctx context.Context, msg *Message, opts ...Pub
 // stream. An ingest publish goes without: the partition republishes each row
 // with its headers, and the expectation would ride every copy to every
 // process reading the live feed. The publish, retries included, is one
-// mq.publish span of kind.
-func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, expect bool, data []byte, opts []PublishOpt) (err error) {
+// mq.publish span of kind. at is where the stream holds the row.
+func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, expect bool, data []byte, opts []PublishOpt) (at stored, err error) {
 	spanCtx, end := beginPublish(ctx, kind)
 	attempts := 0
 	defer func() { end(attempts, err) }()
@@ -616,7 +661,9 @@ func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, e
 	// WithMsgID overwrites the header, so a caller's idempotency key must be
 	// the id itself; otherwise a fresh one keeps this publish's retries one.
 	id := headers.Get(idempotencyHeader)
-	if id == "" {
+	// fresh is an id no publish before this one has used.
+	fresh := id == ""
+	if fresh {
 		id = nuid.Next()
 	}
 	pubOpts := []jetstream.PublishOpt{
@@ -635,24 +682,34 @@ func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, e
 		cancel()
 		if err == nil && ack.Stream != stream {
 			e.lostTopology("the subject is held by another stream than " + stream)
-			return fmt.Errorf("%w: %s was stored by stream %s, not %s", ErrUnavailable, subj, ack.Stream, stream)
+			return stored{}, fmt.Errorf("%w: %s was stored by stream %s, not %s", ErrUnavailable, subj, ack.Stream, stream)
 		}
 		if err == nil {
-			return nil
+			// A duplicate of a fresh id can only be this publish's own
+			// row, stored by an attempt that got no answer: not a repeat.
+			return stored{seq: ack.Sequence, repeat: ack.Duplicate && !fresh}, nil
 		}
 		if ctx.Err() != nil {
-			return fmt.Errorf("publish: %w", ctx.Err())
+			return stored{}, fmt.Errorf("publish: %w", ctx.Err())
 		}
 		if !noAnswer(err) || attempt == publishRetries {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("publish: %w", ctx.Err())
+			return stored{}, fmt.Errorf("publish: %w", ctx.Err())
 		case <-time.After(publishRetryWait):
 		}
 	}
-	return e.publishError(stream, err)
+	return stored{}, e.publishError(stream, err)
+}
+
+// stored is where a stream holds a published row: its sequence, and whether
+// the row may be one an earlier publish stored, the stream having answered
+// that it already held the caller's idempotency key.
+type stored struct {
+	seq    uint64
+	repeat bool
 }
 
 // noAnswer reports a publish that got no answer: it may or may not have been
@@ -1020,17 +1077,15 @@ func (e *ExternalNATS) ReplaySince(ctx context.Context, topic Topic, since time.
 	return e.apiError(src.replay(ctx, since, send))
 }
 
-// SetMaxBytes records tenant id's budget and enforces nothing: the tenants of
-// a partition share its max_bytes, and max_msgs_per_subject caps each topic.
-// The first call says so in the log.
+// SetMaxBytes records tenant id's budget: the bytes it may have waiting on
+// the partitions, all of them together, before its publishes are refused
+// (budget.go). The tenants of a partition still share its max_bytes, and
+// max_msgs_per_subject still caps each topic. It changes nothing on the
+// server.
 func (e *ExternalNATS) SetMaxBytes(_ context.Context, id tenant.ID, maxBytes int64) error {
 	if _, err := tenant.Parse(string(id)); err != nil {
 		return fmt.Errorf("tenant: %w", err)
 	}
-	e.budgetNote.Do(func() {
-		slog.Info("mq: tenant byte budgets (mq.max_bytes_gb) are recorded, not enforced, on external NATS; a partition's max_bytes is shared by its tenants",
-			"component", "nats", "partitions", e.topo.Partitions)
-	})
 	e.budgets.Store(id, maxBytes)
 	return nil
 }
