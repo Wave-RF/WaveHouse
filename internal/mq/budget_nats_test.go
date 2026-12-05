@@ -194,9 +194,10 @@ func TestExternalNATS_ADuplicatePublishAddsNoSizeSample(t *testing.T) {
 	}
 	assert.Equal(t, uint64(1), f.streamMsgs(t, shippedPartition(mustPartition(topic))), "one row is stored")
 	assert.Equal(t, mean, e.usage.meanSize(key), "and one size counted")
-	// A new row counts as before.
-	require.NoError(t, e.Publish(t.Context(), topic, wide, WithIdempotencyKey("order-2")))
-	assert.Equal(t, mean, e.usage.meanSize(key))
+	// A new row counts as before: a small one halves the mean, near enough.
+	require.NoError(t, e.Publish(t.Context(), topic, []byte("x"), WithIdempotencyKey("order-2")))
+	assert.Equal(t, uint64(2), f.streamMsgs(t, shippedPartition(mustPartition(topic))))
+	assert.InDelta(t, float64(mean)/2, float64(e.usage.meanSize(key)), 200)
 }
 
 // A process that publishes nothing reads nothing, and a tenant with no budget

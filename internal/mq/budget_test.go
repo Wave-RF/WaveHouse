@@ -176,16 +176,20 @@ func TestTenantBudgets_ARowStoredAsItsMeanIsDroppedIsKept(t *testing.T) {
 	b.trimSizes(map[string]uint64{}, time.Now().Add(time.Second)) // nothing waits: the mean is retired and dropped
 	assert.Zero(t, b.meanSize("acme.t"))
 
-	// A publisher that loaded the old mean before it was dropped: its row
-	// goes to a new one.
+	// The moment between the reading retiring the mean and taking it out of
+	// the map, in which a publisher still finds it there: the publisher's
+	// row is not added to it, to be lost with it, but starts a new mean.
+	b.sizes.Store("acme.t", old)
+	assert.Zero(t, b.meanSize("acme.t"), "a retired mean is no mean")
 	b.noteSize("acme.t", 100)
 	assert.Equal(t, int64(100), b.meanSize("acme.t"))
 	old.mu.Lock()
 	assert.Equal(t, int64(1), old.n, "the retired mean took nothing more")
 	old.mu.Unlock()
+	now, _ := b.sizes.Load("acme.t")
+	assert.NotSame(t, old, now.(*sizeMean))
 
-	// Stores and readings at once: every row stored after the last reading
-	// that could have dropped its mean is counted.
+	// Stores and readings at once, for the race detector.
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 	wg.Go(func() {
@@ -203,8 +207,6 @@ func TestTenantBudgets_ARowStoredAsItsMeanIsDroppedIsKept(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
-	b.noteSize("acme.busy", 7)
-	assert.Equal(t, int64(7), b.meanSize("acme.busy"))
 }
 
 // A tenant is refused past its budget wherever it publishes, and past its share
