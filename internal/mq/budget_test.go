@@ -99,7 +99,8 @@ func TestBudgetReading_OverBudget(t *testing.T) {
 	require.NoError(t, r.overBudget("small", 800, "P0"))
 
 	// A budget the partition is smaller than: at 85% full, the tenant with
-	// more than a third of it is refused there, and its neighbours are not.
+	// more than a quarter of it (three tenants there, and a share kept for
+	// one with nothing waiting) is refused there, and its neighbours are not.
 	err := r.overBudget("big", 1<<40, "P0")
 	require.ErrorIs(t, err, ErrQueueFull)
 	assert.ErrorContains(t, err, "even share")
@@ -110,10 +111,15 @@ func TestBudgetReading_OverBudget(t *testing.T) {
 	require.NoError(t, r.overBudget("big", 1<<40, "P1"))
 	require.NoError(t, r.overBudget("spread", none, "P2"))
 
-	// A partition's only tenant holds exactly its share: the server's own
-	// limit is what refuses it, and nobody else is there to protect.
-	alone := &budgetReading{partitions: map[string]partitionReading{"P0": {bytes: 990, limit: 1000, tenants: map[tenant.ID]int64{"big": 990}}}}
-	require.NoError(t, alone.overBudget("big", none, "P0"))
+	// The usual case: the tenant filling a partition is the only one with
+	// rows waiting in it, its neighbours' being written as they come. It is
+	// refused all the same, and a neighbour is not.
+	alone := &budgetReading{partitions: map[string]partitionReading{"P0": {bytes: 850, limit: 1000, tenants: map[tenant.ID]int64{"big": 850}}}}
+	require.ErrorIs(t, alone.overBudget("big", none, "P0"), ErrQueueFull)
+	require.NoError(t, alone.overBudget("small", none, "P0"))
+	// Under the mark, it is not.
+	room := &budgetReading{partitions: map[string]partitionReading{"P0": {bytes: 790, limit: 1000, tenants: map[tenant.ID]int64{"big": 790}}}}
+	require.NoError(t, room.overBudget("big", none, "P0"))
 
 	var absent *budgetReading
 	require.NoError(t, absent.overBudget("big", 1, "P0"), "no reading refuses nothing")

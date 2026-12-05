@@ -27,7 +27,9 @@ import (
 //   - a tenant with more than its mq.max_bytes_gb waiting, on all partitions
 //     together;
 //   - a tenant holding more than an even share of a partition that is nearly
-//     full, in that partition. This one needs no budget to be the right size:
+//     full, in that partition, the shares being counted for the tenants with
+//     rows waiting there and one more. This one needs no budget to be the
+//     right size:
 //     a budget larger than a partition would otherwise let its tenant fill
 //     the partition, which refuses every tenant in it.
 //
@@ -82,12 +84,21 @@ type partitionReading struct {
 }
 
 // crowded reports whether id is refused in the partition: the partition is
-// nearly full, and id holds more than an even share of what is in it.
+// nearly full, and id holds more than an even share of what is in it. The
+// shares are counted for the tenants with rows waiting there and one more:
+// a partition is a work queue, so a tenant whose rows are written as they
+// come has none waiting and is not among them, and the tenant that fills a
+// partition is as a rule alone in it. Alone, it is refused past half.
 func (p partitionReading) crowded(id tenant.ID) bool {
 	if p.limit <= 0 || len(p.tenants) == 0 || p.bytes*100 < p.limit*budgetCrowdedPercent {
 		return false
 	}
-	return p.tenants[id] > p.bytes/int64(len(p.tenants))
+	return p.tenants[id] > p.share()
+}
+
+// share is an even share of what is in the partition (crowded).
+func (p partitionReading) share() int64 {
+	return p.bytes / int64(len(p.tenants)+1)
 }
 
 // tenantBudgets is the external broker's reading of each tenant's waiting
@@ -157,8 +168,8 @@ func (r *budgetReading) overBudget(id tenant.ID, budget int64, stream string) er
 		return fmt.Errorf("%w: tenant %s has about %d bytes waiting to be written, over its mq.max_bytes_gb budget of %d", ErrQueueFull, id, held, budget)
 	}
 	if p := r.partitions[stream]; p.crowded(id) {
-		return fmt.Errorf("%w: partition %s is at %d of its %d bytes, and tenant %s holds about %d of them, more than an even share among its %d tenants",
-			ErrQueueFull, stream, p.bytes, p.limit, id, p.tenants[id], len(p.tenants))
+		return fmt.Errorf("%w: partition %s is at %d of its %d bytes, and tenant %s holds about %d of them, more than an even share of %d",
+			ErrQueueFull, stream, p.bytes, p.limit, id, p.tenants[id], p.share())
 	}
 	return nil
 }

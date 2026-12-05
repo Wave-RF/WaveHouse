@@ -80,8 +80,8 @@ func TestExternalNATS_ATenantOverItsByteBudgetIsRefusedAlone(t *testing.T) {
 
 // A tenant whose budget is larger than its partition is fenced all the same:
 // once the partition is nearly full, the tenant holding more than an even
-// share of it is refused there, and its neighbour keeps publishing into what
-// is left.
+// share of it is refused there, alone in it though it is, and its neighbour
+// keeps publishing into what is left.
 func TestExternalNATS_ANearlyFullPartitionRefusesItsLargestTenant(t *testing.T) {
 	t.Parallel()
 	f := newNATSFixture(t)
@@ -96,6 +96,17 @@ func TestExternalNATS_ANearlyFullPartitionRefusesItsLargestTenant(t *testing.T) 
 	require.NoError(t, e.SetMaxBytes(t.Context(), "acme", 50<<30))
 	require.NoError(t, e.SetMaxBytes(t.Context(), "globex", 50<<30))
 
+	// The neighbour's rows are written as they come, so it has none waiting:
+	// acme is alone in the partition, as the tenant that fills one usually is.
+	cons, err := e.CreateConsumer(t.Context(), ConsumerConfig{Durable: workerDurable})
+	require.NoError(t, err)
+	stop, _, err := cons.Consume(func(m *Message) {
+		if m.Topic().Tenant == "globex" {
+			_ = m.Ack()
+		}
+	}, 64)
+	require.NoError(t, err)
+	t.Cleanup(stop)
 	require.NoError(t, e.Publish(t.Context(), narrow, []byte(`{"id":1}`)))
 	row := bytes.Repeat([]byte("x"), 32<<10)
 	refused := false
