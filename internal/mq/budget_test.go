@@ -116,12 +116,12 @@ func TestTenantBudgets_SamplesStandForTheBacklog(t *testing.T) {
 	var b tenantBudgets
 	assert.True(t, b.unfitted("acme.t", 99))
 	assert.False(t, b.unfitted("acme.t", 0), "nothing waits, nothing to fit")
-	b.fitSize("acme.t", 10, 0)
+	b.fitSize("acme.t", "s.acme.t", 10, 0)
 	assert.Zero(t, b.meanSize("acme.t"), "no sample, no size")
-	b.fitSize("acme.t", 99, 0, 60_000, 68_000)
+	b.fitSize("acme.t", "s.acme.t", 99, 0, 60_000, 68_000)
 	assert.Equal(t, int64(64_000), b.meanSize("acme.t"), "the oldest and the newest")
 	assert.False(t, b.unfitted("acme.t", 500), "fitted once")
-	b.fitSize("acme.t", 500, 0, 7)
+	b.fitSize("acme.t", "s.acme.t", 500, 0, 7)
 	assert.Equal(t, int64(64_000), b.meanSize("acme.t"))
 	b.noteSize("acme.t", 100)
 	assert.Equal(t, int64((99*64_000+100)/100), b.meanSize("acme.t"), "a wide backlog is still charged as wide after one small row")
@@ -136,7 +136,7 @@ func TestTenantBudgets_AFewStoredRowsDoNotStandForABacklog(t *testing.T) {
 	var b tenantBudgets
 	b.noteSize("acme.t", 100)
 	require.True(t, b.unfitted("acme.t", 11), "one row known of the eleven that wait")
-	b.fitSize("acme.t", 11, 0, 64_000, 64_000)
+	b.fitSize("acme.t", "s.acme.t", 11, 0, 64_000, 64_000)
 	assert.Equal(t, int64((100+10*64_000)/11), b.meanSize("acme.t"))
 	assert.False(t, b.unfitted("acme.t", 11))
 
@@ -211,35 +211,49 @@ func TestTenantBudgets_ARowStoredAsItsMeanIsDroppedIsKept(t *testing.T) {
 
 // A row is counted toward its topic's size once at most: when the stream
 // stored it for the publish, or answered it as a repeat of a row past
-// everything this process has counted for the topic, and never as a repeat
-// of a row at or under that.
+// everything taken as counted on the subject, and never as a repeat of a row
+// at or under that.
 func TestTenantBudgets_CountsEachRowOnce(t *testing.T) {
 	t.Parallel()
 	var b tenantBudgets
-	assert.True(t, b.counts("acme.t", stored{seq: 10}))
-	assert.False(t, b.counts("acme.t", stored{seq: 10, repeat: true}), "its key repeated")
-	assert.False(t, b.counts("acme.t", stored{seq: 4, repeat: true}), "an older row's key repeated")
-	assert.True(t, b.counts("acme.t", stored{seq: 12, repeat: true}), "a keyed row a lost attempt stored")
-	assert.False(t, b.counts("acme.t", stored{seq: 12, repeat: true}), "once")
-	assert.True(t, b.counts("acme.t", stored{seq: 11}), "a row stored for the publish is counted, in whatever order the answers come")
-	assert.True(t, b.counts("acme.other", stored{seq: 3, repeat: true}), "each topic by itself")
+	const stream, subj = "P0", "wh.ingest.0.1.acme.t"
+	assert.True(t, b.counts(stream, subj, stored{seq: 10}))
+	assert.False(t, b.counts(stream, subj, stored{seq: 12, repeat: true}), "before the stream's first reading no repeat is counted")
+	b.seen.Store(stream, uint64(9))
+	assert.False(t, b.counts(stream, subj, stored{seq: 10, repeat: true}), "its key repeated")
+	assert.False(t, b.counts(stream, subj, stored{seq: 4, repeat: true}), "an older row's key repeated")
+	assert.True(t, b.counts(stream, subj, stored{seq: 12, repeat: true}), "a keyed row a lost attempt stored")
+	assert.False(t, b.counts(stream, subj, stored{seq: 12, repeat: true}), "once")
+	assert.True(t, b.counts(stream, subj, stored{seq: 11}), "a row stored for the publish is counted, in whatever order the answers come")
+	assert.True(t, b.counts(stream, "wh.ingest.0.1.acme.other", stored{seq: 13, repeat: true}), "each subject by itself")
 
-	// A mean fitted to the stream stands for every row up to the stream's
-	// last sequence then: a repeat of one of them is counted already.
-	var fitted tenantBudgets
-	fitted.fitSize("acme.t", 3, 50, 64_000)
-	assert.False(t, fitted.counts("acme.t", stored{seq: 48, repeat: true}))
-	assert.False(t, fitted.counts("acme.t", stored{seq: 50, repeat: true}))
-	assert.True(t, fitted.counts("acme.t", stored{seq: 51, repeat: true}), "a row stored after the fit")
-	assert.True(t, fitted.counts("acme.t", stored{seq: 49}), "a row stored for the publish")
+	// What a stream held at its first reading is counted or gone: a repeat
+	// of a row from before it adds nothing, on a subject with no mark yet.
+	b.seen.Store("P1", uint64(500))
+	assert.False(t, b.counts("P1", "wh.ingest.1.1.acme.old", stored{seq: 500, repeat: true}))
+	assert.True(t, b.counts("P1", "wh.ingest.1.1.acme.old", stored{seq: 501, repeat: true}))
+
+	// A mean fitted to the stream stands for every row on the subject up to
+	// the stream's last sequence then: a repeat of one is counted already.
+	b.fitSize("acme.fitted", "wh.ingest.1.1.acme.fitted", 3, 650, 64_000)
+	assert.False(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 648, repeat: true}))
+	assert.True(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 651, repeat: true}), "a row stored after the fit")
+	assert.True(t, b.counts("P1", "wh.ingest.1.1.acme.fitted", stored{seq: 649}), "a row stored for the publish")
+
+	// Sequences are a stream's own. A topic fitted on the partition it used
+	// to be in, at a high sequence, is not marked on the one it is in now,
+	// whose sequences start low.
+	b.fitSize("acme.moved", "wh.ingest.1.1.acme.moved", 3, 9_000_000, 64_000)
+	b.seen.Store("P2", uint64(0))
+	assert.True(t, b.counts("P2", "wh.ingest.2.1.acme.moved", stored{seq: 5, repeat: true}))
 
 	// The limit of the rule: a keyed row whose lost attempt was overtaken by
 	// a later publish before its retry was answered goes uncounted. An
 	// unkeyed one in the same place is known to be the publish's own (no
 	// repeat), and is counted.
-	assert.True(t, b.counts("acme.t", stored{seq: 21}), "the publish that overtook")
-	assert.False(t, b.counts("acme.t", stored{seq: 20, repeat: true}), "a keyed row overtaken goes without its sample")
-	assert.True(t, b.counts("acme.t", stored{seq: 19}), "an unkeyed row overtaken is still counted")
+	assert.True(t, b.counts(stream, subj, stored{seq: 21}), "the publish that overtook")
+	assert.False(t, b.counts(stream, subj, stored{seq: 20, repeat: true}), "a keyed row overtaken goes without its sample")
+	assert.True(t, b.counts(stream, subj, stored{seq: 19}), "an unkeyed row overtaken is still counted")
 }
 
 // A tenant is refused past its budget wherever it publishes, and past its share

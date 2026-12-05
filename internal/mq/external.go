@@ -594,7 +594,7 @@ func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, op
 	// Only a stored row counts toward its topic's size, and once at most: a
 	// refused one changes nothing of what waits, and neither does a publish
 	// the partition answers as a repeat of a row already counted.
-	if key, ok := natsTopicKey(e.topo.Prefix, subj); ok && e.usage.counts(key, at) {
+	if key, ok := natsTopicKey(e.topo.Prefix, subj); ok && e.usage.counts(e.partitions[p], subj, at) {
 		e.usage.noteSize(key, messageSize(subj, len(data)))
 	}
 	return nil

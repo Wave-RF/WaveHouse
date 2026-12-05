@@ -115,9 +115,12 @@ type tenantBudgets struct {
 	reading atomic.Pointer[budgetReading]
 	// sizes is the mean size of each topic's messages, by topic key.
 	sizes sync.Map // string → *sizeMean
-	// counted is the highest stream sequence of a row counted in each
-	// topic's mean, by topic key (counts).
+	// counted is the highest stream sequence of a row taken as counted in
+	// its topic's mean, by subject (counts).
 	counted sync.Map // string → *atomic.Uint64
+	// seen is each partition's last sequence at this process's first
+	// reading of it, by stream name (counts).
+	seen sync.Map // string → uint64
 	// streams is the partitions' handles, by stream name. Under mu, as are
 	// refused and failing.
 	mu      sync.Mutex
@@ -149,32 +152,48 @@ type sizeMean struct {
 	retired bool
 }
 
-// counts reports whether the row a publish to key was answered with is to be
-// counted toward key's size, and takes it as counted. A row the stream stored
-// for this publish is. One that may be an earlier publish's (a repeat: the
-// stream already held the caller's idempotency key) is counted when its
-// sequence is past every row this process has counted for the topic: it is
-// this publish's own, stored by an attempt whose answer was lost, or a row
-// another process stored, which waits uncounted here either way. A repeat at
-// or under that sequence is taken for a row counted already, however often
-// its key is sent again.
+// counts reports whether the row a publish to subj, on stream, was answered
+// with is to be counted toward its topic's size, and takes it as counted. A
+// row the stream stored for this publish is. One that may be an earlier
+// publish's (a repeat: the stream already held the caller's idempotency key)
+// is counted when its sequence is past every row taken as counted on the
+// subject: it is this publish's own, stored by an attempt whose answer was
+// lost, or a row another process stored, which waits uncounted here either
+// way. A repeat at or under that sequence is a row counted already, however
+// often its key is sent again. Rows are taken as counted when their size is
+// noted, when a fit stands for them (fitSize), and, all of a stream's rows at
+// once, at this process's first reading of the stream (seen): what the
+// stream held before then is either waiting, and fitted, or written, and no
+// row at all. Before that first reading no repeat is counted.
 //
-// That last is not exact, either way, by one sample a time. A keyed row
-// whose first answer was lost, and that a later publish to the topic
-// overtook before its retry was answered, sits under the mark uncounted,
-// and goes without its sample. And two publishes of one key in flight at
-// once, which the ingest path's dedupe claim keeps apart, can both be
-// counted for the one row, when the repeat is answered first.
-func (b *tenantBudgets) counts(key string, at stored) bool {
-	return b.mark(key, at.seq) || !at.repeat
+// Sequences are a stream's own, so the marks are kept by subject, which names
+// its partition: a topic whose rows wait on two streams, after the partition
+// count changed, has a mark on each.
+//
+// For a repeat the rule is not exact, either way, by one sample a time. A
+// keyed row whose first answer was lost, and that a later publish to the
+// subject overtook before its retry was answered, sits under the mark
+// uncounted, and goes without its sample. And two publishes of one key in
+// flight at once, which the ingest path's dedupe claim keeps apart, can both
+// be counted for the one row, when the repeat is answered first.
+func (b *tenantBudgets) counts(stream, subj string, at stored) bool {
+	if !at.repeat {
+		b.mark(subj, at.seq)
+		return true
+	}
+	base, ok := b.seen.Load(stream)
+	if !ok || at.seq <= base.(uint64) {
+		return false
+	}
+	return b.mark(subj, at.seq)
 }
 
-// mark raises key's highest counted sequence to seq, reporting whether seq
+// mark raises subj's highest counted sequence to seq, reporting whether seq
 // was past it.
-func (b *tenantBudgets) mark(key string, seq uint64) bool {
-	v, ok := b.counted.Load(key)
+func (b *tenantBudgets) mark(subj string, seq uint64) bool {
+	v, ok := b.counted.Load(subj)
 	if !ok {
-		v, _ = b.counted.LoadOrStore(key, &atomic.Uint64{})
+		v, _ = b.counted.LoadOrStore(subj, &atomic.Uint64{})
 	}
 	high := v.(*atomic.Uint64)
 	for {
@@ -241,13 +260,13 @@ func (b *tenantBudgets) unfitted(key string, waiting uint64) bool {
 // stand for a wide backlog behind them.
 //
 // last is the stream's last sequence at the reading: the fitted mean stands
-// for every row of the topic up to it, so each of them is taken as counted,
-// and a publish answered as a repeat of one adds no sample of its own.
-func (b *tenantBudgets) fitSize(key string, waiting, last uint64, samples ...int64) {
+// for every row on subj up to it, so each of them is taken as counted, and a
+// publish answered as a repeat of one adds no sample of its own.
+func (b *tenantBudgets) fitSize(key, subj string, waiting, last uint64, samples ...int64) {
 	if len(samples) == 0 || waiting == 0 {
 		return
 	}
-	b.mark(key, last)
+	b.mark(subj, last)
 	var sum int64
 	for _, size := range samples {
 		sum += size
@@ -448,6 +467,7 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 				waiting[key] += n
 			}
 		}
+		b.seen.LoadOrStore(name, info.State.LastSeq)
 		e.learnSizes(ctx, name, info.State.LastSeq, info.State.Subjects)
 		shares := shareBytes(info.State.Bytes, info.State.Msgs, info.State.Subjects,
 			func(subj string) int64 {
@@ -503,7 +523,7 @@ func (e *ExternalNATS) learnSizes(ctx context.Context, stream string, last uint6
 				samples = append(samples, messageSize(subj, payload))
 			}
 		}
-		b.fitSize(key, subjects[subj], last, samples...)
+		b.fitSize(key, subj, subjects[subj], last, samples...)
 	}
 }
 

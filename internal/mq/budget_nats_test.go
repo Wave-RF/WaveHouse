@@ -207,7 +207,11 @@ func TestExternalNATS_ADuplicatePublishAddsNoSizeSample(t *testing.T) {
 func TestExternalNATS_ARetriedDuplicateIsCountedOnce(t *testing.T) {
 	t.Parallel()
 	f := shippedFixture(t)
-	e := f.broker(t, nil)
+	e := f.broker(t, func(c *NATSConfig) { c.budgetEvery = time.Hour })
+	// As read once, empty, before anything was stored: repeats are told from
+	// new rows from a stream's first reading on, and no reading runs during
+	// the test to fit the rows itself.
+	e.usage.seen.Store(shippedPartition(mustPartition(Topic{Tenant: "acme", Table: "retried"})), uint64(0))
 	topic := Topic{Tenant: "acme", Table: "retried"}
 	subj, _, err := natsIngestSubject("wh", 4, 8, topic)
 	require.NoError(t, err)
