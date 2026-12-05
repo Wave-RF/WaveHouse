@@ -172,6 +172,7 @@ func TestTenantBudgets_AFitKeepsRowsNewerThanItsReadingApart(t *testing.T) {
 	var c tenantBudgets
 	c.noteSize("s", 640, 100)
 	c.beginReading(map[string]uint64{"s": 3}, 650)
+	require.True(t, c.unfitted("s", 3))
 	c.fitSize("s", 3, 650, 64_000)
 	assert.Equal(t, int64((100+2*64_000)/3), c.meanSize("s"))
 
@@ -184,16 +185,41 @@ func TestTenantBudgets_AFitKeepsRowsNewerThanItsReadingApart(t *testing.T) {
 	for seq := uint64(651); seq <= 1650; seq++ {
 		busy.noteSize("s", seq, 100)
 	}
+	require.True(t, busy.unfitted("s", 100), "the rows stored since do not make the mean look complete")
 	busy.fitSize("s", 100, 650, 64_000)
 	assert.Equal(t, int64((1001*100+99*64_000)/1100), busy.meanSize("s"))
 
-	// A mean made after the reading began holds only rows past it.
+	// A subject with no mean at the reading: rows noted before the fit are
+	// told apart the same way. Two past the reading are counted on top of
+	// the two it found.
 	var late tenantBudgets
 	late.beginReading(map[string]uint64{"s": 2}, 650)
+	assert.Zero(t, late.meanSize("s"), "an empty mean is no size")
 	late.noteSize("s", 651, 100)
 	late.noteSize("s", 652, 100)
+	require.True(t, late.unfitted("s", 2))
 	late.fitSize("s", 2, 650, 64_000)
 	assert.Equal(t, int64((2*100+2*64_000)/4), late.meanSize("s"))
+
+	// And one at the reading's last sequence or under it, this process's own
+	// row answered late, is one of the waiting rows: the sample stands for
+	// the other, not for it again.
+	var own tenantBudgets
+	own.beginReading(map[string]uint64{"s": 2}, 650)
+	own.noteSize("s", 649, 100)
+	require.True(t, own.unfitted("s", 2))
+	own.fitSize("s", 2, 650, 64_000)
+	assert.Equal(t, int64((100+64_000)/2), own.meanSize("s"))
+
+	// The rows stored since a reading stay in the mean when it is trimmed
+	// to what that reading found waiting.
+	var kept tenantBudgets
+	kept.beginReading(map[string]uint64{"s": 1}, 650)
+	kept.fitSize("s", 1, 650, 64_000)
+	kept.noteSize("s", 651, 100)
+	kept.noteSize("s", 652, 100)
+	kept.trimSizes(map[string]uint64{"s": 1}, time.Now().Add(-time.Minute))
+	assert.Equal(t, int64((64_000+200)/3), kept.meanSize("s"))
 }
 
 // A topic with nothing waiting starts its mean afresh, unless a row was

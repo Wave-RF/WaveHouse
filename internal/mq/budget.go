@@ -343,7 +343,14 @@ func (b *tenantBudgets) unfitted(key string, waiting uint64) bool {
 	if m.retired {
 		return waiting > 0
 	}
-	return !m.fitted && m.n < int64(waiting) //nolint:gosec // G115: a subject's messages fit an int64
+	return !m.fitted && m.covered() < int64(waiting) //nolint:gosec // G115: a subject's messages fit an int64
+}
+
+// covered is how many of the rows the last reading counted as waiting the
+// mean counts: its rows less the ones noted since that reading, past its
+// last sequence. Under mu.
+func (m *sizeMean) covered() int64 {
+	return m.n - min(m.newer, m.n)
 }
 
 // fitSize fits subj's mean to the waiting messages the server has for it,
@@ -369,15 +376,8 @@ func (b *tenantBudgets) fitSize(subj string, waiting, last uint64, samples ...in
 		// not among the waiting ones it counted: the samples stand for
 		// the waiting rows the rest of the mean does not cover, and the
 		// newer rows stay on top.
-		newer := m.newer
-		if m.readSeq != last {
-			// No reading has begun at last for this mean: one made
-			// since, whose every row is past it.
-			newer = m.n
-		}
-		newer = min(newer, m.n)
-		if w, old := int64(waiting), m.n-newer; !m.fitted && old < w { //nolint:gosec // G115: a subject's messages fit an int64
-			m.sum, m.n, m.at = m.sum+sum/int64(len(samples))*(w-old), w+newer, time.Now()
+		if w, old := int64(waiting), m.covered(); !m.fitted && old < w { //nolint:gosec // G115: a subject's messages fit an int64
+			m.sum, m.n, m.at = m.sum+sum/int64(len(samples))*(w-old), w+m.n-old, time.Now()
 			m.fitSeq = last
 		}
 		m.fitted = true
@@ -406,19 +406,17 @@ func (b *tenantBudgets) meanSize(key string) int64 {
 // this, after the stream answered, are found in the mean's ring.
 func (b *tenantBudgets) beginReading(subjects map[string]uint64, last uint64) {
 	for subj := range subjects {
-		v, ok := b.sizes.Load(subj)
-		if !ok {
-			continue
-		}
-		m := v.(*sizeMean)
-		m.mu.Lock()
-		m.readSeq, m.newer = last, 0
-		for _, seq := range m.recent {
-			if seq > last {
-				m.newer++
+		// A subject with no mean yet gets an empty one, so that a row
+		// noted before the fit is told on it like any other: at or under
+		// last, one of the waiting rows; past it, a newer one.
+		b.live(subj, func(m *sizeMean) {
+			m.readSeq, m.newer = last, 0
+			for _, seq := range m.recent {
+				if seq > last {
+					m.newer++
+				}
 			}
-		}
-		m.mu.Unlock()
+		})
 	}
 }
 
@@ -432,12 +430,14 @@ func (b *tenantBudgets) trimSizes(waiting map[string]uint64, began time.Time) {
 		m := v.(*sizeMean)
 		w := int64(waiting[k.(string)]) //nolint:gosec // G115: a subject's messages fit an int64
 		m.mu.Lock()
-		if w > 0 && m.n > w {
+		// The rows noted since the reading are not among the waiting ones
+		// it counted, and stay on top of them.
+		if w += min(m.newer, m.n); w > 0 && m.n > w {
 			m.sum, m.n = m.sum/m.n*w, w
 		}
 		// Retired under the lock a store takes: a row stored after this
 		// finds the mean retired and starts a new one (live).
-		m.retired = w == 0 && m.at.Before(began)
+		m.retired = waiting[k.(string)] == 0 && m.at.Before(began)
 		drop := m.retired
 		m.mu.Unlock()
 		if drop {
