@@ -149,6 +149,31 @@ func TestTenantBudgets_AFewStoredRowsDoNotStandForABacklog(t *testing.T) {
 	assert.True(t, all.unfitted("acme.t", 6))
 }
 
+// A row stored after a reading and noted before that reading's fit is not one
+// of the waiting rows the reading counted: the samples stand for all of
+// those, and the newer row is counted on top, at its own size.
+func TestTenantBudgets_AFitKeepsRowsNewerThanItsReadingApart(t *testing.T) {
+	t.Parallel()
+	var b tenantBudgets
+	// The reading found two rows of 64,000 bytes, up to sequence 650. Before
+	// its fit, sequence 652 is stored and noted, at 100 bytes.
+	b.noteSize("s", 652, 100)
+	require.True(t, b.unfitted("s", 2))
+	b.fitSize("s", 2, 650, 64_000)
+	assert.Equal(t, int64((2*64_000+100)/3), b.meanSize("s"), "three rows wait: the two the reading found, and the new one")
+	// The older rows' own answers, coming late, are in the fit already.
+	b.noteSize("s", 649, 64_000)
+	b.noteSize("s", 650, 64_000)
+	assert.Equal(t, int64((2*64_000+100)/3), b.meanSize("s"))
+
+	// A row noted before the reading is one of the waiting ones: the
+	// samples stand for the rest only.
+	var c tenantBudgets
+	c.noteSize("s", 640, 100)
+	c.fitSize("s", 3, 650, 64_000)
+	assert.Equal(t, int64((100+2*64_000)/3), c.meanSize("s"))
+}
+
 // A topic with nothing waiting starts its mean afresh, unless a row was
 // stored on it after the reading that found it empty began.
 func TestTenantBudgets_AnEmptiedTopicStartsAfresh(t *testing.T) {

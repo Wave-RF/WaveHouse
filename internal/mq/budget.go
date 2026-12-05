@@ -153,6 +153,13 @@ type sizeMean struct {
 	// fitSeq is the stream's last sequence at that fit, 0 for none: the
 	// rows up to it that waited then are in the mean already.
 	fitSeq uint64
+	// recent is the stream sequences of the last rows noted, a ring written
+	// at next: a fit tells
+	// by it the rows stored since its reading from the ones the reading
+	// counted as waiting. It holds more rows than are stored on one
+	// subject between a reading and its fit, a few milliseconds.
+	recent [16]uint64
+	next   int
 	// retired is set, under mu, by the reading that drops the mean: nothing
 	// is added to it from then on (live).
 	retired bool
@@ -286,6 +293,8 @@ func (b *tenantBudgets) noteSize(subj string, seq uint64, size int64) {
 			return
 		}
 		m.sum, m.n, m.at = m.sum+size, m.n+1, time.Now()
+		m.recent[m.next%len(m.recent)] = seq
+		m.next++
 	})
 }
 
@@ -349,8 +358,19 @@ func (b *tenantBudgets) fitSize(subj string, waiting, last uint64, samples ...in
 		sum += size
 	}
 	b.live(subj, func(m *sizeMean) {
-		if w := int64(waiting); !m.fitted && m.n < w { //nolint:gosec // G115: a subject's messages fit an int64
-			m.sum, m.n, m.at = m.sum+sum/int64(len(samples))*(w-m.n), w, time.Now()
+		// The rows noted since the reading, past its last sequence, are
+		// not among the waiting ones it counted: the samples stand for
+		// the waiting rows the rest of the mean does not cover, and the
+		// newer rows stay on top.
+		var newer int64
+		for _, r := range m.recent {
+			if r > last {
+				newer++
+			}
+		}
+		newer = min(newer, m.n)
+		if w, old := int64(waiting), m.n-newer; !m.fitted && old < w { //nolint:gosec // G115: a subject's messages fit an int64
+			m.sum, m.n, m.at = m.sum+sum/int64(len(samples))*(w-old), w+newer, time.Now()
 			m.fitSeq = last
 		}
 		m.fitted = true
