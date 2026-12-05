@@ -587,12 +587,14 @@ func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, op
 		end(0, err)
 		return err
 	}
-	if err := e.publish(ctx, publishKindIngest, subj, e.partitions[p], false, data, opts); err != nil {
+	stored, err := e.publish(ctx, publishKindIngest, subj, e.partitions[p], false, data, opts)
+	if err != nil {
 		return err
 	}
-	// Only a stored row counts toward its topic's size: a refused one
-	// changes nothing of what waits.
-	if key, ok := natsTopicKey(e.topo.Prefix, subj); ok {
+	// Only a row this publish stored counts toward its topic's size, once:
+	// a refused one changes nothing of what waits, and neither does one the
+	// partition dropped as a duplicate of a row it holds.
+	if key, ok := natsTopicKey(e.topo.Prefix, subj); ok && stored {
 		e.usage.noteSize(key, messageSize(subj, len(data)))
 	}
 	return nil
@@ -617,7 +619,8 @@ func (e *ExternalNATS) DuplicateWindow(ctx context.Context) (time.Duration, erro
 // DeadLetter parks msg's data on the shared dead-letter stream under its
 // topic, with a fresh Nats-Msg-Id. It does not ack msg.
 func (e *ExternalNATS) DeadLetter(ctx context.Context, msg *Message, opts ...PublishOpt) error {
-	return e.publish(ctx, publishKindDLQ, e.topo.Prefix+".dlq."+msg.topicKey, e.dlq, true, msg.Data, opts)
+	_, err := e.publish(ctx, publishKindDLQ, e.topo.Prefix+".dlq."+msg.topicKey, e.dlq, true, msg.Data, opts)
+	return err
 }
 
 // publish stores data on subj, which stream should hold. With expect the
@@ -627,8 +630,10 @@ func (e *ExternalNATS) DeadLetter(ctx context.Context, msg *Message, opts ...Pub
 // stream. An ingest publish goes without: the partition republishes each row
 // with its headers, and the expectation would ride every copy to every
 // process reading the live feed. The publish, retries included, is one
-// mq.publish span of kind.
-func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, expect bool, data []byte, opts []PublishOpt) (err error) {
+// mq.publish span of kind. stored is whether this publish put a row on the
+// stream, false when the stream answered that it held the message id
+// already.
+func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, expect bool, data []byte, opts []PublishOpt) (stored bool, err error) {
 	spanCtx, end := beginPublish(ctx, kind)
 	attempts := 0
 	defer func() { end(attempts, err) }()
@@ -662,24 +667,27 @@ func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, e
 		cancel()
 		if err == nil && ack.Stream != stream {
 			e.lostTopology("the subject is held by another stream than " + stream)
-			return fmt.Errorf("%w: %s was stored by stream %s, not %s", ErrUnavailable, subj, ack.Stream, stream)
+			return false, fmt.Errorf("%w: %s was stored by stream %s, not %s", ErrUnavailable, subj, ack.Stream, stream)
 		}
 		if err == nil {
-			return nil
+			// A duplicate on the first attempt is a row an earlier publish
+			// stored. One on a later attempt is taken for this publish's
+			// own, stored by an attempt that got no answer.
+			return !ack.Duplicate || attempt > 0, nil
 		}
 		if ctx.Err() != nil {
-			return fmt.Errorf("publish: %w", ctx.Err())
+			return false, fmt.Errorf("publish: %w", ctx.Err())
 		}
 		if !noAnswer(err) || attempt == publishRetries {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("publish: %w", ctx.Err())
+			return false, fmt.Errorf("publish: %w", ctx.Err())
 		case <-time.After(publishRetryWait):
 		}
 	}
-	return e.publishError(stream, err)
+	return false, e.publishError(stream, err)
 }
 
 // noAnswer reports a publish that got no answer: it may or may not have been

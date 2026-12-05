@@ -173,6 +173,32 @@ func TestExternalNATS_AFreshProcessChargesAWideBacklogToItsTenant(t *testing.T) 
 	require.ErrorIs(t, fresh.Publish(t.Context(), wide, []byte("x")), ErrQueueFull)
 }
 
+// A publish the partition drops as a duplicate stores no row, and adds no size
+// sample: a client that repeats an idempotency key with small bodies does not
+// shrink what its tenant's waiting rows are taken to weigh.
+func TestExternalNATS_ADuplicatePublishAddsNoSizeSample(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	topic := Topic{Tenant: "acme", Table: "dup"}
+	subj, _, err := natsIngestSubject("wh", 4, 8, topic)
+	require.NoError(t, err)
+	key, ok := natsTopicKey("wh", subj)
+	require.True(t, ok)
+	wide := bytes.Repeat([]byte("x"), 64<<10)
+	require.NoError(t, e.Publish(t.Context(), topic, wide, WithIdempotencyKey("order-1")))
+	mean := e.usage.meanSize(key)
+	require.Greater(t, mean, int64(64<<10))
+	for range 64 {
+		require.NoError(t, e.Publish(t.Context(), topic, []byte("x"), WithIdempotencyKey("order-1")), "a duplicate is still a success")
+	}
+	assert.Equal(t, uint64(1), f.streamMsgs(t, shippedPartition(mustPartition(topic))), "one row is stored")
+	assert.Equal(t, mean, e.usage.meanSize(key), "and one size counted")
+	// A new row counts as before.
+	require.NoError(t, e.Publish(t.Context(), topic, wide, WithIdempotencyKey("order-2")))
+	assert.Equal(t, mean, e.usage.meanSize(key))
+}
+
 // A process that publishes nothing reads nothing, and a tenant with no budget
 // recorded is never refused by one.
 func TestExternalNATS_NoBudgetNoRefusal(t *testing.T) {

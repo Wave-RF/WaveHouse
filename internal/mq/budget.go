@@ -141,18 +141,37 @@ type sizeMean struct {
 	// fitted is whether samples of the server's messages were mixed in
 	// for the waiting rows the mean did not count (fitSize).
 	fitted bool
+	// retired is set, under mu, by the reading that drops the mean: nothing
+	// is added to it from then on (live).
+	retired bool
 }
 
 // noteSize counts one stored message of size bytes toward key's mean.
 func (b *tenantBudgets) noteSize(key string, size int64) {
-	v, ok := b.sizes.Load(key)
-	if !ok {
-		v, _ = b.sizes.LoadOrStore(key, &sizeMean{})
+	b.live(key, func(m *sizeMean) { m.sum, m.n, m.at = m.sum+size, m.n+1, time.Now() })
+}
+
+// live runs change on key's mean, under its lock, making one if key has none.
+// A mean that trimSizes has retired is never changed: its entry is dropped
+// and a new one made, so a row stored while a reading drops its topic's mean
+// starts the new mean and is not lost with the old one.
+func (b *tenantBudgets) live(key string, change func(m *sizeMean)) {
+	for {
+		v, ok := b.sizes.Load(key)
+		if !ok {
+			v, _ = b.sizes.LoadOrStore(key, &sizeMean{})
+		}
+		m := v.(*sizeMean)
+		m.mu.Lock()
+		if m.retired {
+			m.mu.Unlock()
+			b.sizes.CompareAndDelete(key, m)
+			continue
+		}
+		change(m)
+		m.mu.Unlock()
+		return
 	}
-	m := v.(*sizeMean)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.sum, m.n, m.at = m.sum+size, m.n+1, time.Now()
 }
 
 // unfitted reports whether key's mean stands for fewer rows than the waiting
@@ -167,6 +186,9 @@ func (b *tenantBudgets) unfitted(key string, waiting uint64) bool {
 	m := v.(*sizeMean)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.retired {
+		return waiting > 0
+	}
 	return !m.fitted && m.n < int64(waiting) //nolint:gosec // G115: a subject's messages fit an int64
 }
 
@@ -183,14 +205,12 @@ func (b *tenantBudgets) fitSize(key string, waiting uint64, samples ...int64) {
 	for _, size := range samples {
 		sum += size
 	}
-	v, _ := b.sizes.LoadOrStore(key, &sizeMean{})
-	m := v.(*sizeMean)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if w := int64(waiting); !m.fitted && m.n < w { //nolint:gosec // G115: a subject's messages fit an int64
-		m.sum, m.n, m.at = m.sum+sum/int64(len(samples))*(w-m.n), w, time.Now()
-	}
-	m.fitted = true
+	b.live(key, func(m *sizeMean) {
+		if w := int64(waiting); !m.fitted && m.n < w { //nolint:gosec // G115: a subject's messages fit an int64
+			m.sum, m.n, m.at = m.sum+sum/int64(len(samples))*(w-m.n), w, time.Now()
+		}
+		m.fitted = true
+	})
 }
 
 // meanSize is the mean size of key's messages, 0 when none is known.
@@ -202,7 +222,7 @@ func (b *tenantBudgets) meanSize(key string) int64 {
 	m := v.(*sizeMean)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.n == 0 {
+	if m.n == 0 || m.retired {
 		return 0
 	}
 	return m.sum / m.n
@@ -218,13 +238,16 @@ func (b *tenantBudgets) trimSizes(waiting map[string]uint64, began time.Time) {
 		m := v.(*sizeMean)
 		w := int64(waiting[k.(string)]) //nolint:gosec // G115: a subject's messages fit an int64
 		m.mu.Lock()
-		old := m.at.Before(began)
 		if w > 0 && m.n > w {
 			m.sum, m.n = m.sum/m.n*w, w
 		}
+		// Retired under the lock a store takes: a row stored after this
+		// finds the mean retired and starts a new one (live).
+		m.retired = w == 0 && m.at.Before(began)
+		drop := m.retired
 		m.mu.Unlock()
-		if w == 0 && old {
-			b.sizes.Delete(k)
+		if drop {
+			b.sizes.CompareAndDelete(k, m)
 		}
 		return true
 	})
