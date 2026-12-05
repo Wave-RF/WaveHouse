@@ -479,10 +479,10 @@ func TestRoles_SeparateProcesses(t *testing.T) {
 	// acked when it died is redelivered at the takeover and written again,
 	// which is at-least-once delivery after a crash and not what this
 	// asserts. wavehouse_ingest_rows_held is the process's own live count of
-	// rows delivered to it and not yet settled.
+	// rows delivered to it and not yet settled, and a row leaves it only
+	// once its DoubleAck has returned, so at 0 the server has every ack.
 	require.Eventually(t, func() bool { return metricSum(t, ingestC, `wavehouse_ingest_rows_held`) == 0 },
 		30*time.Second, 100*time.Millisecond, "C still holds rows it has not settled")
-	time.Sleep(500 * time.Millisecond) // the acks it has just sent land
 	ingestC.kill(t)
 	killed := time.Now()
 	require.Eventually(t, func() bool { return shardsSplit(t, ingestB, ingestF) }, membershipLease+30*time.Second, 250*time.Millisecond,

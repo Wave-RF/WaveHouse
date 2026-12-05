@@ -36,8 +36,8 @@ import (
 // The server reports a stream's bytes, and its messages per subject, not its
 // bytes per subject. A partition's bytes are shared out among its subjects by
 // each one's messages times the mean size of its messages (shareBytes): of
-// the rows this process has had stored on it, as many of the latest as it
-// has waiting (sizeMean), starting, for a subject it has stored nothing on,
+// the rows this process has had stored on it, weighed as no more rows than
+// it has waiting (sizeMean), starting, for a subject it has stored nothing on,
 // from the subject's oldest and newest stored messages, which it reads from
 // the server once (learnSizes). The shares add up to the partition's real
 // bytes. It is an estimate: a process that stored only some of a topic's
@@ -126,9 +126,10 @@ type tenantBudgets struct {
 }
 
 // sizeMean is the mean size of a topic's waiting messages, as near as this
-// process can tell: of the rows it has had stored on the topic, counting no
-// more of them than the topic has waiting, so the rows already written age
-// out of it and each new row weighs what it does in the backlog. A few small
+// process can tell: of the rows it has had stored on the topic, weighed as
+// no more rows than the topic has waiting (trimSizes keeps the mean and cuts
+// its weight), so the rows already written fade out of it as new ones are
+// stored, each weighing what it does in the backlog. A few small
 // rows sent after many wide ones move it only as far as they move what
 // waits. Before the process has stored any, it starts from samples of the
 // server's own messages, weighed as the whole backlog (learnSizes).
@@ -182,8 +183,8 @@ func (b *tenantBudgets) meanSize(key string) int64 {
 }
 
 // trimSizes fits every mean to a reading begun at began, which found waiting
-// messages by topic key. A mean counts no more rows than its topic has
-// waiting: the older ones are written, and are scaled out. A topic with none
+// messages by topic key. A mean weighs no more rows than its topic has
+// waiting: its value is kept, and its weight cut to that. A topic with none
 // waiting loses its mean, its next messages starting a new one, unless a row
 // was stored on it since the reading began.
 func (b *tenantBudgets) trimSizes(waiting map[string]uint64, began time.Time) {
