@@ -153,11 +153,15 @@ type sizeMean struct {
 	// fitSeq is the stream's last sequence at that fit, 0 for none: the
 	// rows up to it that waited then are in the mean already.
 	fitSeq uint64
-	// recent is the stream sequences of the last rows noted, a ring written
-	// at next: a fit tells
-	// by it the rows stored since its reading from the ones the reading
-	// counted as waiting. It holds more rows than are stored on one
-	// subject between a reading and its fit, a few milliseconds.
+	// readSeq is the stream's last sequence at the reading in progress,
+	// or the last one, and newer how many rows noted since are past it: a
+	// fit tells by them the rows stored since its reading from the ones
+	// the reading counted as waiting (beginReading).
+	readSeq uint64
+	newer   int64
+	// recent is the stream sequences of the last rows noted, a ring
+	// written at next. It covers the moment between a reading's answer
+	// and beginReading, which newer cannot.
 	recent [16]uint64
 	next   int
 	// retired is set, under mu, by the reading that drops the mean: nothing
@@ -295,6 +299,9 @@ func (b *tenantBudgets) noteSize(subj string, seq uint64, size int64) {
 		m.sum, m.n, m.at = m.sum+size, m.n+1, time.Now()
 		m.recent[m.next%len(m.recent)] = seq
 		m.next++
+		if seq > m.readSeq {
+			m.newer++
+		}
 	})
 }
 
@@ -362,11 +369,11 @@ func (b *tenantBudgets) fitSize(subj string, waiting, last uint64, samples ...in
 		// not among the waiting ones it counted: the samples stand for
 		// the waiting rows the rest of the mean does not cover, and the
 		// newer rows stay on top.
-		var newer int64
-		for _, r := range m.recent {
-			if r > last {
-				newer++
-			}
+		newer := m.newer
+		if m.readSeq != last {
+			// No reading has begun at last for this mean: one made
+			// since, whose every row is past it.
+			newer = m.n
 		}
 		newer = min(newer, m.n)
 		if w, old := int64(waiting), m.n-newer; !m.fitted && old < w { //nolint:gosec // G115: a subject's messages fit an int64
@@ -390,6 +397,29 @@ func (b *tenantBudgets) meanSize(key string) int64 {
 		return 0
 	}
 	return m.sum / m.n
+}
+
+// beginReading tells the mean of every subject a stream has rows waiting on
+// that the stream was read at last: from here to the fit, which follows the
+// sampling of as many as budgetLearnPerReading subjects, each mean counts
+// the rows it notes past last, exactly. The rows noted in the moment before
+// this, after the stream answered, are found in the mean's ring.
+func (b *tenantBudgets) beginReading(subjects map[string]uint64, last uint64) {
+	for subj := range subjects {
+		v, ok := b.sizes.Load(subj)
+		if !ok {
+			continue
+		}
+		m := v.(*sizeMean)
+		m.mu.Lock()
+		m.readSeq, m.newer = last, 0
+		for _, seq := range m.recent {
+			if seq > last {
+				m.newer++
+			}
+		}
+		m.mu.Unlock()
+	}
 }
 
 // trimSizes fits every mean to a reading begun at began, which found waiting
@@ -563,6 +593,7 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 			return nil, fmt.Errorf("stream %s: %w", name, e.apiError(err))
 		}
 		maps.Copy(waiting, info.State.Subjects)
+		b.beginReading(info.State.Subjects, info.State.LastSeq)
 		window = max(window, info.Config.Duplicates)
 		b.seen.LoadOrStore(name, info.State.LastSeq)
 		e.learnSizes(ctx, name, info.State.LastSeq, info.State.Subjects)

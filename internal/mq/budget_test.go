@@ -158,6 +158,7 @@ func TestTenantBudgets_AFitKeepsRowsNewerThanItsReadingApart(t *testing.T) {
 	// The reading found two rows of 64,000 bytes, up to sequence 650. Before
 	// its fit, sequence 652 is stored and noted, at 100 bytes.
 	b.noteSize("s", 652, 100)
+	b.beginReading(map[string]uint64{"s": 2}, 650)
 	require.True(t, b.unfitted("s", 2))
 	b.fitSize("s", 2, 650, 64_000)
 	assert.Equal(t, int64((2*64_000+100)/3), b.meanSize("s"), "three rows wait: the two the reading found, and the new one")
@@ -170,8 +171,29 @@ func TestTenantBudgets_AFitKeepsRowsNewerThanItsReadingApart(t *testing.T) {
 	// samples stand for the rest only.
 	var c tenantBudgets
 	c.noteSize("s", 640, 100)
+	c.beginReading(map[string]uint64{"s": 3}, 650)
 	c.fitSize("s", 3, 650, 64_000)
 	assert.Equal(t, int64((100+2*64_000)/3), c.meanSize("s"))
+
+	// A busy subject, with far more rows stored between the reading and its
+	// fit than a ring could hold: every one is counted apart, exactly. The
+	// reading found one small row of this process's and 99 wide ones.
+	var busy tenantBudgets
+	busy.noteSize("s", 640, 100)
+	busy.beginReading(map[string]uint64{"s": 100}, 650)
+	for seq := uint64(651); seq <= 1650; seq++ {
+		busy.noteSize("s", seq, 100)
+	}
+	busy.fitSize("s", 100, 650, 64_000)
+	assert.Equal(t, int64((1001*100+99*64_000)/1100), busy.meanSize("s"))
+
+	// A mean made after the reading began holds only rows past it.
+	var late tenantBudgets
+	late.beginReading(map[string]uint64{"s": 2}, 650)
+	late.noteSize("s", 651, 100)
+	late.noteSize("s", 652, 100)
+	late.fitSize("s", 2, 650, 64_000)
+	assert.Equal(t, int64((2*100+2*64_000)/4), late.meanSize("s"))
 }
 
 // A topic with nothing waiting starts its mean afresh, unless a row was
