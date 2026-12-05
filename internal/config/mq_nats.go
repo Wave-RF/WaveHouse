@@ -147,12 +147,6 @@ func (c *Config) natsWarnings() []string {
 	if c.MQ.Backend != MQNATS && c.MQ.NATS.isSet() {
 		out = append(out, fmt.Sprintf("mq.nats is set but mq.backend=%s: the block is ignored", c.MQ.Backend))
 	}
-	if c.MQ.Backend == MQNATS {
-		// WARN although it is by design and fires on every nats boot: the
-		// key is required in every tenant's config.json, so an operator
-		// setting a budget there must hear it does nothing (#613).
-		out = append(out, "mq.max_bytes_gb (settings directory) is not applied with mq.backend=nats: a tenant's queue is bounded by its partition stream's limits, which are the operator's")
-	}
 	if c.Coord.Backend != CoordNATS && c.Coord.NATS != (CoordNATSConfig{}) {
 		out = append(out, fmt.Sprintf("coord.nats is set but coord.backend=%s: the block is ignored", c.Coord.Backend))
 	}

@@ -55,6 +55,9 @@ type NATSConfig struct {
 	// activeWithin how recently a unit's durable must have delivered or had an
 	// ack to count as someone's (default its pinned_ttl).
 	recheckEvery, activeWithin time.Duration
+	// budgetEvery overrides how often the tenants' waiting bytes are read
+	// (tests).
+	budgetEvery time.Duration
 }
 
 // NATSTLS is the client side of TLS to the NATS servers.
@@ -114,8 +117,10 @@ type ExternalNATS struct {
 	units      []natsUnit
 	extras     atomic.Pointer[[]natsUnit]
 
-	budgets    sync.Map // tenant.ID → int64
-	budgetNote sync.Once
+	budgets sync.Map // tenant.ID → int64
+	// usage is what each tenant has waiting on the partitions, read while
+	// this process publishes, against those budgets (budget.go).
+	usage tenantBudgets
 	// replayWindows holds each tenant's replay window as last set, and
 	// warnedGap, per tenant warned about, the window it was warned for.
 	replayWindows sync.Map // tenant.ID → time.Duration
@@ -243,7 +248,7 @@ func NewNATS(ctx context.Context, cfg NATSConfig) (*ExternalNATS, error) {
 	e.stopping, e.stop = context.WithCancel(context.Background()) //nolint:gosec // G118: Close calls it
 	go func() {
 		defer observability.Crash("mq_external")
-		e.watch(orDefault(cfg.recheckEvery, topologyRecheck))
+		e.watch(orDefault(cfg.recheckEvery, topologyRecheck), orDefault(cfg.budgetEvery, budgetSampleEvery))
 		close(e.loopDone)
 	}()
 	return e, nil
@@ -426,14 +431,19 @@ func (e *ExternalNATS) readExtras(ctx context.Context) error {
 	return nil
 }
 
-// watch re-checks the topology until Close.
-func (e *ExternalNATS) watch(recheck time.Duration) {
+// watch re-checks the topology, and reads the tenants' waiting bytes, until
+// Close.
+func (e *ExternalNATS) watch(recheck, budget time.Duration) {
 	topology := time.NewTicker(recheck)
 	defer topology.Stop()
+	budgets := time.NewTicker(budget)
+	defer budgets.Stop()
 	for {
 		select {
 		case <-e.stopping.Done():
 			return
+		case <-budgets.C:
+			e.sampleBudgets()
 		case <-topology.C:
 			e.recheck()
 		case <-e.rechecks:
@@ -560,12 +570,22 @@ func (e *ExternalNATS) track(stop func()) (untrack func()) {
 // by the topology's PublishTimeout per attempt. A publish that gets no answer
 // is sent again up to twice with the same Nats-Msg-Id — the caller's
 // WithIdempotencyKey when given — which the partition's duplicate window
-// stores once. A partition at max_bytes, or a topic at its
-// max_msgs_per_subject, is ErrQueueFull; no answer, a lost connection, or a
+// stores once. A tenant over its byte budget (SetMaxBytes), a partition at
+// max_bytes, or a topic at its max_msgs_per_subject, is ErrQueueFull; no answer, a lost connection, or a
 // partition stream that is gone is ErrUnavailable. It never creates anything.
 func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, opts ...PublishOpt) error {
 	subj, p, err := natsIngestSubject(e.topo.Prefix, e.topo.Partitions, e.topo.Shards, topic)
 	if err != nil {
+		return err
+	}
+	e.usage.publishes.Store(true)
+	if key, ok := natsTopicKey(e.topo.Prefix, subj); ok {
+		e.usage.noteSize(key, len(data))
+	}
+	if err := e.overBudget(topic.Tenant); err != nil {
+		// Counted and traced as the publish it refused.
+		_, end := beginPublish(ctx, publishKindIngest)
+		end(0, err)
 		return err
 	}
 	return e.publish(ctx, publishKindIngest, subj, e.partitions[p], false, data, opts)
@@ -1020,17 +1040,15 @@ func (e *ExternalNATS) ReplaySince(ctx context.Context, topic Topic, since time.
 	return e.apiError(src.replay(ctx, since, send))
 }
 
-// SetMaxBytes records tenant id's budget and enforces nothing: the tenants of
-// a partition share its max_bytes, and max_msgs_per_subject caps each topic.
-// The first call says so in the log.
+// SetMaxBytes records tenant id's budget: the bytes it may have waiting on
+// the partitions, all of them together, before its publishes are refused
+// (budget.go). The tenants of a partition still share its max_bytes, and
+// max_msgs_per_subject still caps each topic. It changes nothing on the
+// server.
 func (e *ExternalNATS) SetMaxBytes(_ context.Context, id tenant.ID, maxBytes int64) error {
 	if _, err := tenant.Parse(string(id)); err != nil {
 		return fmt.Errorf("tenant: %w", err)
 	}
-	e.budgetNote.Do(func() {
-		slog.Info("mq: tenant byte budgets (mq.max_bytes_gb) are recorded, not enforced, on external NATS; a partition's max_bytes is shared by its tenants",
-			"component", "nats", "partitions", e.topo.Partitions)
-	})
 	e.budgets.Store(id, maxBytes)
 	return nil
 }

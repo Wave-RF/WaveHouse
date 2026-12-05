@@ -218,9 +218,8 @@ func TestValidate_SplitsBootOnNATS(t *testing.T) {
 func TestWarnings_MQNATS(t *testing.T) {
 	t.Parallel()
 	const (
-		maxBytes = "mq.max_bytes_gb (settings directory) is not applied with mq.backend=nats"
-		cache    = "cache.backend=local"
-		dedupe   = "dedupe.backend=pebble"
+		cache  = "cache.backend=local"
+		dedupe = "dedupe.backend=pebble"
 	)
 	warnings := func(roles ...Role) []string {
 		cfg := natsBackends()
@@ -228,7 +227,7 @@ func TestWarnings_MQNATS(t *testing.T) {
 		require.NoError(t, cfg.Validate())
 		var got []string
 		for _, w := range cfg.Warnings() {
-			for _, key := range []string{maxBytes, cache, dedupe} {
+			for _, key := range []string{cache, dedupe} {
 				if strings.HasPrefix(w, key) {
 					got = append(got, key)
 				}
@@ -237,5 +236,5 @@ func TestWarnings_MQNATS(t *testing.T) {
 		require.Len(t, got, len(cfg.Warnings()), "every warning is one of the known ones")
 		return got
 	}
-	assert.Equal(t, []string{maxBytes, cache, dedupe}, warnings(AllRoles()...))
+	assert.Equal(t, []string{cache, dedupe}, warnings(AllRoles()...))
 }
