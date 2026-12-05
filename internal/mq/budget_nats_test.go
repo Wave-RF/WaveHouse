@@ -118,6 +118,38 @@ func TestExternalNATS_ANearlyFullPartitionRefusesItsLargestTenant(t *testing.T) 
 	require.NoError(t, e.Publish(t.Context(), other, []byte("x")))
 }
 
+// A process that has published nothing for a tenant with a wide backlog, as
+// one just started has not, learns the size of that tenant's rows from the
+// server: it refuses that tenant, and not the neighbour whose small rows are
+// all it has published.
+func TestExternalNATS_AFreshProcessChargesAWideBacklogToItsTenant(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	old := f.broker(t, nil)
+	wide := Topic{Tenant: "acme", Table: "wide"}
+	p := mustPartition(wide)
+	narrow := samePartition(t, "globex", p)
+	row := bytes.Repeat([]byte("x"), 64<<10)
+	for range 10 {
+		require.NoError(t, old.Publish(t.Context(), wide, row))
+	}
+
+	fresh := f.broker(t, func(c *NATSConfig) { c.budgetEvery = 50 * time.Millisecond })
+	require.NoError(t, fresh.SetMaxBytes(t.Context(), "acme", 256<<10))
+	require.NoError(t, fresh.SetMaxBytes(t.Context(), "globex", 256<<10))
+	for range 1000 {
+		require.NoError(t, fresh.Publish(t.Context(), narrow, []byte(`{"id":1}`)), "the tenant with small rows is never the one refused")
+	}
+	require.Eventually(t, func() bool {
+		r := fresh.usage.reading.Load()
+		return r != nil && r.waiting["acme"] > 600<<10
+	}, 5*time.Second, 20*time.Millisecond, "the wide rows are charged to their tenant")
+	r := fresh.usage.reading.Load()
+	assert.Less(t, r.waiting["globex"], int64(256<<10), "and not to its neighbour: %d", r.waiting["globex"])
+	require.NoError(t, fresh.Publish(t.Context(), narrow, []byte(`{"id":2}`)))
+	require.ErrorIs(t, fresh.Publish(t.Context(), wide, []byte("x")), ErrQueueFull)
+}
+
 // A process that publishes nothing reads nothing, and a tenant with no budget
 // recorded is never refused by one.
 func TestExternalNATS_NoBudgetNoRefusal(t *testing.T) {

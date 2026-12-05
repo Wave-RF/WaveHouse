@@ -2,6 +2,7 @@ package mq
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -32,9 +33,10 @@ import (
 //
 // The server reports a stream's bytes, and its messages per subject, not its
 // bytes per subject. A partition's bytes are shared out among its subjects by
-// each one's messages times the mean size of what this process has published
-// to it; a subject it has published nothing to counts at the partition's
-// mean. The shares always add up to the partition's real bytes.
+// each one's messages times the mean size of its messages (shareBytes): of
+// what this process has published to it, or, for a subject it has published
+// nothing to, of the subject's last stored message, which it reads from the
+// server once (learnSizes). The shares add up to the partition's real bytes.
 
 const (
 	// budgetSampleEvery is how often a publishing process reads what waits
@@ -55,6 +57,12 @@ const (
 	// budgetSizeWeight is the weight, as a divisor, a publish has in a
 	// topic's mean size.
 	budgetSizeWeight = 8
+	// budgetLearnPerReading is how many subjects of unknown size one
+	// reading of a partition asks the server about.
+	budgetLearnPerReading = 32
+	// budgetMessageOverhead is roughly what the server stores for a message
+	// besides its subject and payload: its headers and record framing.
+	budgetMessageOverhead = 64
 )
 
 // budgetReading is what waited on the partitions at one time.
@@ -104,19 +112,19 @@ type tenantBudgets struct {
 	failing bool
 }
 
-// noteSize counts one publish of size bytes toward key's mean.
-func (b *tenantBudgets) noteSize(key string, size int) {
+// noteSize counts one message of size bytes toward key's mean.
+func (b *tenantBudgets) noteSize(key string, size int64) {
 	v, ok := b.sizes.Load(key)
 	if !ok {
 		first := &atomic.Int64{}
-		first.Store(int64(size))
+		first.Store(size)
 		if v, ok = b.sizes.LoadOrStore(key, first); !ok {
 			return
 		}
 	}
 	mean := v.(*atomic.Int64)
 	old := mean.Load()
-	mean.Store(old + (int64(size)-old)/budgetSizeWeight)
+	mean.Store(old + (size-old)/budgetSizeWeight)
 }
 
 // meanSize is the mean size of this process's publishes to key, 0 for none.
@@ -155,38 +163,61 @@ func (r *budgetReading) overBudget(id tenant.ID, budget int64, stream string) er
 	return nil
 }
 
-// shareBytes splits a partition's bytes among the tenants of its subjects:
-// each subject's share is its messages times its mean size, a subject of no
-// known size counting at the partition's mean, scaled so the shares add up
-// to bytes. subjects is messages by subject; size is a subject's mean size,
-// 0 when unknown, and owner its tenant, false for a subject that is no
+// shareBytes splits a partition's bytes among the tenants of its subjects.
+// subjects is messages by subject; size is a subject's mean message size, 0
+// when unknown, and owner its tenant, false for a subject that is no
 // tenant's topic.
+//
+// A subject of known size is charged its messages times that size. When
+// every subject's size is known, the charges are scaled so they add up to
+// bytes: the server stores a little more than was published. Subjects of
+// unknown size split what the known ones leave, by their messages, so a
+// tenant whose rows this process knows to be small is never charged for
+// another's wide ones it has yet to learn of. Only where the known charges
+// already pass bytes are the unknown ones counted at the partition's mean,
+// and everything scaled.
 func shareBytes(bytes, msgs uint64, subjects map[string]uint64, size func(subj string) int64, owner func(subj string) (tenant.ID, bool)) map[tenant.ID]int64 {
 	shares := make(map[tenant.ID]int64)
 	if bytes == 0 || msgs == 0 {
 		return shares
 	}
-	mean := float64(bytes) / float64(msgs)
-	weights := make(map[tenant.ID]float64)
-	var total float64
+	known, unknown := make(map[tenant.ID]float64), make(map[tenant.ID]float64)
+	var knownBytes, unknownMsgs float64
 	for subj, n := range subjects {
 		id, ok := owner(subj)
 		if !ok {
 			continue
 		}
-		each := float64(size(subj))
-		if each <= 0 {
-			each = mean
+		if each := float64(size(subj)); each > 0 {
+			known[id] += float64(n) * each
+			knownBytes += float64(n) * each
+		} else {
+			unknown[id] += float64(n)
+			unknownMsgs += float64(n)
 		}
-		w := float64(n) * each
-		weights[id] += w
-		total += w
 	}
-	if total <= 0 {
-		return shares
-	}
-	for id, w := range weights {
-		shares[id] = int64(float64(bytes) * w / total)
+	total := float64(bytes)
+	switch {
+	case unknownMsgs == 0 && knownBytes > 0:
+		for id, w := range known {
+			shares[id] = int64(total * w / knownBytes)
+		}
+	case knownBytes < total:
+		for id, w := range known {
+			shares[id] = int64(w)
+		}
+		for id, n := range unknown {
+			shares[id] += int64((total - knownBytes) * n / unknownMsgs)
+		}
+	default:
+		mean := total / float64(msgs)
+		all := knownBytes + unknownMsgs*mean
+		for id, w := range known {
+			shares[id] = int64(total * w / all)
+		}
+		for id, n := range unknown {
+			shares[id] += int64(total * n * mean / all)
+		}
 	}
 	return shares
 }
@@ -246,6 +277,7 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 			delete(b.streams, name)
 			return nil, fmt.Errorf("stream %s: %w", name, e.apiError(err))
 		}
+		e.learnSizes(ctx, name, info.State.Subjects)
 		shares := shareBytes(info.State.Bytes, info.State.Msgs, info.State.Subjects,
 			func(subj string) int64 {
 				key, _ := natsTopicKey(e.topo.Prefix, subj)
@@ -265,6 +297,65 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 		}
 	}
 	return r, nil
+}
+
+// learnSizes gives a size to subjects with waiting messages that this process
+// has published nothing to, from each one's last stored message: after a
+// restart, or in a process other processes' tenants never reach, a backlog
+// is otherwise of unknown width. At most budgetLearnPerReading a reading; a
+// message gone meanwhile, or a read that fails, leaves the subject unknown
+// for now.
+func (e *ExternalNATS) learnSizes(ctx context.Context, stream string, subjects map[string]uint64) {
+	b := &e.usage
+	asked := 0
+	for _, subj := range slices.Sorted(maps.Keys(subjects)) {
+		key, ok := natsTopicKey(e.topo.Prefix, subj)
+		if !ok || b.meanSize(key) > 0 {
+			continue
+		}
+		if asked++; asked > budgetLearnPerReading {
+			return
+		}
+		payload, ok := e.lastPayload(ctx, stream, subj)
+		if !ok {
+			continue
+		}
+		size := &atomic.Int64{}
+		size.Store(messageSize(subj, payload))
+		b.sizes.LoadOrStore(key, size)
+	}
+}
+
+// lastPayload is the size of the last message stream holds on subj, false
+// when it holds none or could not say. It asks the stream itself (the
+// message-get request the wavehouse user is granted per stream), as an SSE
+// replay's read of the waiting rows does.
+func (e *ExternalNATS) lastPayload(ctx context.Context, stream, subj string) (int, bool) {
+	body, err := json.Marshal(struct {
+		LastBySubject string `json:"last_by_subj"`
+	}{subj})
+	if err != nil {
+		return 0, false
+	}
+	m, err := e.nc.RequestWithContext(ctx, e.apiPrefix+"STREAM.MSG.GET."+stream, body)
+	if err != nil {
+		return 0, false
+	}
+	var resp struct {
+		Message *struct {
+			Data []byte `json:"data"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(m.Data, &resp); err != nil || resp.Message == nil {
+		return 0, false
+	}
+	return len(resp.Message.Data), true
+}
+
+// messageSize is roughly what the server stores for a message of payload
+// bytes on subj.
+func messageSize(subj string, payload int) int64 {
+	return int64(len(subj) + payload + budgetMessageOverhead)
 }
 
 // reportBudgets logs the tenants refused since the last reading and the ones

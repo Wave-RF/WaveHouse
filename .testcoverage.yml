@@ -108,6 +108,7 @@ exclude:
       - ^internal/mq/nats_permprobe\.go$
       - ^internal/mq/subject_nats\.go$
       - ^internal/mq/external(_consumer)?\.go$
+      - ^internal/mq/budget\.go$
       - ^internal/mq/lease\.go$
       - ^cmd/wavehouse/mq\.go$
       # Their wiring, apart from wire.go for this: the NATS queue and lease

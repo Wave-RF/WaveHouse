@@ -246,9 +246,10 @@ func NewNATS(ctx context.Context, cfg NATSConfig) (*ExternalNATS, error) {
 		return nil, fmt.Errorf("register mq gauges: %w", err)
 	}
 	e.stopping, e.stop = context.WithCancel(context.Background()) //nolint:gosec // G118: Close calls it
+	e.usage.every = orDefault(cfg.budgetEvery, budgetSampleEvery)
 	go func() {
 		defer observability.Crash("mq_external")
-		e.watch(orDefault(cfg.recheckEvery, topologyRecheck), orDefault(cfg.budgetEvery, budgetSampleEvery))
+		e.watch(orDefault(cfg.recheckEvery, topologyRecheck), e.usage.every)
 		close(e.loopDone)
 	}()
 	return e, nil
@@ -436,7 +437,6 @@ func (e *ExternalNATS) readExtras(ctx context.Context) error {
 func (e *ExternalNATS) watch(recheck, budget time.Duration) {
 	topology := time.NewTicker(recheck)
 	defer topology.Stop()
-	e.usage.every = budget
 	budgets := time.NewTicker(budget)
 	defer budgets.Stop()
 	for {
@@ -582,7 +582,7 @@ func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, op
 	}
 	e.usage.publishes.Store(true)
 	if key, ok := natsTopicKey(e.topo.Prefix, subj); ok {
-		e.usage.noteSize(key, len(data))
+		e.usage.noteSize(key, messageSize(subj, len(data)))
 	}
 	if err := e.usage.current(time.Now()).overBudget(topic.Tenant, e.MaxBytes(topic.Tenant), e.partitions[p]); err != nil {
 		// Counted and traced as the publish it refused.

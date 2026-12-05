@@ -14,8 +14,8 @@ import (
 )
 
 // A partition's bytes are shared out by each subject's messages times its
-// mean size, so a tenant with few wide rows is charged for them and one with
-// many narrow rows is not; the shares add up to the partition's bytes.
+// mean size, so a tenant with few wide rows is charged for their size and
+// one with many narrow rows is not charged as if they were wide.
 func TestShareBytes(t *testing.T) {
 	t.Parallel()
 	owner := func(subj string) (tenant.ID, bool) {
@@ -36,15 +36,27 @@ func TestShareBytes(t *testing.T) {
 	got := shareBytes(190_000, 1010, map[string]uint64{"w1": 10, "n1": 600, "n2": 400}, size, owner)
 	assert.Equal(t, map[tenant.ID]int64{"wide": 90_000, "narrow": 100_000}, got)
 
-	// The stream's real bytes are what is shared, whatever the sizes say:
-	// the server stores more than the payloads.
+	// Every size known, the stream's real bytes are what is shared: the
+	// server stores more than was published.
 	got = shareBytes(380_000, 1010, map[string]uint64{"w1": 10, "n1": 600, "n2": 400}, size, owner)
 	assert.Equal(t, map[tenant.ID]int64{"wide": 180_000, "narrow": 200_000}, got)
 
-	// A subject this process has published nothing to counts at the
-	// partition's mean, and one that is no tenant's topic at nothing.
-	got = shareBytes(2000, 20, map[string]uint64{"u1": 10, "n1": 10, "x": 5}, size, owner)
-	assert.Equal(t, map[tenant.ID]int64{"unknown": 1000, "narrow": 1000}, got)
+	// A wide backlog this process has yet to learn the size of, beside a
+	// tenant whose rows it knows to be small: the small rows are charged
+	// what they are, and the rest is the unknown tenant's, not theirs. At
+	// the partition's mean the narrow tenant would be charged most of it.
+	got = shareBytes(740_000, 1010, map[string]uint64{"u1": 10, "n1": 1000}, size, owner)
+	assert.Equal(t, map[tenant.ID]int64{"narrow": 100_000, "unknown": 640_000}, got)
+
+	// Unknown subjects split what is left by their messages, and a subject
+	// that is no tenant's topic is nobody's.
+	got = shareBytes(3000, 30, map[string]uint64{"u1": 15, "u2": 5, "n1": 10, "x": 5}, size, owner)
+	assert.Equal(t, map[tenant.ID]int64{"unknown": 2000, "narrow": 1000}, got)
+
+	// Known sizes that already pass the stream's bytes: everything is
+	// scaled, the unknown at the partition's mean.
+	got = shareBytes(1000, 20, map[string]uint64{"n1": 10, "u1": 10}, size, owner)
+	assert.Equal(t, map[tenant.ID]int64{"narrow": 666, "unknown": 333}, got)
 
 	assert.Empty(t, shareBytes(0, 0, nil, size, owner), "an empty partition is nobody's")
 	assert.Empty(t, shareBytes(100, 1, map[string]uint64{"x": 1}, size, owner))
