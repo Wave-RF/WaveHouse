@@ -591,9 +591,9 @@ func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, op
 	if err != nil {
 		return err
 	}
-	// Only a stored row counts toward its topic's size, and once: a refused
-	// one changes nothing of what waits, and neither does a publish the
-	// partition answers as a duplicate of a row already counted.
+	// Only a stored row counts toward its topic's size, and once at most: a
+	// refused one changes nothing of what waits, and neither does a publish
+	// the partition answers as a repeat of a row already counted.
 	if key, ok := natsTopicKey(e.topo.Prefix, subj); ok && e.usage.counts(key, at) {
 		e.usage.noteSize(key, messageSize(subj, len(data)))
 	}
@@ -646,7 +646,9 @@ func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, e
 	// WithMsgID overwrites the header, so a caller's idempotency key must be
 	// the id itself; otherwise a fresh one keeps this publish's retries one.
 	id := headers.Get(idempotencyHeader)
-	if id == "" {
+	// fresh is an id no publish before this one has used.
+	fresh := id == ""
+	if fresh {
 		id = nuid.Next()
 	}
 	pubOpts := []jetstream.PublishOpt{
@@ -668,7 +670,9 @@ func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, e
 			return stored{}, fmt.Errorf("%w: %s was stored by stream %s, not %s", ErrUnavailable, subj, ack.Stream, stream)
 		}
 		if err == nil {
-			return stored{seq: ack.Sequence, duplicate: ack.Duplicate}, nil
+			// A duplicate of a fresh id can only be this publish's own
+			// row, stored by an attempt that got no answer: not a repeat.
+			return stored{seq: ack.Sequence, repeat: ack.Duplicate && !fresh}, nil
 		}
 		if ctx.Err() != nil {
 			return stored{}, fmt.Errorf("publish: %w", ctx.Err())
@@ -686,11 +690,11 @@ func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, e
 }
 
 // stored is where a stream holds a published row: its sequence, and whether
-// the stream answered that it held the message id already, in which case the
-// sequence is the earlier row's.
+// the row may be one an earlier publish stored, the stream having answered
+// that it already held the caller's idempotency key.
 type stored struct {
-	seq       uint64
-	duplicate bool
+	seq    uint64
+	repeat bool
 }
 
 // noAnswer reports a publish that got no answer: it may or may not have been

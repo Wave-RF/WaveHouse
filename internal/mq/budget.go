@@ -151,12 +151,18 @@ type sizeMean struct {
 
 // counts reports whether the row a publish to key was answered with is to be
 // counted toward key's size, and takes it as counted. A row the stream stored
-// for this publish is. So is one the stream answered as a duplicate when its
+// for this publish is. One that may be an earlier publish's (a repeat: the
+// stream already held the caller's idempotency key) is counted when its
 // sequence is past every row this process has counted for the topic: it is
 // this publish's own, stored by an attempt whose answer was lost, or a row
-// another process stored, which waits uncounted here either way. A duplicate
-// at or under that sequence is a row counted already, and is not counted
-// again, however often its idempotency key is repeated.
+// another process stored, which waits uncounted here either way. A repeat at
+// or under that sequence is taken for a row counted already, however often
+// its key is sent again.
+//
+// That last is not exact. A keyed row whose first answer was lost, and that a
+// later publish to the topic overtook before its retry was answered, sits
+// under the mark uncounted, and goes without its sample. The error is always
+// a sample missing, never one too many, and leaves the mean where it was.
 func (b *tenantBudgets) counts(key string, at stored) bool {
 	v, ok := b.counted.Load(key)
 	if !ok {
@@ -166,7 +172,7 @@ func (b *tenantBudgets) counts(key string, at stored) bool {
 	for {
 		seen := high.Load()
 		if at.seq <= seen {
-			return !at.duplicate
+			return !at.repeat
 		}
 		if high.CompareAndSwap(seen, at.seq) {
 			return true

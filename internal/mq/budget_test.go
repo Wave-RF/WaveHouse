@@ -209,20 +209,28 @@ func TestTenantBudgets_ARowStoredAsItsMeanIsDroppedIsKept(t *testing.T) {
 	wg.Wait()
 }
 
-// A row is counted toward its topic's size once: when the stream stored it
-// for the publish, or answered it as a duplicate of a row past everything
-// this process has counted for the topic, and never as a duplicate of a row
-// at or under that.
+// A row is counted toward its topic's size once at most: when the stream
+// stored it for the publish, or answered it as a repeat of a row past
+// everything this process has counted for the topic, and never as a repeat
+// of a row at or under that.
 func TestTenantBudgets_CountsEachRowOnce(t *testing.T) {
 	t.Parallel()
 	var b tenantBudgets
 	assert.True(t, b.counts("acme.t", stored{seq: 10}))
-	assert.False(t, b.counts("acme.t", stored{seq: 10, duplicate: true}), "its key repeated")
-	assert.False(t, b.counts("acme.t", stored{seq: 4, duplicate: true}), "an older row's key repeated")
-	assert.True(t, b.counts("acme.t", stored{seq: 12, duplicate: true}), "a row a lost attempt stored")
-	assert.False(t, b.counts("acme.t", stored{seq: 12, duplicate: true}), "once")
-	assert.True(t, b.counts("acme.t", stored{seq: 11}), "a row stored is counted, whatever answer came first")
-	assert.True(t, b.counts("acme.other", stored{seq: 3, duplicate: true}), "each topic by itself")
+	assert.False(t, b.counts("acme.t", stored{seq: 10, repeat: true}), "its key repeated")
+	assert.False(t, b.counts("acme.t", stored{seq: 4, repeat: true}), "an older row's key repeated")
+	assert.True(t, b.counts("acme.t", stored{seq: 12, repeat: true}), "a keyed row a lost attempt stored")
+	assert.False(t, b.counts("acme.t", stored{seq: 12, repeat: true}), "once")
+	assert.True(t, b.counts("acme.t", stored{seq: 11}), "a row stored for the publish is counted, in whatever order the answers come")
+	assert.True(t, b.counts("acme.other", stored{seq: 3, repeat: true}), "each topic by itself")
+
+	// The limit of the rule: a keyed row whose lost attempt was overtaken by
+	// a later publish before its retry was answered goes uncounted. An
+	// unkeyed one in the same place is known to be the publish's own (no
+	// repeat), and is counted.
+	assert.True(t, b.counts("acme.t", stored{seq: 21}), "the publish that overtook")
+	assert.False(t, b.counts("acme.t", stored{seq: 20, repeat: true}), "a keyed row overtaken: a sample missing, never one too many")
+	assert.True(t, b.counts("acme.t", stored{seq: 19}), "an unkeyed row overtaken is still counted")
 }
 
 // A tenant is refused past its budget wherever it publishes, and past its share
