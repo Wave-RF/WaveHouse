@@ -62,18 +62,56 @@ func TestShareBytes(t *testing.T) {
 	assert.Empty(t, shareBytes(100, 1, map[string]uint64{"x": 1}, size, owner))
 }
 
-// A topic's mean size follows what is published to it.
+// A topic's size is the mean of every row this process has had stored on it
+// since it last had none waiting: a few small rows after many wide ones move
+// it only as far as they move what waits, so a tenant cannot shrink its
+// charge, and with it grow its neighbours', by a burst of them.
 func TestTenantBudgets_MeanSize(t *testing.T) {
 	t.Parallel()
 	var b tenantBudgets
 	assert.Zero(t, b.meanSize("acme.t"))
-	b.noteSize("acme.t", 800)
-	assert.Equal(t, int64(800), b.meanSize("acme.t"), "the first publish is the mean")
-	for range 64 {
-		b.noteSize("acme.t", 1600)
+	for range 100 {
+		b.noteSize("acme.t", 64_000)
 	}
-	assert.InDelta(t, 1600, b.meanSize("acme.t"), 16)
+	assert.Equal(t, int64(64_000), b.meanSize("acme.t"))
+	for range 25 {
+		b.noteSize("acme.t", 100)
+	}
+	assert.Equal(t, int64((100*64_000+25*100)/125), b.meanSize("acme.t"), "what the 125 rows hold together, over 125")
 	assert.Zero(t, b.meanSize("acme.other"))
+}
+
+// A topic this process has stored nothing on is sized by samples of the
+// server's messages, which its own rows replace once it stores some.
+func TestTenantBudgets_SamplesGiveWayToStoredRows(t *testing.T) {
+	t.Parallel()
+	var b tenantBudgets
+	b.seedSize("acme.t")
+	assert.Zero(t, b.meanSize("acme.t"), "no sample, no size")
+	b.seedSize("acme.t", 100, 900)
+	assert.Equal(t, int64(500), b.meanSize("acme.t"), "the oldest and the newest")
+	b.seedSize("acme.t", 7)
+	assert.Equal(t, int64(500), b.meanSize("acme.t"), "sampled once")
+	b.noteSize("acme.t", 200)
+	assert.Equal(t, int64(200), b.meanSize("acme.t"))
+	b.seedSize("acme.t", 9000)
+	assert.Equal(t, int64(200), b.meanSize("acme.t"), "a topic with a size is not sampled")
+}
+
+// A topic with nothing waiting starts its mean afresh, unless a row was
+// stored on it after the reading that found it empty began.
+func TestTenantBudgets_AnEmptiedTopicStartsAfresh(t *testing.T) {
+	t.Parallel()
+	var b tenantBudgets
+	b.noteSize("acme.drained", 64_000)
+	b.noteSize("acme.waiting", 64_000)
+	began := time.Now().Add(time.Millisecond)
+	time.Sleep(2 * time.Millisecond)
+	b.noteSize("acme.new", 100) // stored while the reading ran
+	b.forgetSizes(map[string]bool{"acme.waiting": true}, began)
+	assert.Zero(t, b.meanSize("acme.drained"))
+	assert.Equal(t, int64(64_000), b.meanSize("acme.waiting"))
+	assert.Equal(t, int64(100), b.meanSize("acme.new"))
 }
 
 // A tenant is refused past its budget wherever it publishes, and past an even
@@ -103,7 +141,7 @@ func TestBudgetReading_OverBudget(t *testing.T) {
 	// one with nothing waiting) is refused there, and its neighbours are not.
 	err := r.overBudget("big", 1<<40, "P0")
 	require.ErrorIs(t, err, ErrQueueFull)
-	assert.ErrorContains(t, err, "even share")
+	assert.ErrorContains(t, err, "its share")
 	require.NoError(t, r.overBudget("small", 1<<40, "P0"))
 	require.NoError(t, r.overBudget("spread", none, "P0"))
 	require.NoError(t, r.overBudget("new", none, "P0"), "a tenant with nothing in it yet")
@@ -157,7 +195,7 @@ func TestExternalNATS_ReportBudgets(t *testing.T) { //nolint:paralleltest // cap
 	e.reportBudgets(over)
 	out := logs.String()
 	assert.Equal(t, 1, strings.Count(out, "over its mq.max_bytes_gb"), "said once: %s", out)
-	assert.Equal(t, 1, strings.Count(out, "over an even share of nearly full partition P0"), out)
+	assert.Equal(t, 1, strings.Count(out, "over its share of nearly full partition P0"), out)
 	assert.NotContains(t, out, `"tenant":"small"`)
 	assert.NotContains(t, out, "no longer refused")
 

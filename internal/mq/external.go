@@ -581,16 +581,21 @@ func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, op
 		return err
 	}
 	e.usage.publishes.Store(true)
-	if key, ok := natsTopicKey(e.topo.Prefix, subj); ok {
-		e.usage.noteSize(key, messageSize(subj, len(data)))
-	}
 	if err := e.usage.current(time.Now()).overBudget(topic.Tenant, e.MaxBytes(topic.Tenant), e.partitions[p]); err != nil {
 		// Counted and traced as the publish it refused.
 		_, end := beginPublish(ctx, publishKindIngest)
 		end(0, err)
 		return err
 	}
-	return e.publish(ctx, publishKindIngest, subj, e.partitions[p], false, data, opts)
+	if err := e.publish(ctx, publishKindIngest, subj, e.partitions[p], false, data, opts); err != nil {
+		return err
+	}
+	// Only a stored row counts toward its topic's size: a refused one
+	// changes nothing of what waits.
+	if key, ok := natsTopicKey(e.topo.Prefix, subj); ok {
+		e.usage.noteSize(key, messageSize(subj, len(data)))
+	}
+	return nil
 }
 
 // DuplicateWindow is the shortest duplicate_window among the partitions: how

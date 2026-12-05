@@ -62,6 +62,15 @@ func TestExternalNATS_ATenantOverItsByteBudgetIsRefusedAlone(t *testing.T) {
 	held := f.streamMsgs(t, shippedPartition(p)) - 200
 	assert.Less(t, held, uint64(12), "soon after it passed its budget, not at the partition's limit")
 
+	// Refused publishes change nothing of what waits, so nothing of what
+	// each tenant is charged: a burst of tiny rows from the refused tenant
+	// neither lets it back in nor moves its bytes onto its neighbour.
+	for range 64 {
+		require.ErrorIs(t, e.Publish(t.Context(), wide, []byte("x")), ErrQueueFull)
+	}
+	time.Sleep(150 * time.Millisecond) // readings after the burst
+	require.ErrorIs(t, e.Publish(t.Context(), wide, []byte("x")), ErrQueueFull)
+
 	// Its neighbour in the partition, and its own other tables' partitions,
 	// are another matter: the neighbour is not refused.
 	require.NoError(t, e.Publish(t.Context(), narrow, []byte(`{"id":2}`)))
@@ -114,7 +123,7 @@ func TestExternalNATS_ANearlyFullPartitionRefusesItsLargestTenant(t *testing.T) 
 		err := e.Publish(t.Context(), wide, row)
 		if err != nil {
 			require.ErrorIs(t, err, ErrQueueFull)
-			require.ErrorContains(t, err, "even share", "refused by WaveHouse, with room left, not by a full partition")
+			require.ErrorContains(t, err, "its share", "refused by WaveHouse, with room left, not by a full partition")
 			refused = true
 			break
 		}
