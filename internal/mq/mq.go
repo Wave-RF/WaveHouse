@@ -492,7 +492,8 @@ type Broker interface {
 	// mq.max_bytes_gb) to that tenant's queues — how it is split between them
 	// is the implementation's — opening them if the tenant has none yet. No
 	// other tenant's queues are touched. An implementation whose tenants
-	// share queues may only record the budget, and say so where it does. On
+	// share queues keeps the budget itself, refusing the tenant's publishes
+	// past it, and changes no queue. On
 	// an error the implementation restores the previous budget where it can
 	// (best effort: the error says when it could not, and a canceled ctx
 	// abandons the restore too), and MaxBytes keeps reporting the previous
