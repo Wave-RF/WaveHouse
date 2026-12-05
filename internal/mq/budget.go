@@ -59,6 +59,13 @@ const (
 	// of it. What is left is the other tenants', and covers what is
 	// published between two readings.
 	budgetCrowdedPercent = 80
+	// budgetRecentRows is how many of a subject's latest noted rows are
+	// remembered by sequence, to tell which of them a reading's answer was
+	// too early to count: the ones stored after the stream answered and
+	// noted before the answer was taken in, a round trip's worth. A
+	// thousand rows on one subject in that time is past what one process
+	// publishes.
+	budgetRecentRows = 1024
 	// budgetLearnPerReading is how many subjects of unknown size one
 	// reading of a partition asks the server about.
 	budgetLearnPerReading = 32
@@ -159,10 +166,12 @@ type sizeMean struct {
 	// the reading counted as waiting (beginReading).
 	readSeq uint64
 	newer   int64
-	// recent is the stream sequences of the last rows noted, a ring
-	// written at next. It covers the moment between a reading's answer
-	// and beginReading, which newer cannot.
-	recent [16]uint64
+	// recent is the stream sequences of the rows noted since the last
+	// reading ended, the latest budgetRecentRows of them, written at next.
+	// It covers the time between a reading's answer and beginReading,
+	// which newer cannot: the rows noted then and past the reading's
+	// sequence are found here. Emptied by each reading (trimSizes).
+	recent []uint64
 	next   int
 	// retired is set, under mu, by the reading that drops the mean: nothing
 	// is added to it from then on (live).
@@ -297,8 +306,12 @@ func (b *tenantBudgets) noteSize(subj string, seq uint64, size int64) {
 			return
 		}
 		m.sum, m.n, m.at = m.sum+size, m.n+1, time.Now()
-		m.recent[m.next%len(m.recent)] = seq
-		m.next++
+		if len(m.recent) < budgetRecentRows {
+			m.recent = append(m.recent, seq)
+		} else {
+			m.recent[m.next%budgetRecentRows] = seq
+			m.next++
+		}
 		if seq > m.readSeq {
 			m.newer++
 		}
@@ -435,6 +448,8 @@ func (b *tenantBudgets) trimSizes(waiting map[string]uint64, began time.Time) {
 		if w += min(m.newer, m.n); w > 0 && m.n > w {
 			m.sum, m.n = m.sum/m.n*w, w
 		}
+		// The next reading's answer is told from the rows noted from here.
+		m.recent, m.next = m.recent[:0], 0
 		// Retired under the lock a store takes: a row stored after this
 		// finds the mean retired and starts a new one (live).
 		m.retired = waiting[k.(string)] == 0 && m.at.Before(began)

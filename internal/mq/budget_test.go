@@ -167,6 +167,18 @@ func TestTenantBudgets_AFitKeepsRowsNewerThanItsReadingApart(t *testing.T) {
 	b.noteSize("s", 650, 64_000)
 	assert.Equal(t, int64((2*64_000+100)/3), b.meanSize("s"))
 
+	// Many rows stored after the stream answered and noted before the answer
+	// was taken in, more than a few: each is told from the two wide rows
+	// the reading found, so the fit still runs, for those two.
+	var burst tenantBudgets
+	for seq := uint64(651); seq <= 668; seq++ {
+		burst.noteSize("s", seq, 100)
+	}
+	burst.beginReading(map[string]uint64{"s": 2}, 650)
+	require.True(t, burst.unfitted("s", 2), "eighteen newer rows do not cover the two the reading found")
+	burst.fitSize("s", 2, 650, 64_000)
+	assert.Equal(t, int64((18*100+2*64_000)/20), burst.meanSize("s"))
+
 	// A row noted before the reading is one of the waiting ones: the
 	// samples stand for the rest only.
 	var c tenantBudgets
