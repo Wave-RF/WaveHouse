@@ -36,12 +36,12 @@ import (
 // The server reports a stream's bytes, and its messages per subject, not its
 // bytes per subject. A partition's bytes are shared out among its subjects by
 // each one's messages times the mean size of its messages (shareBytes): of
-// what this process has had stored on it since it last had none waiting, or,
-// for a subject it has stored nothing on, of the subject's oldest and newest
-// stored messages, which it reads from the server once (learnSizes). The
-// shares add up to the partition's real bytes. It is an estimate: a process
-// that stored only some of a topic's rows, or sampled two, takes them for
-// all of them.
+// the rows this process has had stored on it, as many of the latest as it
+// has waiting (sizeMean), starting, for a subject it has stored nothing on,
+// from the subject's oldest and newest stored messages, which it reads from
+// the server once (learnSizes). The shares add up to the partition's real
+// bytes. It is an estimate: a process that stored only some of a topic's
+// rows, or sampled two, takes them for all of them.
 
 const (
 	// budgetSampleEvery is how often a publishing process reads what waits
@@ -88,7 +88,8 @@ type partitionReading struct {
 // shares are counted for the tenants with rows waiting there and one more:
 // a partition is a work queue, so a tenant whose rows are written as they
 // come has none waiting and is not among them, and the tenant that fills a
-// partition is as a rule alone in it. Alone, it is refused past half.
+// partition is as a rule alone in it. Alone, it holds all that is in the
+// partition, and is refused as soon as the partition is nearly full.
 func (p partitionReading) crowded(id tenant.ID) bool {
 	if p.limit <= 0 || len(p.tenants) == 0 || p.bytes*100 < p.limit*budgetCrowdedPercent {
 		return false
@@ -124,44 +125,45 @@ type tenantBudgets struct {
 	failing bool
 }
 
-// sizeMean is the mean size of a topic's messages: of every one this process
-// has had stored since the topic last had none waiting. So it is the mean of
-// this process's part of what waits, and a few small rows sent after many
-// wide ones move it only as far as they move that. Before the process has
-// stored any, it is the mean of samples of the server's own (learnSizes).
+// sizeMean is the mean size of a topic's waiting messages, as near as this
+// process can tell: of the rows it has had stored on the topic, counting no
+// more of them than the topic has waiting, so the rows already written age
+// out of it and each new row weighs what it does in the backlog. A few small
+// rows sent after many wide ones move it only as far as they move what
+// waits. Before the process has stored any, it starts from samples of the
+// server's own messages, weighed as the whole backlog (learnSizes).
 type sizeMean struct {
 	mu     sync.Mutex
 	sum, n int64
-	// stored is whether the mean counts this process's publishes, not
-	// samples.
-	stored bool
 	// at is when it was last added to.
 	at time.Time
 }
 
 // noteSize counts one stored message of size bytes toward key's mean.
 func (b *tenantBudgets) noteSize(key string, size int64) {
-	v, _ := b.sizes.LoadOrStore(key, &sizeMean{})
+	v, ok := b.sizes.Load(key)
+	if !ok {
+		v, _ = b.sizes.LoadOrStore(key, &sizeMean{})
+	}
 	m := v.(*sizeMean)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.stored {
-		// Samples give way to what this process stores.
-		m.sum, m.n, m.stored = 0, 0, true
-	}
 	m.sum, m.n, m.at = m.sum+size, m.n+1, time.Now()
 }
 
-// seedSize gives key a mean from samples of the server's messages, unless
-// it has one.
-func (b *tenantBudgets) seedSize(key string, samples ...int64) {
-	m := &sizeMean{at: time.Now()}
+// seedSize gives key, with waiting messages on the server, a mean from
+// samples of them, unless it has one: the samples stand for all that waits,
+// so the rows this process then stores move the mean by their part of it.
+func (b *tenantBudgets) seedSize(key string, waiting uint64, samples ...int64) {
+	if len(samples) == 0 || waiting == 0 {
+		return
+	}
+	var sum int64
 	for _, size := range samples {
-		m.sum, m.n = m.sum+size, m.n+1
+		sum += size
 	}
-	if m.n > 0 {
-		b.sizes.LoadOrStore(key, m)
-	}
+	n := int64(waiting) //nolint:gosec // G115: a subject's messages fit an int64
+	b.sizes.LoadOrStore(key, &sizeMean{sum: sum / int64(len(samples)) * n, n: n, at: time.Now()})
 }
 
 // meanSize is the mean size of key's messages, 0 when none is known.
@@ -179,16 +181,22 @@ func (b *tenantBudgets) meanSize(key string) int64 {
 	return m.sum / m.n
 }
 
-// forgetSizes drops the mean of every topic a reading begun at began found
-// nothing waiting on: its next messages start a new mean. One added to since
-// the reading began is kept, its message being newer than the reading.
-func (b *tenantBudgets) forgetSizes(waiting map[string]bool, began time.Time) {
+// trimSizes fits every mean to a reading begun at began, which found waiting
+// messages by topic key. A mean counts no more rows than its topic has
+// waiting: the older ones are written, and are scaled out. A topic with none
+// waiting loses its mean, its next messages starting a new one, unless a row
+// was stored on it since the reading began.
+func (b *tenantBudgets) trimSizes(waiting map[string]uint64, began time.Time) {
 	b.sizes.Range(func(k, v any) bool {
 		m := v.(*sizeMean)
+		w := int64(waiting[k.(string)]) //nolint:gosec // G115: a subject's messages fit an int64
 		m.mu.Lock()
 		old := m.at.Before(began)
+		if w > 0 && m.n > w {
+			m.sum, m.n = m.sum/m.n*w, w
+		}
 		m.mu.Unlock()
-		if old && !waiting[k.(string)] {
+		if w == 0 && old {
 			b.sizes.Delete(k)
 		}
 		return true
@@ -322,7 +330,7 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 		b.streams = make(map[string]jetstream.Stream)
 	}
 	r := &budgetReading{at: time.Now(), waiting: make(map[tenant.ID]int64), partitions: make(map[string]partitionReading)}
-	waiting := make(map[string]bool)
+	waiting := make(map[string]uint64)
 	filter := e.topo.Prefix + ".ingest.>"
 	for _, name := range slices.Compact(slices.Sorted(slices.Values(e.partitions))) {
 		s := b.streams[name]
@@ -338,9 +346,9 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 			delete(b.streams, name)
 			return nil, fmt.Errorf("stream %s: %w", name, e.apiError(err))
 		}
-		for subj := range info.State.Subjects {
+		for subj, n := range info.State.Subjects {
 			if key, ok := natsTopicKey(e.topo.Prefix, subj); ok {
-				waiting[key] = true
+				waiting[key] += n
 			}
 		}
 		e.learnSizes(ctx, name, info.State.Subjects)
@@ -362,7 +370,7 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 			r.waiting[id] += n
 		}
 	}
-	b.forgetSizes(waiting, r.at)
+	b.trimSizes(waiting, r.at)
 	return r, nil
 }
 
@@ -391,7 +399,7 @@ func (e *ExternalNATS) learnSizes(ctx context.Context, stream string, subjects m
 				samples = append(samples, messageSize(subj, payload))
 			}
 		}
-		b.seedSize(key, samples...)
+		b.seedSize(key, subjects[subj], samples...)
 	}
 }
 

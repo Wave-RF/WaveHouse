@@ -571,7 +571,7 @@ func (e *ExternalNATS) track(stop func()) (untrack func()) {
 // by the topology's PublishTimeout per attempt. A publish that gets no answer
 // is sent again up to twice with the same Nats-Msg-Id — the caller's
 // WithIdempotencyKey when given — which the partition's duplicate window
-// stores once. A tenant over its byte budget (SetMaxBytes) or over an even
+// stores once. A tenant over its byte budget (SetMaxBytes) or over its
 // share of a nearly full partition (budget.go), a partition at max_bytes, or
 // a topic at its max_msgs_per_subject, is ErrQueueFull; no answer, a lost connection, or a
 // partition stream that is gone is ErrUnavailable. It never creates anything.

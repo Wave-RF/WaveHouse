@@ -62,10 +62,10 @@ func TestShareBytes(t *testing.T) {
 	assert.Empty(t, shareBytes(100, 1, map[string]uint64{"x": 1}, size, owner))
 }
 
-// A topic's size is the mean of every row this process has had stored on it
-// since it last had none waiting: a few small rows after many wide ones move
-// it only as far as they move what waits, so a tenant cannot shrink its
-// charge, and with it grow its neighbours', by a burst of them.
+// A topic's size is the mean of the rows this process has had stored on it:
+// a few small rows after many wide ones move it only as far as they move
+// what waits, so a tenant cannot shrink its charge, and with it grow its
+// neighbours', by a burst of them.
 func TestTenantBudgets_MeanSize(t *testing.T) {
 	t.Parallel()
 	var b tenantBudgets
@@ -81,21 +81,46 @@ func TestTenantBudgets_MeanSize(t *testing.T) {
 	assert.Zero(t, b.meanSize("acme.other"))
 }
 
-// A topic this process has stored nothing on is sized by samples of the
-// server's messages, which its own rows replace once it stores some.
-func TestTenantBudgets_SamplesGiveWayToStoredRows(t *testing.T) {
+// A mean counts no more rows than its topic has waiting, so the rows already
+// written age out of it: a table that wrote small rows all day and then has
+// wide ones pile up is charged for the wide ones, not at the day's mean,
+// which would leave its neighbour charged for the difference.
+func TestTenantBudgets_ABusyTopicsMeanFollowsWhatWaits(t *testing.T) {
 	t.Parallel()
 	var b tenantBudgets
-	b.seedSize("acme.t")
+	for range 100_000 {
+		b.noteSize("acme.t", 200)
+	}
+	began := time.Now()
+	b.trimSizes(map[string]uint64{"acme.t": 10}, began) // ten of them wait: the rest are written
+	for range 90 {
+		b.noteSize("acme.t", 1<<20)
+	}
+	b.trimSizes(map[string]uint64{"acme.t": 100}, began)
+	assert.InDelta(t, float64(90<<20+10*200)/100, float64(b.meanSize("acme.t")), 1, "the hundred rows that wait")
+
+	// The backlog written down to its newest rows, the mean is theirs in
+	// proportion, and a topic emptied starts afresh.
+	b.trimSizes(map[string]uint64{"acme.t": 50}, began)
+	assert.InDelta(t, float64(90<<20+10*200)/100, float64(b.meanSize("acme.t")), 1)
+	b.trimSizes(map[string]uint64{}, time.Now().Add(time.Second))
+	assert.Zero(t, b.meanSize("acme.t"))
+}
+
+// A topic this process has stored nothing on is sized by samples of the
+// server's messages, weighed as the whole backlog: one small row stored
+// after it moves the mean by one row's part, and does not replace it.
+func TestTenantBudgets_SamplesStandForTheBacklog(t *testing.T) {
+	t.Parallel()
+	var b tenantBudgets
+	b.seedSize("acme.t", 10)
 	assert.Zero(t, b.meanSize("acme.t"), "no sample, no size")
-	b.seedSize("acme.t", 100, 900)
-	assert.Equal(t, int64(500), b.meanSize("acme.t"), "the oldest and the newest")
-	b.seedSize("acme.t", 7)
-	assert.Equal(t, int64(500), b.meanSize("acme.t"), "sampled once")
-	b.noteSize("acme.t", 200)
-	assert.Equal(t, int64(200), b.meanSize("acme.t"))
-	b.seedSize("acme.t", 9000)
-	assert.Equal(t, int64(200), b.meanSize("acme.t"), "a topic with a size is not sampled")
+	b.seedSize("acme.t", 99, 60_000, 68_000)
+	assert.Equal(t, int64(64_000), b.meanSize("acme.t"), "the oldest and the newest")
+	b.seedSize("acme.t", 99, 7)
+	assert.Equal(t, int64(64_000), b.meanSize("acme.t"), "sampled once")
+	b.noteSize("acme.t", 100)
+	assert.Equal(t, int64((99*64_000+100)/100), b.meanSize("acme.t"), "a wide backlog is still charged as wide after one small row")
 }
 
 // A topic with nothing waiting starts its mean afresh, unless a row was
@@ -108,7 +133,7 @@ func TestTenantBudgets_AnEmptiedTopicStartsAfresh(t *testing.T) {
 	began := time.Now().Add(time.Millisecond)
 	time.Sleep(2 * time.Millisecond)
 	b.noteSize("acme.new", 100) // stored while the reading ran
-	b.forgetSizes(map[string]bool{"acme.waiting": true}, began)
+	b.trimSizes(map[string]uint64{"acme.waiting": 1}, began)
 	assert.Zero(t, b.meanSize("acme.drained"))
 	assert.Equal(t, int64(64_000), b.meanSize("acme.waiting"))
 	assert.Equal(t, int64(100), b.meanSize("acme.new"))
