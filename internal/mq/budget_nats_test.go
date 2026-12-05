@@ -248,6 +248,38 @@ func TestExternalNATS_ARetriedDuplicateIsCountedOnce(t *testing.T) {
 	assert.InDelta(t, float64(mean)/3, float64(e.usage.meanSize(key)), 200)
 }
 
+// A process that fitted a backlog it did not store takes those rows as
+// counted: repeats of their keys, sent with small bodies, are answered as
+// duplicates and add no sample, so the wide backlog stays charged as wide.
+func TestExternalNATS_RepeatsOfAFittedBacklogAddNoSample(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	old := f.broker(t, nil)
+	topic := Topic{Tenant: "acme", Table: "fitted"}
+	subj, _, err := natsIngestSubject("wh", 4, 8, topic)
+	require.NoError(t, err)
+	key, ok := natsTopicKey("wh", subj)
+	require.True(t, ok)
+	wide := bytes.Repeat([]byte("x"), 64<<10)
+	keys := []string{"order-1", "order-2", "order-3", "order-4"}
+	for _, k := range keys {
+		require.NoError(t, old.Publish(t.Context(), topic, wide, WithIdempotencyKey(k)))
+	}
+
+	fresh := f.broker(t, func(c *NATSConfig) { c.budgetEvery = 50 * time.Millisecond })
+	// A publish to another topic starts its readings, which fit the backlog.
+	require.NoError(t, fresh.Publish(t.Context(), Topic{Tenant: "globex", Table: "other"}, []byte("x")))
+	require.Eventually(t, func() bool { return fresh.usage.meanSize(key) > 64<<10 }, 5*time.Second, 20*time.Millisecond, "the backlog is fitted")
+	mean := fresh.usage.meanSize(key)
+
+	// The older keys again, oldest first, with small bodies.
+	for _, k := range keys {
+		require.NoError(t, fresh.Publish(t.Context(), topic, []byte("x"), WithIdempotencyKey(k)))
+	}
+	assert.Equal(t, uint64(4), f.streamMsgs(t, shippedPartition(mustPartition(topic))), "nothing new is stored")
+	assert.Equal(t, mean, fresh.usage.meanSize(key), "and nothing new is counted")
+}
+
 // A process that publishes nothing reads nothing, and a tenant with no budget
 // recorded is never refused by one.
 func TestExternalNATS_NoBudgetNoRefusal(t *testing.T) {

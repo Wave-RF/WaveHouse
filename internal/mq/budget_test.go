@@ -116,12 +116,12 @@ func TestTenantBudgets_SamplesStandForTheBacklog(t *testing.T) {
 	var b tenantBudgets
 	assert.True(t, b.unfitted("acme.t", 99))
 	assert.False(t, b.unfitted("acme.t", 0), "nothing waits, nothing to fit")
-	b.fitSize("acme.t", 10)
+	b.fitSize("acme.t", 10, 0)
 	assert.Zero(t, b.meanSize("acme.t"), "no sample, no size")
-	b.fitSize("acme.t", 99, 60_000, 68_000)
+	b.fitSize("acme.t", 99, 0, 60_000, 68_000)
 	assert.Equal(t, int64(64_000), b.meanSize("acme.t"), "the oldest and the newest")
 	assert.False(t, b.unfitted("acme.t", 500), "fitted once")
-	b.fitSize("acme.t", 500, 7)
+	b.fitSize("acme.t", 500, 0, 7)
 	assert.Equal(t, int64(64_000), b.meanSize("acme.t"))
 	b.noteSize("acme.t", 100)
 	assert.Equal(t, int64((99*64_000+100)/100), b.meanSize("acme.t"), "a wide backlog is still charged as wide after one small row")
@@ -136,7 +136,7 @@ func TestTenantBudgets_AFewStoredRowsDoNotStandForABacklog(t *testing.T) {
 	var b tenantBudgets
 	b.noteSize("acme.t", 100)
 	require.True(t, b.unfitted("acme.t", 11), "one row known of the eleven that wait")
-	b.fitSize("acme.t", 11, 64_000, 64_000)
+	b.fitSize("acme.t", 11, 0, 64_000, 64_000)
 	assert.Equal(t, int64((100+10*64_000)/11), b.meanSize("acme.t"))
 	assert.False(t, b.unfitted("acme.t", 11))
 
@@ -223,6 +223,15 @@ func TestTenantBudgets_CountsEachRowOnce(t *testing.T) {
 	assert.False(t, b.counts("acme.t", stored{seq: 12, repeat: true}), "once")
 	assert.True(t, b.counts("acme.t", stored{seq: 11}), "a row stored for the publish is counted, in whatever order the answers come")
 	assert.True(t, b.counts("acme.other", stored{seq: 3, repeat: true}), "each topic by itself")
+
+	// A mean fitted to the stream stands for every row up to the stream's
+	// last sequence then: a repeat of one of them is counted already.
+	var fitted tenantBudgets
+	fitted.fitSize("acme.t", 3, 50, 64_000)
+	assert.False(t, fitted.counts("acme.t", stored{seq: 48, repeat: true}))
+	assert.False(t, fitted.counts("acme.t", stored{seq: 50, repeat: true}))
+	assert.True(t, fitted.counts("acme.t", stored{seq: 51, repeat: true}), "a row stored after the fit")
+	assert.True(t, fitted.counts("acme.t", stored{seq: 49}), "a row stored for the publish")
 
 	// The limit of the rule: a keyed row whose lost attempt was overtaken by
 	// a later publish before its retry was answered goes uncounted. An

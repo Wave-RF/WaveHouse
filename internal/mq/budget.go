@@ -166,6 +166,12 @@ type sizeMean struct {
 // once, which the ingest path's dedupe claim keeps apart, can both be
 // counted for the one row, when the repeat is answered first.
 func (b *tenantBudgets) counts(key string, at stored) bool {
+	return b.mark(key, at.seq) || !at.repeat
+}
+
+// mark raises key's highest counted sequence to seq, reporting whether seq
+// was past it.
+func (b *tenantBudgets) mark(key string, seq uint64) bool {
 	v, ok := b.counted.Load(key)
 	if !ok {
 		v, _ = b.counted.LoadOrStore(key, &atomic.Uint64{})
@@ -173,10 +179,10 @@ func (b *tenantBudgets) counts(key string, at stored) bool {
 	high := v.(*atomic.Uint64)
 	for {
 		seen := high.Load()
-		if at.seq <= seen {
-			return !at.repeat
+		if seq <= seen {
+			return false
 		}
-		if high.CompareAndSwap(seen, at.seq) {
+		if high.CompareAndSwap(seen, seq) {
 			return true
 		}
 	}
@@ -233,10 +239,15 @@ func (b *tenantBudgets) unfitted(key string, waiting uint64) bool {
 // already count, so the rows this process stores from here on move the mean
 // by their part of the backlog, and a few small rows stored first do not
 // stand for a wide backlog behind them.
-func (b *tenantBudgets) fitSize(key string, waiting uint64, samples ...int64) {
+//
+// last is the stream's last sequence at the reading: the fitted mean stands
+// for every row of the topic up to it, so each of them is taken as counted,
+// and a publish answered as a repeat of one adds no sample of its own.
+func (b *tenantBudgets) fitSize(key string, waiting, last uint64, samples ...int64) {
 	if len(samples) == 0 || waiting == 0 {
 		return
 	}
+	b.mark(key, last)
 	var sum int64
 	for _, size := range samples {
 		sum += size
@@ -437,7 +448,7 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 				waiting[key] += n
 			}
 		}
-		e.learnSizes(ctx, name, info.State.Subjects)
+		e.learnSizes(ctx, name, info.State.LastSeq, info.State.Subjects)
 		shares := shareBytes(info.State.Bytes, info.State.Msgs, info.State.Subjects,
 			func(subj string) int64 {
 				key, _ := natsTopicKey(e.topo.Prefix, subj)
@@ -466,7 +477,7 @@ func (e *ExternalNATS) readBudgets(ctx context.Context) (*budgetReading, error) 
 // never reach, a backlog is otherwise of unknown width. At most budgetLearnPerReading a reading; a
 // message gone meanwhile, or a read that fails, leaves the subject unknown
 // for now.
-func (e *ExternalNATS) learnSizes(ctx context.Context, stream string, subjects map[string]uint64) {
+func (e *ExternalNATS) learnSizes(ctx context.Context, stream string, last uint64, subjects map[string]uint64) {
 	b := &e.usage
 	asked := 0
 	for _, subj := range slices.Sorted(maps.Keys(subjects)) {
@@ -492,7 +503,7 @@ func (e *ExternalNATS) learnSizes(ctx context.Context, stream string, subjects m
 				samples = append(samples, messageSize(subj, payload))
 			}
 		}
-		b.fitSize(key, subjects[subj], samples...)
+		b.fitSize(key, subjects[subj], last, samples...)
 	}
 }
 
