@@ -282,6 +282,25 @@ func TestTenantBudgets_ReleasesMarksPastTheDuplicateWindow(t *testing.T) {
 	b.releaseMarks(map[string]uint64{"waiting": 1}, 2*time.Minute, now.Add(3*time.Minute))
 	assert.False(t, held("idle"))
 	assert.True(t, held("waiting"), "rows still wait on it")
+
+	// A publish that raises a mark as a reading drops it: the sequence is
+	// not lost with the dropped mark. markOn reports the mark it raised is
+	// no longer the subject's, and mark puts the sequence on the new one.
+	b.mark("raced", 5)
+	v, _ := b.counted.Load("raced")
+	old := v.(*countMark)
+	b.releaseMarks(map[string]uint64{}, 0, now.Add(time.Hour))
+	raised, current := b.markOn("raced", old, 9)
+	assert.True(t, raised)
+	assert.False(t, current, "the mark was dropped under it")
+	b.counted.Store("raced", old) // as loaded just before the drop
+	var wg sync.WaitGroup
+	wg.Go(func() { b.releaseMarks(map[string]uint64{}, 0, now.Add(time.Hour)) })
+	assert.True(t, b.mark("raced", 12))
+	wg.Wait()
+	if v, ok := b.counted.Load("raced"); ok {
+		assert.Equal(t, uint64(12), v.(*countMark).seq.Load(), "whichever mark is the subject's holds the sequence")
+	}
 }
 
 // A tenant is refused past its budget wherever it publishes, and past its share

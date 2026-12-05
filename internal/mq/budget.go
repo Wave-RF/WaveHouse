@@ -197,21 +197,41 @@ func (b *tenantBudgets) counts(stream, subj string, at stored) bool {
 // mark raises subj's highest counted sequence to seq, reporting whether seq
 // was past it.
 func (b *tenantBudgets) mark(subj string, seq uint64) bool {
-	v, ok := b.counted.Load(subj)
-	if !ok {
-		v, _ = b.counted.LoadOrStore(subj, &countMark{})
+	past := false
+	for first := true; ; first = false {
+		v, ok := b.counted.Load(subj)
+		if !ok {
+			v, _ = b.counted.LoadOrStore(subj, &countMark{})
+		}
+		raised, current := b.markOn(subj, v.(*countMark), seq)
+		if first {
+			past = raised
+		}
+		if current {
+			return past
+		}
+		// releaseMarks dropped the mark while it was raised: the sequence
+		// goes on the subject's new mark too, or a repeat of the row would
+		// find none and be counted again.
 	}
-	m := v.(*countMark)
+}
+
+// markOn raises m, which was subj's mark when it was loaded, to seq. raised is
+// whether seq was past it, and current whether m is still subj's mark.
+func (b *tenantBudgets) markOn(subj string, m *countMark, seq uint64) (raised, current bool) {
 	m.at.Store(time.Now().UnixNano())
 	for {
 		seen := m.seq.Load()
 		if seq <= seen {
-			return false
+			break
 		}
 		if m.seq.CompareAndSwap(seen, seq) {
-			return true
+			raised = true
+			break
 		}
 	}
+	cur, ok := b.counted.Load(subj)
+	return raised, ok && cur == m
 }
 
 // countMark is a subject's highest counted sequence, and when it was last
