@@ -19,20 +19,26 @@ import (
 )
 
 // Limits bounds one parse call: the bytes it reads and the records a window
-// is cut to hold. chtypes' memory during a call grows with the records it
-// reads (about 18 KB each on a 20-column table, freed before it returns).
-// Library builds before 20261105.095805 also declined a call over 10 MiB on a
-// table with a Map, Dynamic, JSON or Object column (ClickHouse's
-// parallel-parsing cut, min_chunk_bytes_for_parallel_parsing); that build
-// accepts it on 26.3, 26.8, 26.9 and 26.10.
+// is cut to hold. chtypes' memory during a call grows with the values it reads
+// (records times the table's columns), and each thread that has run a call
+// keeps that call's peak afterwards. Measured on library build
+// 20261109.134249 on Linux: about 1 KiB a value on ClickHouse 26.8 and 5 to
+// 9 KiB on 26.10. Library builds before 20261105.095805 also declined a call
+// over 10 MiB on a table with a Map, Dynamic, JSON or Object column
+// (ClickHouse's parallel-parsing cut, min_chunk_bytes_for_parallel_parsing);
+// that build accepts it on 26.3, 26.8, 26.9 and 26.10.
 type Limits struct {
 	Bytes   int
 	Records int
+	// Cells caps Records at Cells over the table's columns; 0 is no cap.
+	Cells int
 }
 
-// defaultLimits bound a call: roughly 80 ms and 80 MB on a 20-column table
-// (measured on darwin-arm64); any byte bound far under 10 MiB would do.
-var defaultLimits = Limits{Bytes: 4 << 20, Records: 4096}
+// defaultLimits bound a call. 20,480 values is 1,024 records on a 20-column
+// table: some 40 to 55 ms, and up to about 25 MiB on ClickHouse 26.8 or 180 MiB
+// on 26.10; larger windows parsed no faster. Any byte bound far under 10 MiB
+// would do.
+var defaultLimits = Limits{Bytes: 4 << 20, Records: 4096, Cells: 20 << 10}
 
 // tailMargin is how far before a window's end a refusal must sit to be taken
 // as the body's: a failure nearer the cut may be the cut's own, so the window
@@ -163,6 +169,14 @@ func startsArray(b []byte) bool {
 		return x == '['
 	}
 	return false
+}
+
+// fit caps a window's records at the limits' values over a table of columns
+// columns; a window still holds two.
+func (c *cursor) fit(columns int) {
+	if c.lim.Cells > 0 && columns > 0 {
+		c.lim.Records = max(min(c.lim.Records, c.lim.Cells/columns), 2)
+	}
 }
 
 // next is the end of the next window in body, and whether it is the last.
@@ -417,6 +431,7 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 	if t.c == nil {
 		return Batch{}, &Unavailable{Tenant: t.tenant, Table: t.Name, Cause: t.cause}
 	}
+	c.fit(len(t.cols))
 	chk := &checkState{}
 	chk.filter, chk.uniform = t.checkFilter(checks)
 	for {
@@ -537,14 +552,17 @@ var ErrTimeLimit = errors.New("typelayer: ingest validation took longer than its
 
 // parseSlots is how many bodies Engine.IngestRole parses at once when
 // Config.ParseSlots is 0: one per processor, at most eight. A parse is CPU in
-// C, so more than one per processor only queues, and eight default windows
-// in flight come to about 0.7 GB on a 20-column table.
+// C, so more than one per processor only queues. Eight default windows in
+// flight come to at most 0.2 GiB on ClickHouse 26.8 and 1.4 GiB on 26.10, and
+// the process settles at about twice that, since every thread a parse has run
+// on keeps a window's worth (Limits): measured at 0.45 GiB and 2 to 3 GiB.
 func parseSlots() int { return min(runtime.GOMAXPROCS(0), 8) }
 
 // slotWait is how long IngestRole waits for a parse slot before ErrBusy:
-// about one default window's parse (some 80 ms measured), so a request that
-// arrives while every slot is busy with a small body or a window's worth is
-// served rather than refused, and one behind long bodies is refused quickly.
+// about two default windows' parse (some 40 to 55 ms each, measured), so a
+// request that arrives while every slot is busy with a small body or a
+// window's worth is served rather than refused, and one behind long bodies is
+// refused quickly.
 const slotWait = 100 * time.Millisecond
 
 // TakeParseSlot takes one of the slots IngestRole holds for a body's walk,
@@ -575,8 +593,8 @@ func (e *Engine) TakeParseSlot(ctx context.Context) (release func(), err error) 
 // window must come from the one compiled handle the first did: a rebind
 // between two is the table's *Unavailable, retried by the caller.
 //
-// The body holds one of the engine's parse slots for its whole walk, so the
-// memory all ingest parses hold together is bounded; with none free within
+// The body holds one of the engine's parse slots for its whole walk, so at
+// most that many windows are in memory at once; with none free within
 // slotWait it returns ErrBusy. A context that ends stops the wait for a slot
 // and the walk between windows; with a slot free at once, the first window
 // runs whatever its state, as one call did. opts.TimeLimit starts once the

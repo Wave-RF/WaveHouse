@@ -219,6 +219,72 @@ func TestIngest_WindowsAnswerAsOneCall(t *testing.T) {
 	}
 }
 
+// TestCursor_FitCapsRecordsByColumns: a window's records are the limits'
+// values over the table's columns, never under two, and never over Records.
+func TestCursor_FitCapsRecordsByColumns(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		lim     Limits
+		columns int
+		want    int
+	}{
+		{"narrow table keeps the record cap", defaultLimits, 5, defaultLimits.Records},
+		{"twenty columns", defaultLimits, 20, 1024},
+		{"a hundred and twenty columns", defaultLimits, 120, 170},
+		{"wider than the budget still holds two", defaultLimits, 3 * defaultLimits.Cells, 2},
+		{"no value cap", Limits{Bytes: 1 << 20, Records: 64}, 500, 64},
+		{"a table with no columns known", defaultLimits, 0, defaultLimits.Records},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, err := newCursor(FormatJSONEachRow, IngestOptions{Window: tc.lim}, nil)
+			require.NoError(t, err)
+			c.fit(tc.columns)
+			c.fit(tc.columns)
+			assert.Equal(t, tc.want, c.lim.Records)
+		})
+	}
+}
+
+// TestIngest_DefaultWindowsFollowTheTablesWidth: on the default limits a body
+// is cut by the table's own column count. Each window reads its own clock, so
+// the distinct now64(9) values in the rows count the windows.
+func TestIngest_DefaultWindowsFollowTheTablesWidth(t *testing.T) {
+	t.Parallel()
+	const columns, records = 64, 1000
+	cols := []discovery.Column{
+		{Name: "id", Type: "UInt32", Position: 1},
+		{Name: "t", Type: "DateTime64(9)", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "now64(9)", Position: 2},
+	}
+	for i := len(cols); i < columns; i++ {
+		cols = append(cols, discovery.Column{Name: fmt.Sprintf("c%d", i), Type: "Nullable(String)", IsNullable: true, Position: uint64(i + 1)})
+	}
+	eng := testEngine(t, &discovery.TableSchema{Name: "wide", Columns: cols})
+	tbl, err := eng.Table(tenant.Default, "wide")
+	require.NoError(t, err)
+	defer tbl.Release()
+	var body strings.Builder
+	for i := range records {
+		fmt.Fprintf(&body, `{"id":%d}`+"\n", i)
+	}
+	windows := func(lim Limits) int {
+		b, err := tbl.IngestWith(FormatJSONEachRow, IngestOptions{Window: lim}, []byte(body.String()))
+		require.NoError(t, err)
+		require.Len(t, b.Rows, records)
+		seen := map[string]bool{}
+		for _, r := range b.Rows {
+			require.True(t, r.Accepted, r.Message)
+			seen[strings.Split(strings.Trim(string(r.Line), "[]"), ", ")[1]] = true
+		}
+		return len(seen)
+	}
+	perWindow := defaultLimits.Cells / columns
+	require.Less(t, perWindow, records, "the body must span windows")
+	assert.Equal(t, (records+perWindow-1)/perWindow, windows(Limits{}), "the default limits")
+	assert.Equal(t, 1, windows(Limits{Bytes: defaultLimits.Bytes, Records: defaultLimits.Records}), "the control: the same limits without the value cap")
+}
+
 // TestIngest_WindowsShareOneClock: with Now set, every window's now64(9)
 // DEFAULT is that instant; without it each call reads its own clock.
 func TestIngest_WindowsShareOneClock(t *testing.T) {
