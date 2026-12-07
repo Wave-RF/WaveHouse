@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -31,6 +32,7 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/chconn"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
+	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
 	"github.com/Wave-RF/WaveHouse/internal/typelayer"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 	"github.com/stretchr/testify/assert"
@@ -46,7 +48,7 @@ func newTestWorker(rt http.RoundTripper) (*IngestWorker, *testutil.MockPublisher
 	pub := &testutil.MockPublisher{}
 	cache := &testutil.MockCache{}
 	w := &IngestWorker{
-		dlq:     pub,
+		queue:   pub,
 		failed:  make(chan error, 1),
 		clients: chconn.NewHTTPClients(func(*tls.Config) *http.Client { return &http.Client{Transport: rt} }),
 		cache:   cache,
@@ -55,7 +57,8 @@ func newTestWorker(rt http.RoundTripper) (*IngestWorker, *testutil.MockPublisher
 		},
 		// No batching: every row flushes at once; a test that batches sets its
 		// own. The backoff cap is the seed's.
-		limits: limitsOf(Limits{RetryBackoffMax: testCap}),
+		limits:   limitsOf(Limits{RetryBackoffMax: testCap}),
+		consumer: ConsumerSettings{}.withDefaults(),
 	}
 	return w, pub, cache, func() { w.ackWg.Wait() }
 }
@@ -69,7 +72,7 @@ func flush(ctx context.Context, w *IngestWorker, table string, msgs []parsedMsg)
 		id = msgs[0].tenant
 	}
 	lim, ok := w.limits(id)
-	w.flushTable(ctx, table, msgs, lim, ok, triggerSize, false)
+	w.flushTable(ctx, table, msgs, lim, ok, w.clock(), triggerSize, false)
 }
 
 // limitsOf is a limits getter that answers lim for every tenant.
@@ -321,7 +324,7 @@ func TestStartIngestWorker_EndToEnd(t *testing.T) {
 	// instead of the seed's 5s. StartIngestWorker's own setup is covered by
 	// TestStartIngestWorker_Validation + _StopFunc.
 	worker := &IngestWorker{
-		dlq:     emb,
+		queue:   emb,
 		clients: chconn.NewHTTPClients(ingestHTTPClient),
 		cache:   cache,
 		target: func(tenant.ID) chconn.Target {
@@ -976,6 +979,60 @@ func TestFlushTable_HappyPath(t *testing.T) {
 	)
 }
 
+// A written batch is recorded for replay, whole and in its order, before any
+// of its rows is acked: the ack lets the queue drop the row, and from then on
+// the history is the only place a replay finds it.
+func TestFlushTable_RecordsTheBatchBeforeItsAcks(t *testing.T) {
+	t.Parallel()
+	w, pub, _, wait := newTestWorker(&testutil.MockRoundTripper{})
+	msgs := []*testutil.MockMessage{
+		newIngestMsg(t, "events", "", map[string]any{"id": 1}),
+		newIngestMsg(t, "events", "", map[string]any{"id": 2}),
+		newIngestMsg(t, "events", "", map[string]any{"id": 3}),
+	}
+	ackedAtRecord := -1
+	pub.OnRecord = func([]*mq.Message) {
+		ackedAtRecord = 0
+		for _, m := range msgs {
+			if m.DoubleAcked.Load() {
+				ackedAtRecord++
+			}
+		}
+	}
+
+	flush(context.Background(), w, "events", parseAll(t, w, msgs...))
+	wait()
+
+	assert.Equal(t, []string{string(msgs[0].MsgData), string(msgs[1].MsgData), string(msgs[2].MsgData)}, pub.RecordedData())
+	assert.Zero(t, ackedAtRecord, "no row was acked before the batch was recorded")
+	for i, m := range msgs {
+		assert.True(t, m.DoubleAcked.Load(), "row %d is acked once recorded", i)
+	}
+}
+
+// The history is best effort: rows it could not take are acked all the same,
+// since they are in ClickHouse and one left unacked would be written again.
+// The failure is logged, with how many rows the batch held.
+func TestFlushTable_AHistoryWriteThatFailsStillAcks(t *testing.T) { //nolint:paralleltest // captures the default logger
+	logs := logtest.Capture(t, slog.LevelWarn)
+	rt := &testutil.MockRoundTripper{}
+	w, pub, mc, wait := newTestWorker(rt)
+	pub.RecordErr = errors.New("history unavailable")
+	m1 := newIngestMsg(t, "events", "", map[string]any{"id": 1})
+	m2 := newIngestMsg(t, "events", "", map[string]any{"id": 2})
+
+	flush(context.Background(), w, "events", parseAll(t, w, m1, m2))
+	wait()
+
+	assert.Equal(t, int32(1), rt.Hits(), "the rows are written once")
+	assert.True(t, m1.DoubleAcked.Load())
+	assert.True(t, m2.DoubleAcked.Load())
+	assert.False(t, m1.Naked.Load() || m2.Naked.Load(), "a written row is never handed back")
+	assert.NotEmpty(t, mc.GetNamespaces(), "the write still invalidates the cache")
+	assert.Contains(t, logs.String(), "not all recorded for replay")
+	assert.Contains(t, logs.String(), "history unavailable")
+}
+
 // TestFlushTable_MultiScope covers a single table with multiple scopes: one bulk
 // HTTP insert, but each unique scope still gets its own namespace invalidated.
 func TestFlushTable_MultiScope(t *testing.T) {
@@ -1132,6 +1189,9 @@ func TestFlushTable_BadRow_Isolated_GoesToDLQ(t *testing.T) {
 	assert.Equal(t, mq.Topic{Tenant: tenant.Default, Table: "events"}, published[0].Topic)
 	assert.Equal(t, "events", published[0].Headers.Get("X-DLQ-Table"))
 	assert.Contains(t, published[0].Headers.Get("X-DLQ-Error"), "Code: 60")
+	// Isolated rows are written, and so recorded, one at a time.
+	assert.ElementsMatch(t, []string{string(goodA.MsgData), string(goodB.MsgData)}, pub.RecordedData(),
+		"only a written row is recorded for replay: a dead-lettered one never is")
 }
 
 func TestFlushTable_BadRow_DLQDisabledForTable_LeftUnacked(t *testing.T) {
@@ -1164,6 +1224,7 @@ func TestFlushTable_BadRow_DLQDisabledForTable_LeftUnacked(t *testing.T) {
 	assert.True(t, good.DoubleAcked.Load(), "good row must still be acked")
 	assert.False(t, poison.DoubleAcked.Load(), "poison row must stay unacked for redelivery")
 	assert.Empty(t, pub.Published(), "nothing reaches the DLQ while it is disabled for the table")
+	assert.Equal(t, []string{string(good.MsgData)}, pub.RecordedData(), "a row left in the queue is not in the history")
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,6 +1263,7 @@ func newTestBatcher(t *testing.T, rt http.RoundTripper) (b *tableBatcher, w *Ing
 	b = newTableBatcher(w, "events")
 	// As add would have read them for a batch a test sets up directly.
 	b.limits, b.ok = w.limits(tenant.Default)
+	b.started = w.clock()
 	t.Cleanup(func() { b.timer.Stop() })
 	return b, w, wait
 }
@@ -1354,7 +1416,7 @@ func TestDispatchLoop_PerTableBatching_NoCrossTableContamination(t *testing.T) {
 	require.NoError(t, err)
 
 	worker := &IngestWorker{
-		dlq:     emb,
+		queue:   emb,
 		clients: chconn.NewHTTPClients(ingestHTTPClient),
 		cache:   &testutil.MockCache{},
 		target: func(tenant.ID) chconn.Target {
@@ -1448,7 +1510,7 @@ func TestDispatchLoop_PartialBatchWaitsForOwnTrigger(t *testing.T) {
 	require.NoError(t, err)
 
 	worker := &IngestWorker{
-		dlq:     emb,
+		queue:   emb,
 		clients: chconn.NewHTTPClients(ingestHTTPClient),
 		cache:   &testutil.MockCache{},
 		target: func(tenant.ID) chconn.Target {
@@ -2048,7 +2110,7 @@ func TestDispatchLoop_BatchesPerTenantTable(t *testing.T) {
 	require.NoError(t, err)
 	mc := &testutil.MockCache{}
 	worker := &IngestWorker{
-		dlq:     emb,
+		queue:   emb,
 		clients: chconn.NewHTTPClients(ingestHTTPClient),
 		cache:   mc,
 		// Each tenant's target names its own database.
@@ -2222,7 +2284,7 @@ func TestTableBatcher_Add_HandsBackTheRowsOfATenantWithNoLimits(t *testing.T) {
 	b, w, wait := newTestBatcher(t, rt)
 	w.consumer.AckWait = 45 * time.Second
 	w.limits = func(tenant.ID) (Limits, bool) { return Limits{}, false }
-	pub := w.dlq.(*testutil.MockPublisher)
+	pub := w.queue.(*testutil.MockPublisher)
 
 	held := newIngestMsg(t, "events", "", map[string]any{"id": 1})
 	b.add(context.Background(), parseAll(t, w, held)[0])
@@ -2267,7 +2329,7 @@ func TestTableBatcher_BatchBegunWithoutLimitsIsHandedBackOnceThePoolReturns(t *t
 		}
 		return chconn.Target{}
 	}
-	pub := w.dlq.(*testutil.MockPublisher)
+	pub := w.queue.(*testutil.MockPublisher)
 	inflight := make(chan struct{}) // the previous batch's park, still running
 	b.flushing = inflight
 
@@ -2464,6 +2526,7 @@ func TestFlushTable_ClickHouseUnavailable_RetriedNeverDeadLettered(t *testing.T)
 			}
 			assert.Equal(t, wantHits, rt.Hits(), "one bulk attempt, and isolation only to split a splittable failure")
 			assert.Empty(t, pub.Published(), "an unavailable ClickHouse never dead-letters a row")
+			assert.Empty(t, pub.RecordedData(), "nor is a row it could not take recorded as written")
 			assert.Empty(t, mc.GetNamespaces(), "nothing was written, so nothing is invalidated")
 			for i, m := range msgs {
 				assert.False(t, m.DoubleAcked.Load(), "row %d must stay in the queue", i)
@@ -2877,13 +2940,13 @@ func TestTableBatcher_HandsRowsBackUnderTheTenantsOwnCap(t *testing.T) {
 
 	openUnder2m(pool)
 	m, pm = row(4)
-	w.flushTable(ctx, "events", []parsedMsg{pm}, own, true, triggerSize, false)
+	w.flushTable(ctx, "events", []parsedMsg{pm}, own, true, w.clock(), triggerSize, false)
 	handedBackUnderOwnCap(m, "a flush under the pool's window")
 	pool.succeed(clock)
 
 	openUnder2m(table)
 	m, pm = row(5)
-	w.flushTable(ctx, "events", []parsedMsg{pm}, own, true, triggerSize, false)
+	w.flushTable(ctx, "events", []parsedMsg{pm}, own, true, w.clock(), triggerSize, false)
 	handedBackUnderOwnCap(m, "a flush under the table's own window")
 	table.succeed(clock)
 
@@ -2910,7 +2973,7 @@ func TestFlushTable_EscalatesToTheTenantsCap(t *testing.T) {
 	var delays []time.Duration
 	for i := range 8 {
 		m := newIngestMsg(t, "events", "", map[string]any{"id": i})
-		w.flushTable(context.Background(), "events", parseAll(t, w, m), own, true, triggerSize, false)
+		w.flushTable(context.Background(), "events", parseAll(t, w, m), own, true, w.clock(), triggerSize, false)
 		require.True(t, m.Naked.Load())
 		d := time.Duration(m.NakDelay.Load())
 		delays = append(delays, d)
@@ -3009,7 +3072,8 @@ func (c haltingConsumer) Halt() {
 }
 
 // scriptedWorker runs a worker over cons whose ClickHouse records each
-// insert on cons and then waits for gate, if set.
+// insert on cons and then waits for gate, if set, and whose queue records
+// each batch it is given for the replay history.
 func scriptedWorker(t *testing.T, cons mq.Consumer, rec func(string), gate func()) (cancel func(), done <-chan struct{}) {
 	t.Helper()
 	ch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3022,6 +3086,7 @@ func scriptedWorker(t *testing.T, cons mq.Consumer, rec func(string), gate func(
 	}))
 	t.Cleanup(ch.Close)
 	w := &IngestWorker{
+		queue:   &testutil.MockPublisher{OnRecord: func(msgs []*mq.Message) { rec(fmt.Sprintf("record %d", len(msgs))) }},
 		clients: chconn.NewHTTPClients(ingestHTTPClient),
 		cache:   &testutil.MockCache{},
 		target:  func(tenant.ID) chconn.Target { return chconn.Target{URL: ch.URL, Database: "db"} },
@@ -3038,7 +3103,8 @@ func scriptedWorker(t *testing.T, cons mq.Consumer, rec func(string), gate func(
 }
 
 // Stopping halts the consumer before the final flush, writes what it still
-// delivered while halting, and stops it — giving its units up — only after.
+// delivered while halting, records the written rows for replay before it acks
+// any of them, and stops it — giving its units up — only after.
 func TestIngestWorker_StopHaltsBeforeTheFlushAndStopsAfter(t *testing.T) {
 	t.Parallel()
 	cons := haltingConsumer{scriptedConsumer: &scriptedConsumer{}, t: t}
@@ -3049,11 +3115,12 @@ func TestIngestWorker_StopHaltsBeforeTheFlushAndStopsAfter(t *testing.T) {
 	cancel()
 	<-done
 	log := cons.log()
-	require.Len(t, log, 6, "%v", log)
+	require.Len(t, log, 7, "%v", log)
 	require.Equal(t, "halt", log[0], "%v", log)
 	assert.Equal(t, "insert 3", log[1], "the row delivered while halting is written with the rest: %v", log)
-	assert.ElementsMatch(t, []string{"ack a", "ack b", "ack late"}, log[2:5])
-	assert.Equal(t, []string{"stop"}, log[5:], "stopped only after the flush: %v", log)
+	assert.Equal(t, "record 3", log[2], "a row is in the history before the queue lets it go: %v", log)
+	assert.ElementsMatch(t, []string{"ack a", "ack b", "ack late"}, log[3:6])
+	assert.Equal(t, []string{"stop"}, log[6:], "stopped only after the flush: %v", log)
 }
 
 // A consumer that cannot halt may still deliver while the worker flushes:
@@ -3073,5 +3140,340 @@ func TestIngestWorker_StopNaksWhatArrivesAfterItStopsReading(t *testing.T) {
 	}
 	close(release)
 	<-done
-	assert.Equal(t, []string{"insert 1", "ack a", "nak x", "nak y", "nak z", "stop"}, cons.log())
+	assert.Equal(t, []string{"insert 1", "record 1", "ack a", "nak x", "nak y", "nak z", "stop"}, cons.log())
+}
+
+// The flush stops writing a margin ahead of its batch's ack wait: a tenth of
+// the ack wait, never more than five seconds, plus the five seconds the
+// history write between a batch's INSERT and its acks may take.
+func TestFlushDeadline(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct{ ackWait, margin time.Duration }{
+		{60 * time.Second, 10 * time.Second},
+		{50 * time.Second, 10 * time.Second},
+		{10 * time.Second, 6 * time.Second},
+		{2 * time.Second, 5200 * time.Millisecond},
+		{10 * time.Minute, 10 * time.Second},
+	} {
+		assert.Equal(t, tt.margin, FlushMargin(tt.ackWait), "ack wait %s", tt.ackWait)
+		assert.Equal(t, min(tt.ackWait/10, 5*time.Second), tt.margin-mq.RecordTimeout, "ack wait %s", tt.ackWait)
+		w := &IngestWorker{consumer: ConsumerSettings{AckWait: tt.ackWait}}
+		started := time.Unix(1_000, 0)
+		assert.Equal(t, started.Add(tt.ackWait-tt.margin), w.flushDeadline(started), "ack wait %s", tt.ackWait)
+	}
+}
+
+// deadlineWorker is a test worker on a clock the test moves, with a 30s
+// insert timeout against a 65s ack wait: a batch's flush stops writing 55s
+// after its first row, the margin being 10s.
+func deadlineWorker(t *testing.T, rt http.RoundTripper) (w *IngestWorker, pub *testutil.MockPublisher, lim Limits, clock *time.Time, wait func()) {
+	t.Helper()
+	w, pub, _, wait = newTestWorker(rt)
+	now := time.Unix(1_000, 0)
+	w.now = func() time.Time { return now }
+	lim = Limits{InsertTimeout: 30 * time.Second, RetryBackoffMax: testCap}
+	w.limits = limitsOf(lim)
+	w.consumer.AckWait = 65 * time.Second
+	require.Equal(t, 55*time.Second, w.flushDeadline(now).Sub(now))
+	return w, pub, lim, &now, wait
+}
+
+// handedBackUnwritten asserts m went back to the queue at once, unacked and
+// not dead-lettered, and that no backoff opened for it.
+func handedBackUnwritten(t *testing.T, w *IngestWorker, what string, msgs ...*testutil.MockMessage) {
+	t.Helper()
+	for _, m := range msgs {
+		assert.True(t, m.Naked.Load(), what+": handed back")
+		assert.Zero(t, m.NakDelay.Load(), what+": at once, since nothing failed")
+		assert.False(t, m.DoubleAcked.Load(), what)
+	}
+	target := w.target(tenant.Default)
+	for _, bo := range []*backoff{w.backoffs.forTarget(target), w.backoffs.forTable(target, "events")} {
+		_, open := bo.waiting(w.clock(), testCap)
+		assert.False(t, open, what+": running out of time is not an outage")
+		_, ok := bo.allow(w.clock(), testCap)
+		assert.True(t, ok, what+": no probe is left out")
+	}
+}
+
+// A batch that reaches its flush with its ack wait nearly out — it waited
+// behind the table's previous flush — is not written: an INSERT begun now
+// could still be running when the queue redelivers the rows.
+func TestFlushTable_ABatchOutOfTimeIsHandedBackUnwritten(t *testing.T) {
+	t.Parallel()
+	rt := okRoundTripper()
+	w, pub, lim, clock, wait := deadlineWorker(t, rt)
+	a, b := newIngestMsg(t, "events", "", map[string]any{"id": 1}), newIngestMsg(t, "events", "", map[string]any{"id": 2})
+	w.flushTable(context.Background(), "events", parseAll(t, w, a, b), lim, true, clock.Add(-55*time.Second), triggerTimer, true)
+	wait()
+
+	assert.Zero(t, rt.Hits(), "no INSERT is sent")
+	assert.Empty(t, pub.Published())
+	handedBackUnwritten(t, w, "a batch out of time", a, b)
+
+	// One second earlier there is a second left, and the batch is written.
+	c := newIngestMsg(t, "events", "", map[string]any{"id": 3})
+	w.flushTable(context.Background(), "events", parseAll(t, w, c), lim, true, clock.Add(-54*time.Second), triggerTimer, true)
+	wait()
+	assert.Equal(t, int32(1), rt.Hits())
+	assert.True(t, c.DoubleAcked.Load())
+}
+
+// Each INSERT of a flush runs under the tenant's insert timeout, or under
+// what is left of the batch's ack wait when that is less.
+func TestFlushTable_AnInsertGetsTheTimeLeft(t *testing.T) {
+	t.Parallel()
+	var left []time.Duration
+	rt := &testutil.MockRoundTripper{Fn: func(req *http.Request) (*http.Response, error) {
+		by, ok := req.Context().Deadline()
+		if !ok {
+			return nil, errors.New("the INSERT has no deadline")
+		}
+		left = append(left, time.Until(by))
+		return okAnswer(), nil
+	}}
+	w, _, lim, clock, wait := deadlineWorker(t, rt)
+	for _, age := range []time.Duration{0, 30 * time.Second, 50 * time.Second} {
+		m := newIngestMsg(t, "events", "", map[string]any{"id": 1})
+		w.flushTable(context.Background(), "events", parseAll(t, w, m), lim, true, clock.Add(-age), triggerTimer, false)
+		wait()
+		require.True(t, m.DoubleAcked.Load())
+	}
+	require.Len(t, left, 3)
+	assert.InDelta(t, 30*time.Second, left[0], float64(2*time.Second), "a fresh batch: the tenant's timeout")
+	assert.InDelta(t, 25*time.Second, left[1], float64(2*time.Second), "30s old: the 25s left of 55s")
+	assert.InDelta(t, 5*time.Second, left[2], float64(2*time.Second), "50s old: the 5s left")
+}
+
+// A flush of several column lists stops at the deadline: the lists already
+// written are acked, and the ones it has not reached go back unwritten.
+func TestFlushTable_DeadlineStopsLaterColumnGroups(t *testing.T) {
+	t.Parallel()
+	var w *IngestWorker
+	var clock *time.Time
+	rt := &testutil.MockRoundTripper{Fn: func(*http.Request) (*http.Response, error) {
+		*clock = clock.Add(56 * time.Second) // the first INSERT used the batch's time
+		return okAnswer(), nil
+	}}
+	w, pub, lim, clock, wait := deadlineWorker(t, rt)
+	narrow := &testutil.MockMessage{
+		MsgTopic: mq.Topic{Tenant: tenant.Default, Table: "events"},
+		MsgData:  makeEnvelopeCols(t, "events", "", []string{"id"}, map[string]any{"id": 1}),
+	}
+	wide := &testutil.MockMessage{
+		MsgTopic: mq.Topic{Tenant: tenant.Default, Table: "events"},
+		MsgData:  makeEnvelopeCols(t, "events", "", []string{"id", "v"}, map[string]any{"id": 2, "v": "x"}),
+	}
+	w.flushTable(context.Background(), "events", parseAll(t, w, narrow, wide), lim, true, *clock, triggerSize, false)
+	wait()
+
+	assert.Equal(t, int32(1), rt.Hits(), "the second column list is not started")
+	assert.True(t, narrow.DoubleAcked.Load(), "the list already written is acked")
+	assert.Empty(t, pub.Published())
+	handedBackUnwritten(t, w, "the column list not reached", wide)
+}
+
+// Row-by-row isolation inherits the flush's deadline: it stops there, and the
+// rows it has not judged go back unwritten, none of them dead-lettered.
+func TestFlushTable_DeadlineStopsIsolation(t *testing.T) {
+	t.Parallel()
+	var clock *time.Time
+	var singles atomic.Int32
+	rt := &testutil.MockRoundTripper{Fn: func(req *http.Request) (*http.Response, error) {
+		if bulk, _ := isBulk(req); bulk {
+			return chAnswer(400, 117, "bulk rejected"), nil
+		}
+		if singles.Add(1) == 2 {
+			*clock = clock.Add(56 * time.Second)
+			return chAnswer(400, 117, "this row is bad"), nil
+		}
+		return okAnswer(), nil
+	}}
+	w, pub, lim, clock, wait := deadlineWorker(t, rt)
+	inserted := newIngestMsg(t, "events", "", map[string]any{"id": 1})
+	rejected := newIngestMsg(t, "events", "", map[string]any{"id": 2})
+	notReached := newIngestMsg(t, "events", "", map[string]any{"id": 3})
+	neither := newIngestMsg(t, "events", "", map[string]any{"id": 4})
+	w.flushTable(context.Background(), "events", parseAll(t, w, inserted, rejected, notReached, neither), lim, true, *clock, triggerSize, false)
+	wait()
+
+	assert.Equal(t, int32(3), rt.Hits(), "the bulk INSERT and two rows; isolation stops at the deadline")
+	assert.True(t, inserted.DoubleAcked.Load())
+	assert.True(t, rejected.DoubleAcked.Load(), "a row judged before the deadline is settled")
+	require.Len(t, pub.Published(), 1, "only the row ClickHouse rejected is parked")
+	handedBackUnwritten(t, w, "a row isolation had not reached", notReached, neither)
+}
+
+// An INSERT cut short to the time left that times out at the deadline was
+// stopped by the flush, not by ClickHouse: its rows go back at once and no
+// backoff opens. The same timeout with the tenant's whole insert timeout
+// spent is an outage.
+func TestFlushTable_ACutInsertThatTimesOutOpensNoBackoff(t *testing.T) {
+	t.Parallel()
+	var clock *time.Time
+	var spent time.Duration
+	rt := &testutil.MockRoundTripper{Fn: func(*http.Request) (*http.Response, error) {
+		*clock = clock.Add(spent)
+		return nil, context.DeadlineExceeded
+	}}
+	w, pub, lim, clock, wait := deadlineWorker(t, rt)
+
+	spent = 5 * time.Second
+	cut := newIngestMsg(t, "events", "", map[string]any{"id": 1})
+	w.flushTable(context.Background(), "events", parseAll(t, w, cut), lim, true, clock.Add(-50*time.Second), triggerTimer, true)
+	wait()
+	assert.Equal(t, int32(1), rt.Hits())
+	assert.Empty(t, pub.Published())
+	handedBackUnwritten(t, w, "an INSERT the flush cut short", cut)
+
+	spent = 30 * time.Second
+	whole := newIngestMsg(t, "events", "", map[string]any{"id": 2})
+	w.flushTable(context.Background(), "events", parseAll(t, w, whole), lim, true, *clock, triggerSize, false)
+	wait()
+	require.True(t, whole.Naked.Load())
+	assert.Positive(t, whole.NakDelay.Load(), "the tenant's whole timeout spent: an outage, retried with backoff")
+	_, open := w.backoffs.forTarget(w.target(tenant.Default)).waiting(w.clock(), testCap)
+	assert.True(t, open)
+}
+
+// The batcher counts a batch's deadline from its first row, whenever its
+// later rows arrive and however long it then waits for its flush.
+func TestTableBatcher_TheDeadlineCountsFromTheFirstRow(t *testing.T) {
+	t.Parallel()
+	b, w, wait := newTestBatcher(t, okRoundTripper())
+	clock := time.Unix(1_000, 0)
+	w.now = func() time.Time { return clock }
+	ctx := context.Background()
+	row := func(id int) parsedMsg {
+		return parseAll(t, w, newIngestMsg(t, "events", "", map[string]any{"id": id}))[0]
+	}
+
+	b.add(ctx, row(1))
+	first := clock
+	clock = clock.Add(3 * time.Second)
+	b.add(ctx, row(2))
+	assert.Equal(t, first, b.started, "a later row does not move it")
+
+	b.add(ctx, row(3)) // the byte target: the batch leaves
+	<-b.flushing
+	b.onFlushDone(ctx)
+	wait()
+	clock = clock.Add(time.Minute)
+	b.add(ctx, row(4))
+	assert.Equal(t, clock, b.started, "the next batch counts from its own first row")
+}
+
+// Both backoffs are shared with flushes that run beside this one: a pool's by
+// its tables, and a table's by the tenants on one ClickHouse tuple that have
+// a table of that name. A flush let through while a backoff was closed holds
+// no probe, so when it runs out of time it must not hand back the probe of
+// another flush that opened the backoff meanwhile.
+func TestFlushTable_ADeadlineLeavesAnotherFlushsProbeOut(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		shared func(w *IngestWorker) *backoff
+	}{
+		{"the pool's, shared by its tables", func(w *IngestWorker) *backoff { return w.backoffs.forTarget(w.target(tenant.Default)) }},
+		{"the table's, shared by tenants on one ClickHouse", func(w *IngestWorker) *backoff {
+			return w.backoffs.forTable(w.target(tenant.Default), "events")
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			aDeadlineLeavesAnotherFlushsProbeOut(t, tt.shared)
+		})
+	}
+}
+
+func aDeadlineLeavesAnotherFlushsProbeOut(t *testing.T, shared func(*IngestWorker) *backoff) {
+	t.Helper()
+	var w *IngestWorker
+	var clock *time.Time
+	var pool *backoff
+	rt := &testutil.MockRoundTripper{Fn: func(*http.Request) (*http.Response, error) {
+		// While this flush's first INSERT runs, another flush fails, and
+		// once that window is over a third takes the probe.
+		wait, _, _ := pool.fail(*clock, testCap)
+		*clock = clock.Add(wait + retryBase)
+		_, ok, probe := pool.allowProbe(*clock, testCap)
+		if !ok || probe == 0 {
+			return nil, errors.New("the other flush was not given the probe")
+		}
+		*clock = clock.Add(56 * time.Second) // and this flush's time is out
+		return okAnswer(), nil
+	}}
+	w, _, lim, clock, wait := deadlineWorker(t, rt)
+	pool = shared(w)
+	narrow := &testutil.MockMessage{
+		MsgTopic: mq.Topic{Tenant: tenant.Default, Table: "events"},
+		MsgData:  makeEnvelopeCols(t, "events", "", []string{"id"}, map[string]any{"id": 1}),
+	}
+	wide := &testutil.MockMessage{
+		MsgTopic: mq.Topic{Tenant: tenant.Default, Table: "events"},
+		MsgData:  makeEnvelopeCols(t, "events", "", []string{"id", "v"}, map[string]any{"id": 2, "v": "x"}),
+	}
+	w.flushTable(context.Background(), "events", parseAll(t, w, narrow, wide), lim, true, *clock, triggerSize, false)
+	wait()
+
+	require.True(t, narrow.DoubleAcked.Load())
+	require.True(t, wide.Naked.Load(), "the column list not reached is handed back")
+	assert.Zero(t, wide.NakDelay.Load())
+	_, ok := pool.allow(*clock, testCap)
+	assert.False(t, ok, "the other flush's probe is still out: no second one is given")
+}
+
+// receivedMsg is a parsed row whose message says when this process received
+// it from the queue.
+func receivedMsg(t *testing.T, w *IngestWorker, id int, at time.Time) parsedMsg {
+	t.Helper()
+	nop := func() error { return nil }
+	m := mq.NewMessage(context.Background(), mq.Topic{Tenant: tenant.Default, Table: "events"},
+		makeEnvelope(t, "events", "", map[string]any{"id": id}), at, func(context.Context) error { return nil }, nop, nop)
+	pm, ok := w.parseMsg(context.Background(), m)
+	require.True(t, ok)
+	return pm
+}
+
+// A row's ack wait started when the queue delivered it, not when the batcher
+// took it: the deadline counts from when this process received the batch's
+// oldest row, so the time a row waited inside the worker is not time the
+// flush still has.
+func TestTableBatcher_TheDeadlineCountsFromTheOldestRowsReceipt(t *testing.T) {
+	t.Parallel()
+	b, w, _ := newTestBatcher(t, okRoundTripper())
+	clock := time.Unix(1_000, 0)
+	w.now = func() time.Time { return clock }
+	ctx := context.Background()
+
+	b.add(ctx, receivedMsg(t, w, 1, clock.Add(-4*time.Second)))
+	assert.Equal(t, clock.Add(-4*time.Second), b.started, "the row waited 4s in the worker before the batcher took it")
+	b.add(ctx, receivedMsg(t, w, 2, clock.Add(-9*time.Second)))
+	assert.Equal(t, clock.Add(-9*time.Second), b.started, "a row received earlier reaches the batch later: the deadline is the oldest row's")
+}
+
+// A row that waited in the worker past its flush's deadline starts a batch
+// that is already out of time: it is handed back, not written under an ack
+// wait the queue has nearly run out.
+func TestTableBatcher_ARowHeldPastTheDeadlineIsHandedBack(t *testing.T) {
+	t.Parallel()
+	rt := okRoundTripper()
+	b, w, wait := newTestBatcher(t, rt)
+	clock := time.Unix(1_000, 0)
+	w.now = func() time.Time { return clock }
+	var naked atomic.Int32
+	nak := func() error { naked.Add(1); return nil }
+	old := clock.Add(-56 * time.Second)
+	ctx := context.Background()
+	for id := range 3 { // the third reaches the byte target, and the batch flushes
+		m := mq.NewMessage(ctx, mq.Topic{Tenant: tenant.Default, Table: "events"},
+			makeEnvelope(t, "events", "", map[string]any{"id": id + 1}), old, func(context.Context) error { return nil }, nak, nak)
+		pm, ok := w.parseMsg(ctx, m)
+		require.True(t, ok)
+		b.add(ctx, pm)
+	}
+	<-b.flushing
+	wait()
+	assert.Zero(t, rt.Hits(), "no INSERT is sent")
+	assert.Equal(t, int32(3), naked.Load(), "every row goes back to the queue")
 }

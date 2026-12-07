@@ -178,6 +178,8 @@ func (p *fakeProc) UnitStates(context.Context) ([]mq.UnitState, error) {
 
 func (p *fakeProc) DeadLetter(context.Context, *mq.Message, ...mq.PublishOpt) error { return nil }
 
+func (p *fakeProc) Record(context.Context, []*mq.Message) error { return nil }
+
 func (p *fakeProc) CreateConsumer(_ context.Context, cfg mq.ConsumerConfig) (mq.Consumer, error) {
 	if len(cfg.Units) != 1 {
 		return &fakeUnitConsumer{}, nil // the boot check of every unit
@@ -296,6 +298,7 @@ func (plainQueue) CreateConsumer(context.Context, mq.ConsumerConfig) (mq.Consume
 	return nil, nil //nolint:nilnil // never called
 }
 func (plainQueue) DeadLetter(context.Context, *mq.Message, ...mq.PublishOpt) error { return nil }
+func (plainQueue) Record(context.Context, []*mq.Message) error                     { return nil }
 
 // Three processes split the units with none shared, none left over, and no
 // process above an even share.
@@ -819,12 +822,16 @@ func TestClaims_DifferingExtrasLeaveConfiguredUnitsAlone(t *testing.T) {
 	// lags: a process that has yet to read the last member gives units up on
 	// its next tick, after the owners already looked split.
 	settledSplit := func() bool {
-		if !oneEach() {
-			return false
-		}
+		// One reading of the owners for both checks: the units go on moving
+		// between two readings, and a unit with one owner in the first can
+		// have none in the second.
+		owners := f.owners()
 		holders := map[string]bool{}
 		for _, u := range f.units {
-			holders[f.owners()[u][0]] = true
+			if len(owners[u]) != 1 {
+				return false
+			}
+			holders[owners[u][0]] = true
 		}
 		if len(holders) != len(procs) {
 			return false
