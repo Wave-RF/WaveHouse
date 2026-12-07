@@ -248,8 +248,9 @@ func TestCursor_FitCapsRecordsByColumns(t *testing.T) {
 }
 
 // TestIngest_DefaultWindowsFollowTheTablesWidth: on the default limits a body
-// is cut by the table's own column count. Each window reads its own clock, so
-// the distinct now64(9) values in the rows count the windows.
+// is cut by the table's own column count, on the plain path and on the role
+// path the API runs, whatever the role may write. Each window reads its own
+// clock, so the distinct now64(9) values in the rows count the windows.
 func TestIngest_DefaultWindowsFollowTheTablesWidth(t *testing.T) {
 	t.Parallel()
 	const columns, records = 64, 1000
@@ -261,15 +262,12 @@ func TestIngest_DefaultWindowsFollowTheTablesWidth(t *testing.T) {
 		cols = append(cols, discovery.Column{Name: fmt.Sprintf("c%d", i), Type: "Nullable(String)", IsNullable: true, Position: uint64(i + 1)})
 	}
 	eng := testEngine(t, &discovery.TableSchema{Name: "wide", Columns: cols})
-	tbl, err := eng.Table(tenant.Default, "wide")
-	require.NoError(t, err)
-	defer tbl.Release()
-	var body strings.Builder
+	var buf strings.Builder
 	for i := range records {
-		fmt.Fprintf(&body, `{"id":%d}`+"\n", i)
+		fmt.Fprintf(&buf, `{"id":%d}`+"\n", i)
 	}
-	windows := func(lim Limits) int {
-		b, err := tbl.IngestWith(FormatJSONEachRow, IngestOptions{Window: lim}, []byte(body.String()))
+	body := []byte(buf.String())
+	windows := func(b Batch, err error) int {
 		require.NoError(t, err)
 		require.Len(t, b.Rows, records)
 		seen := map[string]bool{}
@@ -279,10 +277,24 @@ func TestIngest_DefaultWindowsFollowTheTablesWidth(t *testing.T) {
 		}
 		return len(seen)
 	}
+	plain := func(lim Limits) int {
+		tbl, err := eng.Table(tenant.Default, "wide")
+		require.NoError(t, err)
+		defer tbl.Release()
+		return windows(tbl.IngestWith(FormatJSONEachRow, IngestOptions{Window: lim}, body))
+	}
 	perWindow := defaultLimits.Cells / columns
 	require.Less(t, perWindow, records, "the body must span windows")
-	assert.Equal(t, (records+perWindow-1)/perWindow, windows(Limits{}), "the default limits")
-	assert.Equal(t, 1, windows(Limits{Bytes: defaultLimits.Bytes, Records: defaultLimits.Records}), "the control: the same limits without the value cap")
+	want := (records + perWindow - 1) / perWindow
+	assert.Equal(t, want, plain(Limits{}), "IngestWith on the default limits")
+	assert.Equal(t, 1, plain(Limits{Bytes: defaultLimits.Bytes, Records: defaultLimits.Records}), "the control: the same limits without the value cap")
+	for name, shape := range map[string]RoleShape{
+		"a role that writes every column":    {},
+		"a role that writes one column only": {Columns: []string{"id"}},
+	} {
+		got := windows(eng.IngestRole(context.Background(), tenant.Default, "wide", shape, FormatJSONEachRow, IngestOptions{}, body))
+		assert.Equal(t, want, got, "IngestRole, %s: the cap counts the table's columns", name)
+	}
 }
 
 // TestIngest_WindowsShareOneClock: with Now set, every window's now64(9)
