@@ -257,9 +257,11 @@ func nextFrom(subject string, since time.Time) msgGetRequest {
 	return msgGetRequest{StartTime: &since, NextFor: subject}
 }
 
-// waiting sends the topic's events still on ingest stream q that the stream
-// stored at or after since, up to sequence last, its newest when the replay
-// began. A work queue takes no second consumer, so they are read by direct
+// waiting sends the topic's events still on ingest stream q that the queue
+// accepted at or after since, up to sequence last, its newest when the replay
+// began. The stream is read from the rows it stored at or after since, and a
+// row among them that was put back on its partition (putback.go), accepted
+// before since and stored again after, is left out (acceptedBefore). A work queue takes no second consumer, so they are read by direct
 // get, a batch a request, which any replica may answer; one that trails the
 // leader has not got the newest rows yet, and they were accepted before the
 // replay began, so no live event will carry them. So the leader is asked last
@@ -280,7 +282,7 @@ func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, s
 	var cursor uint64 // the last sequence read
 	for {
 		req.Batch = replayBatch
-		read, pending, done, err := r.directGet(ctx, q.stream, replies, inbox, req, last, send)
+		read, pending, done, err := r.directGet(ctx, q.stream, replies, inbox, req, last, since, send)
 		if err != nil {
 			return false, err
 		}
@@ -302,14 +304,14 @@ func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, s
 		req = msgGetRequest{Seq: cursor + 1, NextFor: q.subject}
 	}
 	for {
-		seq, data, found, err := r.leaderGet(ctx, q.stream, req)
+		seq, data, hdr, found, err := r.leaderGet(ctx, q.stream, req)
 		if err != nil {
 			return false, err
 		}
 		if !found || seq > last {
 			return true, nil
 		}
-		if !send(data) {
+		if !acceptedBefore(hdr, since) && !send(data) {
 			return false, nil
 		}
 		if err := r.usable(ctx); err != nil {
@@ -324,7 +326,7 @@ func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, s
 // read is the last sequence it took from the answer (0 for none), pending the
 // rows of the subject the batch left unread, and done whether send returned
 // false.
-func (r replaySource) directGet(ctx context.Context, stream string, replies *nats.Subscription, inbox string, req msgGetRequest, last uint64, send func(data []byte) bool) (read, pending uint64, done bool, err error) {
+func (r replaySource) directGet(ctx context.Context, stream string, replies *nats.Subscription, inbox string, req msgGetRequest, last uint64, since time.Time, send func(data []byte) bool) (read, pending uint64, done bool, err error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return 0, 0, false, err
@@ -352,7 +354,7 @@ func (r replaySource) directGet(ctx context.Context, stream string, replies *nat
 				return seq, 0, false, nil
 			}
 			read = seq
-			if !send(m.Data) {
+			if !acceptedBefore(m.Header, since) && !send(m.Data) {
 				return read, 0, true, nil
 			}
 			if err := r.usable(ctx); err != nil {
@@ -371,38 +373,56 @@ func (r replaySource) directGet(ctx context.Context, stream string, replies *nat
 }
 
 // leaderGet asks the ingest stream's leader for the one message req names:
-// its sequence and data, or found false when there is none.
-func (r replaySource) leaderGet(ctx context.Context, stream string, req msgGetRequest) (seq uint64, data []byte, found bool, err error) {
+// its sequence, data and headers, or found false when there is none.
+func (r replaySource) leaderGet(ctx context.Context, stream string, req msgGetRequest) (seq uint64, data []byte, hdr nats.Header, found bool, err error) {
 	body, err := json.Marshal(req)
 	if err != nil {
-		return 0, nil, false, err
+		return 0, nil, nil, false, err
 	}
 	ctxWait, cancel := context.WithTimeout(ctx, replayPullWait)
 	defer cancel()
 	m, err := r.nc.RequestWithContext(ctxWait, r.apiPrefix+"STREAM.MSG.GET."+stream, body)
 	if err != nil {
 		if cerr := ctx.Err(); cerr != nil {
-			return 0, nil, false, cerr
+			return 0, nil, nil, false, cerr
 		}
-		return 0, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, err)
+		return 0, nil, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, err)
 	}
 	var resp struct {
 		Message *struct {
 			Seq  uint64 `json:"seq"`
 			Data []byte `json:"data"`
+			Hdrs []byte `json:"hdrs"`
 		} `json:"message"`
 		Error *jetstream.APIError `json:"error"`
 	}
 	if err := json.Unmarshal(m.Data, &resp); err != nil {
-		return 0, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, err)
+		return 0, nil, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, err)
 	}
 	switch {
 	case resp.Error != nil && resp.Error.ErrorCode == jsErrNoMessage:
-		return 0, nil, false, nil
+		return 0, nil, nil, false, nil
 	case resp.Error != nil:
-		return 0, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, resp.Error)
+		return 0, nil, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, resp.Error)
 	case resp.Message == nil:
-		return 0, nil, false, fmt.Errorf("replay: read the ingest stream %s: an answer with no message", stream)
+		return 0, nil, nil, false, fmt.Errorf("replay: read the ingest stream %s: an answer with no message", stream)
 	}
-	return resp.Message.Seq, resp.Message.Data, true, nil
+	if len(resp.Message.Hdrs) > 0 {
+		if hdr, err = nats.DecodeHeadersMsg(resp.Message.Hdrs); err != nil {
+			return 0, nil, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, err)
+		}
+	}
+	return resp.Message.Seq, resp.Message.Data, hdr, true, nil
+}
+
+// acceptedBefore reports a row on an ingest stream that says it was accepted
+// before since: one put back on its partition, which the stream stored again
+// later than the queue accepted it. A row that does not say was accepted
+// when it was stored, which the read already starts from.
+func acceptedBefore(hdr nats.Header, since time.Time) bool {
+	if since.IsZero() {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339Nano, hdr.Get(acceptedHeader))
+	return err == nil && at.Before(since)
 }

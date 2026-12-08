@@ -227,3 +227,63 @@ func TestExternalNATS_ARowPutBackTwiceIsStoredOnce(t *testing.T) {
 	assert.Equal(t, meta.Timestamp.UTC().Format(time.RFC3339Nano), copied.Header.Get(acceptedHeader))
 	assert.Equal(t, putBackIDPrefix+stream+"."+strconv.FormatUint(meta.Sequence.Stream, 10), copied.Header.Get(idempotencyHeader), "not the first publish's idempotency key")
 }
+
+// The partition republishes a row put back to the live subject like any row
+// it stores. The live feed delivers the row once, when it was first stored,
+// and reports no gap for the copy; a replay sends it once, and not at all
+// when asked for what was accepted after it.
+func TestExternalNATS_ARowPutBackIsOneEvent(t *testing.T) {
+	t.Parallel()
+	topic := Topic{Tenant: "acme", Table: "events"}
+	f, stream, durable, _ := putBackFixture(t, topic, 16, nil)
+	e := f.broker(t, nil)
+	live := make(chan string, 8)
+	var lost atomic.Int32
+	require.NoError(t, e.Subscribe(t.Context(), func(m *Message) { live <- string(m.Data) }, func() { lost.Add(1) }))
+	next := func() string {
+		select {
+		case got := <-live:
+			return got
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "no live event")
+			return ""
+		}
+	}
+
+	require.NoError(t, e.Publish(t.Context(), topic, []byte("row")))
+	require.Equal(t, "row", next())
+	time.Sleep(50 * time.Millisecond)
+	after := time.Now()
+
+	// The shard's consumer hands the row back with its waiting rows at
+	// their limit, so it is put back and acked, and holds what comes after.
+	c, err := e.CreateConsumer(t.Context(), ConsumerConfig{Durable: workerDurable, Units: []string{stream + "/" + durable}})
+	require.NoError(t, err)
+	part := c.(*externalConsumer).parts[0]
+	part.waiting.limit, part.waiting.pending, part.waiting.readAt = 1, 1, time.Now().Add(time.Hour)
+	var deliveries atomic.Int32
+	stop, _, err := c.Consume(func(m *Message) {
+		if deliveries.Add(1) == 1 {
+			assert.NoError(t, m.NakWithDelay(time.Minute))
+		}
+	}, 16)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	require.Eventually(t, func() bool { return deliveries.Load() == 2 }, 20*time.Second, 10*time.Millisecond, "the copy is delivered in its turn")
+	require.Eventually(t, func() bool { return f.streamMsgs(t, stream) == 1 }, 20*time.Second, 10*time.Millisecond, "and the row it was made from is acked")
+
+	require.NoError(t, e.Publish(t.Context(), topic, []byte("next")))
+	assert.Equal(t, "next", next(), "the copy was not an event")
+	assert.Zero(t, lost.Load(), "and its sequence was no gap")
+
+	replayed := func(since time.Time) []string {
+		got := []string{}
+		require.NoError(t, e.ReplaySince(t.Context(), topic, since, func(data []byte) bool {
+			got = append(got, string(data))
+			return true
+		}))
+		return got
+	}
+	assert.Equal(t, []string{"row", "next"}, replayed(time.Time{}))
+	assert.Equal(t, []string{"next"}, replayed(after), "the row was accepted before, whenever it was stored again")
+}

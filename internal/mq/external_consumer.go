@@ -15,6 +15,8 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/observability"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 )
 
 const (
@@ -300,6 +302,8 @@ func (c *externalConsumer) Consume(handler func(msg *Message), prefetch int) (fu
 			share = max(1, share/4)
 		}
 		part.start(share, c.maxHeld)
+		// From 0, so the first row put back shows as an increase (#905).
+		(*putBackRows.Load()).Add(c.ctx, 0, metric.WithAttributes(attribute.String("shard", part.unit.id())))
 		go func() {
 			defer observability.Crash("mq_consumer", slog.String("unit", part.unit.id()))
 			c.run(part)

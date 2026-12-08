@@ -17,7 +17,10 @@ import (
 // from it: the stream republishes every row it stores to a plain subject no
 // stream holds, and each process that relays events subscribes to that
 // subject. A row reaches the feed once, when the queue has stored it, in the
-// order the queue stored it, with the headers its publisher set.
+// order the queue stored it, with the headers its publisher set. A row the
+// external broker stores a second time, to move it to the end of its
+// partition (putback.go), is republished again and dropped here: it was
+// delivered when it was first stored.
 
 // The headers the server sets on a republished row: the stream that stored
 // it, and its sequence there.
@@ -97,6 +100,12 @@ func (f *liveFeed) receive(m *nats.Msg) {
 	}
 	f.last[stream] = seq
 	f.mu.Unlock()
+	// A row put back on its partition, which alone on an ingest stream says
+	// when it was accepted: counted above, so it leaves no gap, and not an
+	// event.
+	if m.Header.Get(acceptedHeader) != "" {
+		return
+	}
 	f.deliver(m)
 }
 

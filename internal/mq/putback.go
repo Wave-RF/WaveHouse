@@ -14,7 +14,16 @@
 // the cap, and the rows behind it are delivered. It comes round again in its
 // turn, with no delay, so while the outage lasts the rows past that half are
 // rewritten each time the shard reaches them. Order within a table is not
-// kept, which a delayed redelivery never kept either.
+// kept, which a delayed redelivery never kept either. The stream republishes
+// the copy to the live subject as it does every row it stores; the live feed
+// drops it there, and a replay leaves out one accepted before the time it
+// was asked for (live.go, replay.go), by the accepted time only a copy
+// carries on an ingest stream.
+//
+// A row can be written twice, as after any lost ack: when the ack of a row
+// put back is lost, or its store got no answer in time and was stored all
+// the same, and the row's next delivery is written rather than put back
+// again.
 //
 // A row is stored again before it is acked, so it needs room: a table at its
 // max_msgs_per_subject, or a full partition, takes no row back, and the row is
@@ -240,8 +249,11 @@ func (e *ExternalNATS) putBack(m jetstream.Msg, done func(error)) {
 		case err := <-ack.Err():
 			done(err)
 		case <-timeout.C:
-			// Stored or not, the row is handed back: stored, its next
-			// delivery is put back under the same id and dropped.
+			// Stored or not, the row is handed back, since no answer is no
+			// proof it was stored. If it was, the row is in the partition
+			// twice and may be written twice: only a next delivery that is
+			// put back too, within the stream's duplicate window, is
+			// dropped under the same id.
 			done(context.DeadlineExceeded)
 		}
 	}()
