@@ -814,18 +814,16 @@ func (e *ExternalNATS) unit(name string) (natsUnit, bool, bool) {
 // ack, whoever received them is gone: the reset redelivers them from the ack
 // floor at once, where the server would wait out ack_wait. Rows already
 // acked are not delivered again.
+//
+// The unit's deferred durable (deferred.go) is not reset: every deferred row
+// waiting out a retry under it is unacked, so a reset would deliver the whole
+// deferred backlog again at once. The few rows its dead owner had in hand
+// come back after ack_wait.
 func (e *ExternalNATS) ResetOrphaned(ctx context.Context, name string) (bool, error) {
 	u, _, ok := e.unit(name)
 	if !ok {
 		return false, fmt.Errorf("unit %q: %w", name, ErrUnitsUnsupported)
 	}
-	return e.resetOrphaned(ctx, u)
-}
-
-// resetOrphaned is ResetOrphaned for one durable, a unit's or its deferred
-// one.
-func (e *ExternalNATS) resetOrphaned(ctx context.Context, u natsUnit) (bool, error) {
-	name := u.id()
 	c, err := e.js.Consumer(ctx, u.stream, u.durable)
 	if err != nil {
 		return false, fmt.Errorf("consumer %s: %w", name, e.apiError(err))

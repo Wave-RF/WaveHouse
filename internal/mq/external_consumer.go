@@ -105,6 +105,7 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 		}
 		if deferred != nil {
 			part.defers = true
+			part.sibling, deferred.sibling = deferred, part
 			c.parts = append(c.parts, deferred)
 		}
 	}
@@ -178,6 +179,9 @@ type consumerPart struct {
 	// unit's own part, whose defers is then set: a row it hands back with a
 	// delay may be deferred (deferred.go).
 	deferred, defers bool
+	// sibling is the other part of a unit that has two: the unit's MaxHeld
+	// is split between them (heldCap).
+	sibling *consumerPart
 	// waiting is how near the unit's unacked rows are to its cap, for the
 	// rows handed back with a delay.
 	waiting waitingRows
@@ -240,9 +244,29 @@ func (p *consumerPart) room() int {
 	defer p.mu.Unlock()
 	n := p.share - len(p.queue)
 	if p.maxHeld != nil {
-		n = min(n, p.maxHeld()-p.held)
+		n = min(n, p.heldCap()-p.held)
 	}
 	return n
+}
+
+// deferredHeldShare is the part of a unit's MaxHeld kept for its deferred
+// rows: one in deferredHeldShare.
+const deferredHeldShare = 8
+
+// heldCap is the most rows the part may hold: the unit's MaxHeld, split in
+// two for a unit with a deferred part, so that the two together hold no more
+// than a unit of one part would, and neither waits on the other. The
+// deferred part's share is at least one row, which for a MaxHeld under
+// deferredHeldShare is one past it.
+func (p *consumerPart) heldCap() int {
+	m := p.maxHeld()
+	if p.sibling == nil {
+		return m
+	}
+	if p.deferred {
+		return max(1, m/deferredHeldShare)
+	}
+	return m - m/deferredHeldShare
 }
 
 // mayOvershoot reports whether a unit at its cap may renew its pin by taking
@@ -258,7 +282,7 @@ func (p *consumerPart) mayOvershoot() bool {
 		return false
 	}
 	k := max(1, int(p.ackWait/renewEvery))
-	return p.held-p.maxHeld() < k && len(p.queue)-p.share < k
+	return p.held-p.heldCap() < k && len(p.queue)-p.share < k
 }
 
 // fetchedMsg is a row a fetch returned, with when: its ack wait is already
@@ -319,7 +343,8 @@ func (p *consumerPart) next() (fetchedMsg, bool) {
 // Consume pulls every unit in the priority group, so the server delivers a
 // unit to one pinned puller at a time. Prefetch is split between the
 // configured units (at least one each; 0 is the client's default per unit),
-// and an extra gets a quarter share. A unit's delivery that ends on its own
+// and an extra gets a quarter share, as does a unit's deferred part
+// (deferred.go), which also has a share of the unit's MaxHeld (heldCap). A unit's delivery that ends on its own
 // — the durable or its stream deleted, the connection closed for good — is
 // reported on failed; an extra's is only logged. stop halts every unit
 // without waiting (Halt waits); a consumer of every unit then releases each
@@ -341,7 +366,7 @@ func (c *externalConsumer) Consume(handler func(msg *Message), prefetch int) (fu
 		if prefetch > 0 {
 			share = max(1, prefetch/max(1, own))
 		}
-		if part.extra {
+		if part.extra || part.deferred {
 			share = max(1, share/4)
 		}
 		part.start(share, c.maxHeld)
@@ -655,7 +680,10 @@ func (c *externalConsumer) takeOver() {
 	ctx, cancel := context.WithTimeout(c.ctx, recheckTimeout)
 	defer cancel()
 	for _, part := range c.parts {
-		if reset, err := c.e.resetOrphaned(ctx, part.unit); errors.Is(err, ErrUnitHeld) {
+		if part.deferred {
+			continue // never reset (ResetOrphaned)
+		}
+		if reset, err := c.e.ResetOrphaned(ctx, part.unit.id()); errors.Is(err, ErrUnitHeld) {
 			continue // another consumer holds it; the pin decides
 		} else if err != nil {
 			slog.Warn("mq: could not take over a shard's unsettled rows; they come back after ack_wait", "component", "nats", "unit", part.unit.id(), "error", err)

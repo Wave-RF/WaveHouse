@@ -359,3 +359,66 @@ func TestExternalNATS_AReplaySendsARowDeferredAheadOfIt(t *testing.T) {
 	require.NoError(t, e.ReplaySince(t.Context(), topic, time.Time{}, func(data []byte) bool { all = append(all, string(data)); return true }))
 	assert.Equal(t, []string{"a", "b", "c"}, all)
 }
+
+// A unit's MaxHeld is split between its rows and its deferred rows, so the
+// process holds no more of the two together than MaxHeld, and a backlog of
+// one does not keep the other from being delivered.
+func TestExternalNATS_DeferredRowsShareTheirUnitsHeldRows(t *testing.T) {
+	t.Parallel()
+	const rows, maxHeld = 24, 16
+	topic := Topic{Tenant: "acme", Table: "events"}
+	f, stream, durable, _ := deferFixture(t, topic, 64, nil)
+	e := f.broker(t, nil)
+	subj, _, err := natsIngestSubject(DefaultNATSSubjectPrefix, 4, 8, topic)
+	require.NoError(t, err)
+	deferredSubj, ok := natsDeferredSubject(DefaultNATSSubjectPrefix, subj)
+	require.True(t, ok)
+	for i := range rows {
+		require.NoError(t, e.Publish(t.Context(), topic, []byte(strconv.Itoa(i))))
+		_, err := f.admin.Publish(t.Context(), deferredSubj, []byte("d"+strconv.Itoa(i)))
+		require.NoError(t, err)
+	}
+	c, err := e.CreateConsumer(t.Context(), ConsumerConfig{
+		Durable: workerDurable, Units: []string{stream + "/" + durable}, MaxHeld: func() int { return maxHeld },
+	})
+	require.NoError(t, err)
+	var mu sync.Mutex
+	var msgs []*Message
+	held := func() (own, deferred int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, m := range msgs {
+			if strings.HasPrefix(string(m.Data), "d") {
+				deferred++
+			} else {
+				own++
+			}
+		}
+		return own, deferred
+	}
+	stop, _, err := c.Consume(func(m *Message) {
+		mu.Lock()
+		msgs = append(msgs, m)
+		mu.Unlock()
+	}, 64)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	require.Eventually(t, func() bool { own, deferred := held(); return own+deferred == maxHeld }, 20*time.Second, 10*time.Millisecond)
+	time.Sleep(2 * time.Second) // under the first pin renewal, which may take a row
+	own, deferred := held()
+	assert.Equal(t, maxHeld-maxHeld/deferredHeldShare, own, "the unit's own rows")
+	assert.Equal(t, maxHeld/deferredHeldShare, deferred, "and its deferred ones, MaxHeld between them")
+
+	// Settling them makes room for the rest, from both.
+	seen := map[string]bool{}
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, m := range msgs {
+			seen[string(m.Data)] = true
+			_ = m.Ack()
+		}
+		msgs = msgs[:0]
+		return len(seen) == 2*rows
+	}, 30*time.Second, 20*time.Millisecond, "every row of the unit and every deferred one is delivered")
+}
