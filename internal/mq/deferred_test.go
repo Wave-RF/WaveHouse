@@ -95,3 +95,94 @@ func TestNATSDeferredSubject(t *testing.T) {
 		assert.False(t, ok, subj)
 	}
 }
+
+// A unit's MaxHeld is split between its own part and its deferred part: a
+// sixty-fourth for the deferred one, half each while the deferred rows drain.
+// A drain is asked for by the deferred part at its floor, started by the
+// unit's own part once it holds no more than half, and ended by the deferred
+// part when a fetch brings nothing and it holds none.
+func TestConsumerPart_SplitsItsUnitsHeldRows(t *testing.T) {
+	t.Parallel()
+	unit := func(maxHeld int) (own, deferred *consumerPart) {
+		split := &unitSplit{}
+		part := func(isDeferred bool) *consumerPart {
+			return &consumerPart{deferred: isDeferred, split: split, share: 1 << 20, maxHeld: func() int { return maxHeld }, wake: make(chan struct{}, 1)}
+		}
+		own, deferred = part(false), part(true)
+		own.sibling, deferred.sibling = deferred, own
+		return own, deferred
+	}
+	rooms := func(own, deferred *consumerPart) (int, int) {
+		return own.room() + own.held, deferred.room() + deferred.held
+	}
+
+	const m = 640
+	own, deferred := unit(m)
+	ownCap, deferredCap := rooms(own, deferred)
+	assert.Equal(t, m-m/deferredHeldFloor, ownCap, "nothing deferred: all but the floor")
+	assert.Equal(t, m/deferredHeldFloor, deferredCap)
+
+	// The deferred part at its floor asks for a drain, which waits while the
+	// unit's own part holds more than half.
+	deferred.held, own.held = m/deferredHeldFloor, m/2+1
+	ownCap, deferredCap = rooms(own, deferred)
+	assert.True(t, deferred.split.wanted.Load())
+	assert.False(t, deferred.split.draining.Load())
+	assert.Equal(t, m-m/deferredHeldFloor, ownCap)
+	assert.Equal(t, m/deferredHeldFloor, deferredCap)
+
+	// At half, the unit's own part starts it, at its own next fetch.
+	own.held = m / 2
+	_ = deferred.room()
+	assert.False(t, deferred.split.draining.Load(), "the deferred part does not start a drain")
+	ownCap, deferredCap = rooms(own, deferred)
+	assert.True(t, deferred.split.draining.Load())
+	assert.Equal(t, m/2, ownCap)
+	assert.Equal(t, m/2, deferredCap)
+	select {
+	case <-deferred.wake:
+	default:
+		assert.Fail(t, "the deferred part is told of its room")
+	}
+
+	// It lasts while the deferred part holds a row, or its last fetch
+	// brought one.
+	deferred.held, deferred.fetchedNone = 1, true
+	_, deferredCap = rooms(own, deferred)
+	assert.Equal(t, m/2, deferredCap, "a row still held")
+	deferred.held, deferred.fetchedNone = 0, false
+	_, deferredCap = rooms(own, deferred)
+	assert.Equal(t, m/2, deferredCap, "the last fetch brought rows")
+	_ = own.room()
+	assert.True(t, deferred.split.draining.Load(), "the unit's own part does not end a drain")
+
+	// A fetch that brings nothing, with none held, ends it.
+	deferred.fetchedNone = true
+	_ = deferred.room()
+	ownCap, deferredCap = rooms(own, deferred)
+	assert.False(t, deferred.split.draining.Load())
+	assert.False(t, deferred.split.wanted.Load())
+	assert.Equal(t, m-m/deferredHeldFloor, ownCap, "the unit's own rows have their room back")
+	assert.Equal(t, m/deferredHeldFloor, deferredCap)
+	select {
+	case <-own.wake:
+	default:
+		assert.Fail(t, "the unit's own part is told of its room")
+	}
+
+	// A MaxHeld under the floor's divisor: the deferred part still has a
+	// row, one past it, and a drain still halves it.
+	own, deferred = unit(4)
+	ownCap, deferredCap = rooms(own, deferred)
+	assert.Equal(t, 4, ownCap)
+	assert.Equal(t, 1, deferredCap)
+	deferred.held = 1
+	_ = deferred.room()
+	ownCap, deferredCap = rooms(own, deferred)
+	assert.Equal(t, 2, ownCap)
+	assert.Equal(t, 2, deferredCap)
+
+	// A unit of one part has all of it.
+	alone := &consumerPart{share: 1 << 20, maxHeld: func() int { return m }, wake: make(chan struct{}, 1)}
+	assert.Equal(t, m, alone.room())
+}

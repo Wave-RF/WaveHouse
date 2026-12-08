@@ -5,7 +5,8 @@
 #   wavehouse  WaveHouse itself, with exactly the permissions it needs: it can
 #              publish to its ingest, history and dead-letter subjects,
 #              subscribe to the live subject the partitions republish to,
-#              consume, unpin and reset its shard durables, read a stream's
+#              consume and unpin its shard durables and their deferred
+#              durables, reset the shard durables, read a stream's
 #              messages without a consumer, read and write the lease keys in
 #              the coord bucket, and cannot create, change, purge or delete a
 #              stream or bucket, or create a durable on an ingest partition.
@@ -13,7 +14,8 @@
 # chart's syntax for an unquoted NATS config variable.
 #
 # The wavehouse user's permissions are for the default subject prefix (wh),
-# history stream (WH_HISTORY), shard durables (wh-ingest-<shard>) and lease
+# history stream (WH_HISTORY), shard durables (wh-ingest-<shard>, and
+# wh-ingest-deferred-<shard> for the rows deferred off each) and lease
 # bucket (wh_coord), with 8 shards per partition as in jetstream.yaml: they
 # name every shard's durable, so regenerate them with
 # `wavehouse mq permissions --shards <V>` (add --js-domain <D> when
