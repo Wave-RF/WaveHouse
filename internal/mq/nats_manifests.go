@@ -284,6 +284,25 @@ func natsManifestObjects(o NATSManifestOptions) []nackObject {
 					PinnedTTL:      nackDuration(o.PinnedTTL),
 					PreventDelete:  true,
 				},
+			}, nackObject{
+				// The shard's deferred rows (deferred.go): the same, on the
+				// shard's deferred subjects and with no cap on unacked rows.
+				APIVersion: "jetstream.nats.io/v1beta2", Kind: "Consumer",
+				Metadata: nackMetadata{Name: name + "-deferred-" + strconv.Itoa(sh)},
+				Spec: nackConsumer{
+					StreamName:     stream,
+					DurableName:    natsDeferredDurable(t.IngestConsumer, sh),
+					DeliverPolicy:  "all",
+					AckPolicy:      "explicit",
+					AckWait:        nackDuration(t.AckWait),
+					MaxDeliver:     -1,
+					MaxAckPending:  -1,
+					FilterSubject:  natsDeferredFilter(t.Prefix, p, sh),
+					PriorityPolicy: "pinned_client",
+					PriorityGroups: []string{natsPriorityGroup},
+					PinnedTTL:      nackDuration(o.PinnedTTL),
+					PreventDelete:  true,
+				},
 			})
 		}
 	}
@@ -365,7 +384,8 @@ func WriteNATSManifests(w io.Writer, o NATSManifestOptions) error {
 	}
 	if _, err := fmt.Fprintf(w, `# WaveHouse's JetStream topology as nack (jetstream.nats.io/v1beta2) resources:
 # %d ingest partition(s) with work-queue retention, each split into %d shards
-# with a pinned-client durable per shard (%s-<shard>), republishing every row
+# with two pinned-client durables per shard (%[3]s-<shard>, and
+# %[3]s-deferred-<shard> for the rows deferred off it), republishing every row
 # it stores to the live subject (%s, which no stream holds) and allowing
 # direct gets; the %s history stream, which the ingest workers record every
 # written row on; the dead-letter stream; and the %s KV bucket that
@@ -455,20 +475,29 @@ func natsPermissions(t NATSTopology, domain string) natsPermissionSet {
 	// One entry per shard durable: a NATS wildcard is a whole token, so
 	// wh-ingest-* would name no durable at all. The stream is a wildcard, so
 	// a partition a lower N left behind is covered too.
+	// Each shard has two: its own, and the one its deferred rows are read
+	// through (deferred.go).
+	durables := make([]string, 0, 2*t.Shards)
+	for s := range t.Shards {
+		durables = append(durables, natsShardDurable(t.IngestConsumer, s))
+	}
+	for s := range t.Shards {
+		durables = append(durables, natsDeferredDurable(t.IngestConsumer, s))
+	}
 	for _, verb := range []string{"MSG.NEXT", "UNPIN", "RESET"} {
-		for s := range t.Shards {
-			allow = append(allow, api("CONSUMER."+verb+".*."+natsShardDurable(t.IngestConsumer, s))...)
+		for _, d := range durables {
+			allow = append(allow, api("CONSUMER."+verb+".*."+d)...)
 		}
 	}
 	// An ack goes to the reply subject the server delivered the row with:
 	// $JS.ACK.<stream>.<consumer>.… (v1, the server's default), or
 	// $JS.ACK.<domain>.<account hash>.<stream>.<consumer>.… (v2, the
 	// js_ack_fc_v2 feature flag). The history consumers ack nothing.
-	for s := range t.Shards {
-		allow = append(allow, "$JS.ACK.*."+natsShardDurable(t.IngestConsumer, s)+".>")
+	for _, d := range durables {
+		allow = append(allow, "$JS.ACK.*."+d+".>")
 	}
-	for s := range t.Shards {
-		allow = append(allow, "$JS.ACK.*.*.*."+natsShardDurable(t.IngestConsumer, s)+".>")
+	for _, d := range durables {
+		allow = append(allow, "$JS.ACK.*.*.*."+d+".>")
 	}
 	allow = append(allow, api("CONSUMER.CREATE."+h+".>", "CONSUMER.MSG.NEXT."+h+".>", "CONSUMER.DELETE."+h+".>")...)
 	lease := "$KV." + kv + "." + leaseKeyPrefix + ">"

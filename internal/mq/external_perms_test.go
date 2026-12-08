@@ -42,7 +42,9 @@ func TestNewNATS_RefusesPermissionsNarrowerThanTheShards(t *testing.T) {
 	assert.Contains(t, err.Error(), "required: consumer WH_INGEST_3/wh-ingest-15: permissions: the connecting user may not publish to $JS.API.CONSUMER.")
 	assert.Contains(t, err.Error(), "wavehouse mq permissions --shards 16")
 	assert.NotContains(t, err.Error(), "wh-ingest-7: permissions")
-	assert.Equal(t, 4*8, countRequired(te.Findings))
+	assert.Contains(t, err.Error(), "required: consumer WH_INGEST_3/wh-ingest-deferred-15: permissions")
+	assert.NotContains(t, err.Error(), "wh-ingest-deferred-7: permissions")
+	assert.Equal(t, 4*8*2, countRequired(te.Findings), "each shard past the eighth: its durable, and its deferred one")
 }
 
 // Boot refuses the permissions an earlier release generated, which let the
@@ -142,7 +144,7 @@ func TestNewNATS_RefusesNarrowPermissionsUnderAJSDomain(t *testing.T) {
 	require.ErrorAs(t, err, &te)
 	assert.Contains(t, err.Error(), "consumer WH_INGEST_3/wh-ingest-15: permissions")
 	assert.Contains(t, err.Error(), "wavehouse mq permissions --shards 16 --js-domain hub")
-	assert.Equal(t, 4*8, countRequired(te.Findings))
+	assert.Equal(t, 4*8*2, countRequired(te.Findings), "each shard past the eighth: its durable, and its deferred one")
 }
 
 // A consumer request the server refuses after boot marks the topology

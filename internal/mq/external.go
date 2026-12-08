@@ -99,6 +99,11 @@ type ExternalNATS struct {
 	js   jetstream.JetStream
 	// hist records written rows on the history stream (Record).
 	hist historyWriter
+	// deferJS stores deferred rows again on their partition (deferred.go): a
+	// context of its own, so a store with no answer is given up after the
+	// publish timeout, and its cap on stores awaiting one is no other
+	// publisher's.
+	deferJS jetstream.JetStream
 	// apiPrefix is the JetStream API's subject prefix, the domain's if set.
 	apiPrefix string
 	// activeWithin overrides each durable's pinned_ttl as the window
@@ -199,6 +204,9 @@ func NewNATS(ctx context.Context, cfg NATSConfig) (*ExternalNATS, error) {
 	}
 	if err == nil {
 		e.hist, err = newHistoryWriter(e.nc, cfg.JSDomain, RecordTimeout)
+	}
+	if err == nil {
+		e.deferJS, err = asyncJetStream(e.nc, cfg.JSDomain, e.topo.PublishTimeout)
 	}
 	if err != nil {
 		e.nc.Close()
@@ -696,16 +704,15 @@ func (e *ExternalNATS) lostTopology(problem string) {
 
 // wrapMsg adapts a message a shard durable delivered: its topic key is the
 // subject with the prefix, partition and shard stripped, and it was accepted
-// when its partition stored it.
+// when its partition first stored it.
 func (e *ExternalNATS) wrapMsg(ctx context.Context, m jetstream.Msg) *Message {
 	key, ok := natsTopicKey(e.topo.Prefix, m.Subject())
 	if !ok {
 		key = m.Subject()
 	}
 	msg := newMessage(ctx, key, m.Data(), time.Now(), m.DoubleAck, m.Ack, m.Nak, WithNakDelay(m.NakWithDelay))
-	if meta, err := m.Metadata(); err == nil {
-		msg.accepted = meta.Timestamp
-	}
+	// What the row says, for one that was deferred (deferred.go).
+	msg.accepted = acceptedAt(m)
 	return msg
 }
 
@@ -812,6 +819,13 @@ func (e *ExternalNATS) ResetOrphaned(ctx context.Context, name string) (bool, er
 	if !ok {
 		return false, fmt.Errorf("unit %q: %w", name, ErrUnitsUnsupported)
 	}
+	return e.resetOrphaned(ctx, u)
+}
+
+// resetOrphaned is ResetOrphaned for one durable, a unit's or its deferred
+// one.
+func (e *ExternalNATS) resetOrphaned(ctx context.Context, u natsUnit) (bool, error) {
+	name := u.id()
 	c, err := e.js.Consumer(ctx, u.stream, u.durable)
 	if err != nil {
 		return false, fmt.Errorf("consumer %s: %w", name, e.apiError(err))
@@ -1007,7 +1021,7 @@ func (e *ExternalNATS) ReplaySince(ctx context.Context, topic Topic, since time.
 		}
 	}
 	src := replaySource{
-		nc: e.nc, js: e.js, apiPrefix: e.apiPrefix,
+		nc: e.nc, js: e.js, apiPrefix: e.apiPrefix, defers: true,
 		history: e.topo.HistoryStream, historySubject: historySubject,
 		queues: queues,
 		consumer: jetstream.ConsumerConfig{

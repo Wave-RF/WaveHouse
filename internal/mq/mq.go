@@ -137,7 +137,10 @@ func (m *Message) Nak() error {
 // NakWithDelay negatively acknowledges the message, asking for redelivery no
 // sooner than delay — a retry that backs off rather than coming straight
 // back. Fire-and-forget like Nak, which it falls back to when the message
-// has no delayed form.
+// has no delayed form. A broker whose delivery unit's rows waiting out a
+// delay would otherwise hold up the unit's other topics may keep the message
+// somewhere else until it is delivered again, which may then be sooner than
+// delay, or later (the external NATS broker's shards, deferred.go).
 func (m *Message) NakWithDelay(delay time.Duration) error {
 	if m.nakDelayFn != nil {
 		return m.nakDelayFn(delay)

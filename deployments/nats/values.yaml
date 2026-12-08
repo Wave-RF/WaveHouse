@@ -76,6 +76,14 @@ config:
                   - $JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-5
                   - $JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-6
                   - $JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-7
+                  - $JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-deferred-0
+                  - $JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-deferred-1
+                  - $JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-deferred-2
+                  - $JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-deferred-3
+                  - $JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-deferred-4
+                  - $JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-deferred-5
+                  - $JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-deferred-6
+                  - $JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-deferred-7
                   - $JS.API.CONSUMER.UNPIN.*.wh-ingest-0
                   - $JS.API.CONSUMER.UNPIN.*.wh-ingest-1
                   - $JS.API.CONSUMER.UNPIN.*.wh-ingest-2
@@ -84,6 +92,14 @@ config:
                   - $JS.API.CONSUMER.UNPIN.*.wh-ingest-5
                   - $JS.API.CONSUMER.UNPIN.*.wh-ingest-6
                   - $JS.API.CONSUMER.UNPIN.*.wh-ingest-7
+                  - $JS.API.CONSUMER.UNPIN.*.wh-ingest-deferred-0
+                  - $JS.API.CONSUMER.UNPIN.*.wh-ingest-deferred-1
+                  - $JS.API.CONSUMER.UNPIN.*.wh-ingest-deferred-2
+                  - $JS.API.CONSUMER.UNPIN.*.wh-ingest-deferred-3
+                  - $JS.API.CONSUMER.UNPIN.*.wh-ingest-deferred-4
+                  - $JS.API.CONSUMER.UNPIN.*.wh-ingest-deferred-5
+                  - $JS.API.CONSUMER.UNPIN.*.wh-ingest-deferred-6
+                  - $JS.API.CONSUMER.UNPIN.*.wh-ingest-deferred-7
                   - $JS.API.CONSUMER.RESET.*.wh-ingest-0
                   - $JS.API.CONSUMER.RESET.*.wh-ingest-1
                   - $JS.API.CONSUMER.RESET.*.wh-ingest-2
@@ -92,6 +108,14 @@ config:
                   - $JS.API.CONSUMER.RESET.*.wh-ingest-5
                   - $JS.API.CONSUMER.RESET.*.wh-ingest-6
                   - $JS.API.CONSUMER.RESET.*.wh-ingest-7
+                  - $JS.API.CONSUMER.RESET.*.wh-ingest-deferred-0
+                  - $JS.API.CONSUMER.RESET.*.wh-ingest-deferred-1
+                  - $JS.API.CONSUMER.RESET.*.wh-ingest-deferred-2
+                  - $JS.API.CONSUMER.RESET.*.wh-ingest-deferred-3
+                  - $JS.API.CONSUMER.RESET.*.wh-ingest-deferred-4
+                  - $JS.API.CONSUMER.RESET.*.wh-ingest-deferred-5
+                  - $JS.API.CONSUMER.RESET.*.wh-ingest-deferred-6
+                  - $JS.API.CONSUMER.RESET.*.wh-ingest-deferred-7
                   - $JS.ACK.*.wh-ingest-0.>
                   - $JS.ACK.*.wh-ingest-1.>
                   - $JS.ACK.*.wh-ingest-2.>
@@ -100,6 +124,14 @@ config:
                   - $JS.ACK.*.wh-ingest-5.>
                   - $JS.ACK.*.wh-ingest-6.>
                   - $JS.ACK.*.wh-ingest-7.>
+                  - $JS.ACK.*.wh-ingest-deferred-0.>
+                  - $JS.ACK.*.wh-ingest-deferred-1.>
+                  - $JS.ACK.*.wh-ingest-deferred-2.>
+                  - $JS.ACK.*.wh-ingest-deferred-3.>
+                  - $JS.ACK.*.wh-ingest-deferred-4.>
+                  - $JS.ACK.*.wh-ingest-deferred-5.>
+                  - $JS.ACK.*.wh-ingest-deferred-6.>
+                  - $JS.ACK.*.wh-ingest-deferred-7.>
                   - $JS.ACK.*.*.*.wh-ingest-0.>
                   - $JS.ACK.*.*.*.wh-ingest-1.>
                   - $JS.ACK.*.*.*.wh-ingest-2.>
@@ -108,6 +140,14 @@ config:
                   - $JS.ACK.*.*.*.wh-ingest-5.>
                   - $JS.ACK.*.*.*.wh-ingest-6.>
                   - $JS.ACK.*.*.*.wh-ingest-7.>
+                  - $JS.ACK.*.*.*.wh-ingest-deferred-0.>
+                  - $JS.ACK.*.*.*.wh-ingest-deferred-1.>
+                  - $JS.ACK.*.*.*.wh-ingest-deferred-2.>
+                  - $JS.ACK.*.*.*.wh-ingest-deferred-3.>
+                  - $JS.ACK.*.*.*.wh-ingest-deferred-4.>
+                  - $JS.ACK.*.*.*.wh-ingest-deferred-5.>
+                  - $JS.ACK.*.*.*.wh-ingest-deferred-6.>
+                  - $JS.ACK.*.*.*.wh-ingest-deferred-7.>
                   - $JS.API.CONSUMER.CREATE.WH_HISTORY.>
                   - $JS.API.CONSUMER.MSG.NEXT.WH_HISTORY.>
                   - $JS.API.CONSUMER.DELETE.WH_HISTORY.>
@@ -123,7 +163,6 @@ config:
                 allow:
                   - _INBOX_wh.>
                   - wh.live.>
-
 container:
   image:
     tag: 2.15.1-alpine # the server line the external-NATS tests run against and the embedded broker runs

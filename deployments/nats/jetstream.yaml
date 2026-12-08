@@ -1,6 +1,7 @@
 # WaveHouse's JetStream topology as nack (jetstream.nats.io/v1beta2) resources:
 # 4 ingest partition(s) with work-queue retention, each split into 8 shards
-# with a pinned-client durable per shard (wh-ingest-<shard>), republishing every row
+# with two pinned-client durables per shard (wh-ingest-<shard>, and
+# wh-ingest-deferred-<shard> for the rows deferred off it), republishing every row
 # it stores to the live subject (wh.live.>, which no stream holds) and allowing
 # direct gets; the WH_HISTORY history stream, which the ingest workers record every
 # written row on; the dead-letter stream; and the wh_coord KV bucket that
@@ -67,6 +68,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-0-deferred-0
+spec:
+  streamName: WH_INGEST_0
+  durableName: wh-ingest-deferred-0
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.0.d0.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-0-1
 spec:
   streamName: WH_INGEST_0
@@ -77,6 +97,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.0.1.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-0-deferred-1
+spec:
+  streamName: WH_INGEST_0
+  durableName: wh-ingest-deferred-1
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.0.d1.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -105,6 +144,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-0-deferred-2
+spec:
+  streamName: WH_INGEST_0
+  durableName: wh-ingest-deferred-2
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.0.d2.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-0-3
 spec:
   streamName: WH_INGEST_0
@@ -115,6 +173,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.0.3.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-0-deferred-3
+spec:
+  streamName: WH_INGEST_0
+  durableName: wh-ingest-deferred-3
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.0.d3.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -143,6 +220,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-0-deferred-4
+spec:
+  streamName: WH_INGEST_0
+  durableName: wh-ingest-deferred-4
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.0.d4.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-0-5
 spec:
   streamName: WH_INGEST_0
@@ -153,6 +249,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.0.5.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-0-deferred-5
+spec:
+  streamName: WH_INGEST_0
+  durableName: wh-ingest-deferred-5
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.0.d5.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -181,6 +296,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-0-deferred-6
+spec:
+  streamName: WH_INGEST_0
+  durableName: wh-ingest-deferred-6
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.0.d6.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-0-7
 spec:
   streamName: WH_INGEST_0
@@ -191,6 +325,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.0.7.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-0-deferred-7
+spec:
+  streamName: WH_INGEST_0
+  durableName: wh-ingest-deferred-7
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.0.d7.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -247,6 +400,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-1-deferred-0
+spec:
+  streamName: WH_INGEST_1
+  durableName: wh-ingest-deferred-0
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.1.d0.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-1-1
 spec:
   streamName: WH_INGEST_1
@@ -257,6 +429,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.1.1.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-1-deferred-1
+spec:
+  streamName: WH_INGEST_1
+  durableName: wh-ingest-deferred-1
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.1.d1.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -285,6 +476,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-1-deferred-2
+spec:
+  streamName: WH_INGEST_1
+  durableName: wh-ingest-deferred-2
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.1.d2.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-1-3
 spec:
   streamName: WH_INGEST_1
@@ -295,6 +505,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.1.3.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-1-deferred-3
+spec:
+  streamName: WH_INGEST_1
+  durableName: wh-ingest-deferred-3
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.1.d3.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -323,6 +552,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-1-deferred-4
+spec:
+  streamName: WH_INGEST_1
+  durableName: wh-ingest-deferred-4
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.1.d4.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-1-5
 spec:
   streamName: WH_INGEST_1
@@ -333,6 +581,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.1.5.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-1-deferred-5
+spec:
+  streamName: WH_INGEST_1
+  durableName: wh-ingest-deferred-5
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.1.d5.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -361,6 +628,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-1-deferred-6
+spec:
+  streamName: WH_INGEST_1
+  durableName: wh-ingest-deferred-6
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.1.d6.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-1-7
 spec:
   streamName: WH_INGEST_1
@@ -371,6 +657,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.1.7.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-1-deferred-7
+spec:
+  streamName: WH_INGEST_1
+  durableName: wh-ingest-deferred-7
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.1.d7.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -427,6 +732,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-2-deferred-0
+spec:
+  streamName: WH_INGEST_2
+  durableName: wh-ingest-deferred-0
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.2.d0.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-2-1
 spec:
   streamName: WH_INGEST_2
@@ -437,6 +761,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.2.1.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-2-deferred-1
+spec:
+  streamName: WH_INGEST_2
+  durableName: wh-ingest-deferred-1
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.2.d1.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -465,6 +808,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-2-deferred-2
+spec:
+  streamName: WH_INGEST_2
+  durableName: wh-ingest-deferred-2
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.2.d2.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-2-3
 spec:
   streamName: WH_INGEST_2
@@ -475,6 +837,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.2.3.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-2-deferred-3
+spec:
+  streamName: WH_INGEST_2
+  durableName: wh-ingest-deferred-3
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.2.d3.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -503,6 +884,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-2-deferred-4
+spec:
+  streamName: WH_INGEST_2
+  durableName: wh-ingest-deferred-4
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.2.d4.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-2-5
 spec:
   streamName: WH_INGEST_2
@@ -513,6 +913,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.2.5.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-2-deferred-5
+spec:
+  streamName: WH_INGEST_2
+  durableName: wh-ingest-deferred-5
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.2.d5.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -541,6 +960,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-2-deferred-6
+spec:
+  streamName: WH_INGEST_2
+  durableName: wh-ingest-deferred-6
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.2.d6.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-2-7
 spec:
   streamName: WH_INGEST_2
@@ -551,6 +989,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.2.7.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-2-deferred-7
+spec:
+  streamName: WH_INGEST_2
+  durableName: wh-ingest-deferred-7
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.2.d7.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -607,6 +1064,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-3-deferred-0
+spec:
+  streamName: WH_INGEST_3
+  durableName: wh-ingest-deferred-0
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.3.d0.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-3-1
 spec:
   streamName: WH_INGEST_3
@@ -617,6 +1093,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.3.1.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-3-deferred-1
+spec:
+  streamName: WH_INGEST_3
+  durableName: wh-ingest-deferred-1
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.3.d1.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -645,6 +1140,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-3-deferred-2
+spec:
+  streamName: WH_INGEST_3
+  durableName: wh-ingest-deferred-2
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.3.d2.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-3-3
 spec:
   streamName: WH_INGEST_3
@@ -655,6 +1169,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.3.3.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-3-deferred-3
+spec:
+  streamName: WH_INGEST_3
+  durableName: wh-ingest-deferred-3
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.3.d3.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -683,6 +1216,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-3-deferred-4
+spec:
+  streamName: WH_INGEST_3
+  durableName: wh-ingest-deferred-4
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.3.d4.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-3-5
 spec:
   streamName: WH_INGEST_3
@@ -693,6 +1245,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.3.5.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-3-deferred-5
+spec:
+  streamName: WH_INGEST_3
+  durableName: wh-ingest-deferred-5
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.3.d5.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse
@@ -721,6 +1292,25 @@ spec:
 apiVersion: jetstream.nats.io/v1beta2
 kind: Consumer
 metadata:
+  name: wh-ingest-3-deferred-6
+spec:
+  streamName: WH_INGEST_3
+  durableName: wh-ingest-deferred-6
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.3.d6.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
   name: wh-ingest-3-7
 spec:
   streamName: WH_INGEST_3
@@ -731,6 +1321,25 @@ spec:
   maxDeliver: -1
   maxAckPending: 100000
   filterSubject: wh.ingest.3.7.>
+  priorityPolicy: pinned_client
+  priorityGroups:
+    - wavehouse
+  pinnedTtl: 10s
+  preventDelete: true
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: wh-ingest-3-deferred-7
+spec:
+  streamName: WH_INGEST_3
+  durableName: wh-ingest-deferred-7
+  deliverPolicy: all
+  ackPolicy: explicit
+  ackWait: 1m
+  maxDeliver: -1
+  maxAckPending: -1
+  filterSubject: wh.ingest.3.d7.>
   priorityPolicy: pinned_client
   priorityGroups:
     - wavehouse

@@ -1,6 +1,7 @@
 package mq
 
 import (
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"regexp"
@@ -88,6 +89,49 @@ func natsShardFilter(prefix string, p, s int) string {
 	return prefix + ".ingest." + strconv.Itoa(p) + "." + strconv.Itoa(s) + ".>"
 }
 
+// natsDeferredShard is the shard token of shard s's deferred subjects: the
+// rows of the shard that were deferred (deferred.go) wait under it, in the
+// shard's own partition, out of the way of the shard durable's filter.
+func natsDeferredShard(s int) string { return "d" + strconv.Itoa(s) }
+
+// natsDeferredFilter is every deferred subject of shard s of partition p:
+// what the shard's deferred durable filters on.
+func natsDeferredFilter(prefix string, p, s int) string {
+	return prefix + ".ingest." + strconv.Itoa(p) + "." + natsDeferredShard(s) + ".>"
+}
+
+// natsDeferredDurable is shard s's deferred durable on every partition.
+func natsDeferredDurable(consumerPrefix string, s int) string {
+	return consumerPrefix + "-deferred-" + strconv.Itoa(s)
+}
+
+// errNotAShardSubject is a subject no shard durable delivers.
+var errNotAShardSubject = errors.New("not a shard's subject")
+
+// natsDeferredSubject is the deferred subject of a row a shard durable
+// delivered on subj: the same subject with the shard token marked deferred.
+// False for a subject that is not a shard's, a deferred one included.
+func natsDeferredSubject(prefix, subj string) (string, bool) {
+	lead := prefix + ".ingest."
+	rest, ok := strings.CutPrefix(subj, lead)
+	if !ok {
+		return "", false
+	}
+	partition, rest, ok := strings.Cut(rest, ".")
+	if !ok {
+		return "", false
+	}
+	shard, rest, ok := strings.Cut(rest, ".")
+	if !ok || rest == "" {
+		return "", false
+	}
+	s, err := strconv.ParseUint(shard, 10, 31)
+	if err != nil {
+		return "", false
+	}
+	return lead + partition + "." + natsDeferredShard(int(s)) + "." + rest, true
+}
+
 // natsShardDurable is shard s's durable on every partition. It is not
 // zero-padded, so a durable keeps its name when the shard count grows.
 func natsShardDurable(consumerPrefix string, s int) string {
@@ -171,11 +215,14 @@ func natsTopicKey(prefix, subj string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	for range 2 { // the partition, then the shard
+	for i := range 2 { // the partition, then the shard, or its deferred form
 		var n string
 		n, rest, ok = strings.Cut(rest, ".")
 		if !ok {
 			return "", false
+		}
+		if i == 1 {
+			n = strings.TrimPrefix(n, "d")
 		}
 		if _, err := strconv.ParseUint(n, 10, 31); err != nil {
 			return "", false

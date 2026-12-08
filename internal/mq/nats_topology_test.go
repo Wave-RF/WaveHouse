@@ -360,10 +360,10 @@ func TestAwaitNATSTopology_ListsEveryFinding(t *testing.T) {
 	var terr *TopologyError
 	require.True(t, errors.As(err, &terr))
 	msg := err.Error()
-	for _, want := range []string{"dead-letter stream", "stream WH_INGEST_1: retention", "consumer WH_INGEST_2/wh-ingest-0", "consumer WH_INGEST_2/wh-ingest-7"} {
+	for _, want := range []string{"dead-letter stream", "stream WH_INGEST_1: retention", "consumer WH_INGEST_2/wh-ingest-0", "consumer WH_INGEST_2/wh-ingest-7", "consumer WH_INGEST_2/wh-ingest-deferred-0", "consumer WH_INGEST_2/wh-ingest-deferred-7"} {
 		assert.Contains(t, msg, want)
 	}
-	assert.Equal(t, 2+8, countRequired(terr.Findings), "one finding per missing shard durable")
+	assert.Equal(t, 2+16, countRequired(terr.Findings), "one finding per missing durable, a shard's and its deferred one")
 }
 
 func countRequired(findings []Finding) int {

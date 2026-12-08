@@ -15,6 +15,8 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/observability"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 )
 
 const (
@@ -94,9 +96,49 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 		if extra {
 			slog.Info("mq: draining a shard durable outside the configured ones", "component", "nats", "unit", name, "pending", h.CachedInfo().NumPending)
 		}
-		c.parts = append(c.parts, &consumerPart{unit: u, extra: extra, h: h, ackWait: have.AckWait})
+		part := &consumerPart{unit: u, extra: extra, h: h, ackWait: have.AckWait}
+		part.waiting.limit = have.MaxAckPending / waitingShare
+		c.parts = append(c.parts, part)
+		deferred, err := e.deferredPart(ctx, u, extra, cfg.AckWait)
+		if err != nil {
+			return nil, err
+		}
+		if deferred != nil {
+			part.defers = true
+			c.parts = append(c.parts, deferred)
+		}
 	}
 	return c, nil
+}
+
+// deferredPart is the part that pulls unit u's deferred durable (deferred.go),
+// nil for an extra that has none: a unit a lower shard or partition count
+// left behind, on a topology applied before there were any, or whose deferred
+// durable is drained and deleted. A configured unit's is the topology
+// check's to require, so one missing here is ErrConsumerNotFound.
+func (e *ExternalNATS) deferredPart(ctx context.Context, u natsUnit, extra bool, ackWait time.Duration) (*consumerPart, error) {
+	sh, ok := parseShardDurable(e.topo.IngestConsumer, u.durable)
+	if !ok {
+		return nil, nil
+	}
+	du := natsUnit{stream: u.stream, durable: natsDeferredDurable(e.topo.IngestConsumer, sh)}
+	h, err := e.js.Consumer(ctx, du.stream, du.durable)
+	gone := errors.Is(err, jetstream.ErrConsumerNotFound) || errors.Is(err, jetstream.ErrStreamNotFound)
+	switch {
+	case extra && (gone || errors.Is(err, jetstream.ErrNotPullConsumer)):
+		return nil, nil
+	case gone:
+		return nil, fmt.Errorf("consumer %s: %w: %w", du.id(), ErrConsumerNotFound, err)
+	case errors.Is(err, jetstream.ErrNotPullConsumer):
+		return nil, fmt.Errorf("consumer %s: %w: %w", du.id(), ErrConsumerMismatch, err)
+	case err != nil:
+		return nil, fmt.Errorf("consumer %s: %w", du.id(), e.apiError(err))
+	}
+	have := h.CachedInfo().Config
+	if have.AckWait < ackWait {
+		return nil, fmt.Errorf("consumer %s: %w: ack_wait %s is shorter than the %s asked for", du.id(), ErrConsumerMismatch, have.AckWait, ackWait)
+	}
+	return &consumerPart{unit: du, extra: extra, deferred: true, h: h, ackWait: have.AckWait}, nil
 }
 
 // externalConsumer is the operator's shard durables it was created for.
@@ -132,6 +174,13 @@ type consumerPart struct {
 	// ackWait is the durable's: a row not settled by then is the server's to
 	// redeliver, so it no longer counts against the cap.
 	ackWait time.Duration
+	// deferred is the part that pulls a unit's deferred durable, beside the
+	// unit's own part, whose defers is then set: a row it hands back with a
+	// delay may be deferred (deferred.go).
+	deferred, defers bool
+	// waiting is how near the unit's unacked rows are to its cap, for the
+	// rows handed back with a delay.
+	waiting waitingRows
 	// pin is the pin id of the last row this process received from the
 	// unit, nil before the first or once the server said it lost the pin.
 	pin atomic.Pointer[string]
@@ -280,7 +329,7 @@ func (p *consumerPart) next() (fetchedMsg, bool) {
 func (c *externalConsumer) Consume(handler func(msg *Message), prefetch int) (func(), <-chan error, error) {
 	own := 0
 	for _, part := range c.parts {
-		if !part.extra {
+		if !part.extra && !part.deferred {
 			own++
 		}
 	}
@@ -296,6 +345,10 @@ func (c *externalConsumer) Consume(handler func(msg *Message), prefetch int) (fu
 			share = max(1, share/4)
 		}
 		part.start(share, c.maxHeld)
+		if part.defers {
+			// From 0, so the first deferred row shows as an increase (#905).
+			(*deferredRows.Load()).Add(c.ctx, 0, metric.WithAttributes(attribute.String("shard", part.unit.id())))
+		}
 		go func() {
 			defer observability.Crash("mq_consumer", slog.String("unit", part.unit.id()))
 			c.run(part)
@@ -584,6 +637,14 @@ func (c *externalConsumer) deliver(part *consumerPart, handler func(*Message)) {
 		letGo := sync.OnceFunc(part.settle)
 		expire := time.AfterFunc(part.ackWait, letGo)
 		msg.OnSettled(func() { expire.Stop(); letGo() })
+		// Over the settling forms, so a row that is deferred settles when
+		// it is acked, or handed back after all.
+		switch {
+		case part.deferred:
+			msg.nakDelayFn = handBackDeferred(m, msg.nakDelayFn)
+		case part.defers:
+			msg.nakDelayFn = c.handBack(part, m, msg.nakDelayFn, msg.ackFn)
+		}
 		handler(msg)
 	}
 }
@@ -594,7 +655,7 @@ func (c *externalConsumer) takeOver() {
 	ctx, cancel := context.WithTimeout(c.ctx, recheckTimeout)
 	defer cancel()
 	for _, part := range c.parts {
-		if reset, err := c.e.ResetOrphaned(ctx, part.unit.id()); errors.Is(err, ErrUnitHeld) {
+		if reset, err := c.e.resetOrphaned(ctx, part.unit); errors.Is(err, ErrUnitHeld) {
 			continue // another consumer holds it; the pin decides
 		} else if err != nil {
 			slog.Warn("mq: could not take over a shard's unsettled rows; they come back after ack_wait", "component", "nats", "unit", part.unit.id(), "error", err)

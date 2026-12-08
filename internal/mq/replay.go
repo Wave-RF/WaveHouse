@@ -56,6 +56,10 @@ type replaySource struct {
 	// consumer is the template of the consumers the history is read through:
 	// ack-less and expiring once idle.
 	consumer jetstream.ConsumerConfig
+	// defers is a broker that stores a waiting row again, further on in its
+	// queue (the external one, deferred.go): a replay then reads what the
+	// queues stored while it read them too (movedOn).
+	defers bool
 }
 
 // replayQueue is an ingest stream and the subject, or the wildcard, a topic's
@@ -109,7 +113,10 @@ func (r replaySource) replay(ctx context.Context, since time.Time, send func(dat
 		return err
 	}
 	for i, q := range r.queues {
-		more, err := r.waiting(ctx, q, lasts[i], since, send)
+		more, err := r.waiting(ctx, q, 0, lasts[i], since, send)
+		if err == nil && more && r.defers && lasts[i] > 0 {
+			more, err = r.movedOn(ctx, q, lasts[i], since, send)
+		}
 		switch {
 		case err == nil && !more:
 			return nil
@@ -257,17 +264,29 @@ func nextFrom(subject string, since time.Time) msgGetRequest {
 	return msgGetRequest{StartTime: &since, NextFor: subject}
 }
 
-// waiting sends the topic's events still on ingest stream q that the stream
-// stored at or after since, up to sequence last, its newest when the replay
-// began. A work queue takes no second consumer, so they are read by direct
+// waiting sends the topic's events still on ingest stream q that the queue
+// accepted at or after since, up to sequence last, its newest when the replay
+// began. The stream is read from the rows it stored at or after since, and a
+// row among them that was deferred (deferred.go), accepted before since and
+// stored again after, is left out (acceptedBefore). A work queue takes no
+// second consumer on a subject, so they are read by direct
 // get, a batch a request, which any replica may answer; one that trails the
 // leader has not got the newest rows yet, and they were accepted before the
 // replay began, so no live event will carry them. So the leader is asked last
 // for whatever follows the last row read. more is false once send has returned
 // false.
-func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, since time.Time, send func(data []byte) bool) (more bool, err error) {
+//
+// With from set, the read starts at that sequence instead and sends only the
+// rows that were deferred (movedOn).
+func (r replaySource) waiting(ctx context.Context, q replayQueue, from, last uint64, since time.Time, send func(data []byte) bool) (more bool, err error) {
 	if last == 0 {
 		return true, nil
+	}
+	first := nextFrom(q.subject, since)
+	skip := func(hdr nats.Header) bool { return acceptedBefore(hdr, since) }
+	if from > 0 {
+		first = msgGetRequest{Seq: from, NextFor: q.subject}
+		skip = func(hdr nats.Header) bool { return hdr.Get(acceptedHeader) == "" || acceptedBefore(hdr, since) }
 	}
 	inbox := r.nc.NewInbox()
 	replies, err := r.nc.SubscribeSync(inbox)
@@ -276,11 +295,11 @@ func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, s
 	}
 	defer func() { _ = replies.Unsubscribe() }()
 
-	req := nextFrom(q.subject, since)
+	req := first
 	var cursor uint64 // the last sequence read
 	for {
 		req.Batch = replayBatch
-		read, pending, done, err := r.directGet(ctx, q.stream, replies, inbox, req, last, send)
+		read, pending, done, err := r.directGet(ctx, q.stream, replies, inbox, req, last, skip, send)
 		if err != nil {
 			return false, err
 		}
@@ -297,19 +316,19 @@ func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, s
 		req = msgGetRequest{Seq: read + 1, NextFor: q.subject}
 	}
 
-	req = nextFrom(q.subject, since)
+	req = first
 	if cursor > 0 {
 		req = msgGetRequest{Seq: cursor + 1, NextFor: q.subject}
 	}
 	for {
-		seq, data, found, err := r.leaderGet(ctx, q.stream, req)
+		seq, data, hdr, found, err := r.leaderGet(ctx, q.stream, req)
 		if err != nil {
 			return false, err
 		}
 		if !found || seq > last {
 			return true, nil
 		}
-		if !send(data) {
+		if !skip(hdr) && !send(data) {
 			return false, nil
 		}
 		if err := r.usable(ctx); err != nil {
@@ -319,12 +338,33 @@ func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, s
 	}
 }
 
+// movedOn sends the topic's waiting events that were deferred on q (the
+// external broker's deferred.go) after the replay began: stored again under
+// the shard's deferred subject, past sequence last, where waiting stopped,
+// and acked where they were. One deferred before waiting reached it was not
+// sent, and the live feed drops its copy. So the rows the queue has stored
+// since are read too, and the copies among them sent. A row is deferred once
+// at most, so every such copy is there by now. A row waiting had already
+// sent and that was deferred afterwards is sent again: a replay may repeat
+// an event, and must not miss one.
+func (r replaySource) movedOn(ctx context.Context, q replayQueue, last uint64, since time.Time, send func(data []byte) bool) (more bool, err error) {
+	queue, err := r.js.Stream(ctx, q.stream)
+	if err != nil {
+		return false, fmt.Errorf("replay: ingest stream %s: %w", q.stream, err)
+	}
+	end := queue.CachedInfo().State.LastSeq
+	if end <= last {
+		return true, nil
+	}
+	return r.waiting(ctx, q, last+1, end, since, send)
+}
+
 // directGet sends one batched direct get of the ingest stream and hands the
 // rows it answers with to send, stopping at the first one past sequence last.
 // read is the last sequence it took from the answer (0 for none), pending the
 // rows of the subject the batch left unread, and done whether send returned
 // false.
-func (r replaySource) directGet(ctx context.Context, stream string, replies *nats.Subscription, inbox string, req msgGetRequest, last uint64, send func(data []byte) bool) (read, pending uint64, done bool, err error) {
+func (r replaySource) directGet(ctx context.Context, stream string, replies *nats.Subscription, inbox string, req msgGetRequest, last uint64, skip func(nats.Header) bool, send func(data []byte) bool) (read, pending uint64, done bool, err error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return 0, 0, false, err
@@ -352,7 +392,7 @@ func (r replaySource) directGet(ctx context.Context, stream string, replies *nat
 				return seq, 0, false, nil
 			}
 			read = seq
-			if !send(m.Data) {
+			if !skip(m.Header) && !send(m.Data) {
 				return read, 0, true, nil
 			}
 			if err := r.usable(ctx); err != nil {
@@ -371,38 +411,56 @@ func (r replaySource) directGet(ctx context.Context, stream string, replies *nat
 }
 
 // leaderGet asks the ingest stream's leader for the one message req names:
-// its sequence and data, or found false when there is none.
-func (r replaySource) leaderGet(ctx context.Context, stream string, req msgGetRequest) (seq uint64, data []byte, found bool, err error) {
+// its sequence, data and headers, or found false when there is none.
+func (r replaySource) leaderGet(ctx context.Context, stream string, req msgGetRequest) (seq uint64, data []byte, hdr nats.Header, found bool, err error) {
 	body, err := json.Marshal(req)
 	if err != nil {
-		return 0, nil, false, err
+		return 0, nil, nil, false, err
 	}
 	ctxWait, cancel := context.WithTimeout(ctx, replayPullWait)
 	defer cancel()
 	m, err := r.nc.RequestWithContext(ctxWait, r.apiPrefix+"STREAM.MSG.GET."+stream, body)
 	if err != nil {
 		if cerr := ctx.Err(); cerr != nil {
-			return 0, nil, false, cerr
+			return 0, nil, nil, false, cerr
 		}
-		return 0, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, err)
+		return 0, nil, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, err)
 	}
 	var resp struct {
 		Message *struct {
 			Seq  uint64 `json:"seq"`
 			Data []byte `json:"data"`
+			Hdrs []byte `json:"hdrs"`
 		} `json:"message"`
 		Error *jetstream.APIError `json:"error"`
 	}
 	if err := json.Unmarshal(m.Data, &resp); err != nil {
-		return 0, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, err)
+		return 0, nil, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, err)
 	}
 	switch {
 	case resp.Error != nil && resp.Error.ErrorCode == jsErrNoMessage:
-		return 0, nil, false, nil
+		return 0, nil, nil, false, nil
 	case resp.Error != nil:
-		return 0, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, resp.Error)
+		return 0, nil, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, resp.Error)
 	case resp.Message == nil:
-		return 0, nil, false, fmt.Errorf("replay: read the ingest stream %s: an answer with no message", stream)
+		return 0, nil, nil, false, fmt.Errorf("replay: read the ingest stream %s: an answer with no message", stream)
 	}
-	return resp.Message.Seq, resp.Message.Data, true, nil
+	if len(resp.Message.Hdrs) > 0 {
+		if hdr, err = nats.DecodeHeadersMsg(resp.Message.Hdrs); err != nil {
+			return 0, nil, nil, false, fmt.Errorf("replay: read the ingest stream %s: %w", stream, err)
+		}
+	}
+	return resp.Message.Seq, resp.Message.Data, hdr, true, nil
+}
+
+// acceptedBefore reports a row on an ingest stream that says it was accepted
+// before since: one that was deferred, which the stream stored again later
+// than the queue accepted it. A row that does not say was accepted
+// when it was stored, which the read already starts from.
+func acceptedBefore(hdr nats.Header, since time.Time) bool {
+	if since.IsZero() {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339Nano, hdr.Get(acceptedHeader))
+	return err == nil && at.Before(since)
 }

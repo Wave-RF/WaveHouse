@@ -532,7 +532,10 @@ func (v *topologyVerifier) partition(ctx context.Context, p int) (string, error)
 		req("metadata", "says %s shards; WaveHouse is configured for %d (mq.nats.shards must match the operator's)", shards, t.Shards)
 	}
 	for sh := range t.Shards {
-		if err := v.durable(ctx, s, natsShardDurable(t.IngestConsumer, sh), natsShardFilter(t.Prefix, p, sh)); err != nil {
+		if err := v.durable(ctx, s, natsShardDurable(t.IngestConsumer, sh), natsShardFilter(t.Prefix, p, sh), false); err != nil {
+			return "", err
+		}
+		if err := v.durable(ctx, s, natsDeferredDurable(t.IngestConsumer, sh), natsDeferredFilter(t.Prefix, p, sh), true); err != nil {
 			return "", err
 		}
 	}
@@ -540,7 +543,7 @@ func (v *topologyVerifier) partition(ctx context.Context, p int) (string, error)
 }
 
 // durable checks shard durable name on stream s, filtering on filter.
-func (v *topologyVerifier) durable(ctx context.Context, s jetstream.Stream, name, filter string) error {
+func (v *topologyVerifier) durable(ctx context.Context, s jetstream.Stream, name, filter string, deferred bool) error {
 	t := v.t
 	stream := s.CachedInfo().Config.Name
 	obj := "consumer " + stream + "/" + name
@@ -570,6 +573,9 @@ func (v *topologyVerifier) durable(ctx context.Context, s jetstream.Stream, name
 		req("max_deliver", "is %d; must be -1, or a row that is never written stays in the partition undelivered", cfg.MaxDeliver)
 	}
 	switch {
+	case deferred && cfg.MaxAckPending != -1:
+		req("max_ack_pending", "is %d; must be -1 (no limit): the shard's deferred rows wait out their retries under this durable, and a limit would let one tenant's stop the others'", cfg.MaxAckPending)
+	case deferred:
 	case cfg.MaxAckPending <= 0:
 		req("max_ack_pending", "is %d; must be set", cfg.MaxAckPending)
 	case cfg.MaxAckPending < t.MaxAckPending:
@@ -706,7 +712,12 @@ func findExtraUnits(ctx context.Context, js jetstream.JetStream, t NATSTopology,
 				return nil, fmt.Errorf("consumer %s/%s: %w", name, durable, err)
 			}
 			info := c.CachedInfo()
-			out = append(out, natsUnit{stream: name, durable: durable, rows: info.NumPending + uint64(max(0, info.NumAckPending))})
+			rows := info.NumPending + uint64(max(0, info.NumAckPending))
+			// And its deferred rows, which its deferred durable drains.
+			if dc, err := s.Consumer(ctx, natsDeferredDurable(t.IngestConsumer, sh)); err == nil {
+				rows += dc.CachedInfo().NumPending + uint64(max(0, dc.CachedInfo().NumAckPending))
+			}
+			out = append(out, natsUnit{stream: name, durable: durable, rows: rows})
 		}
 	}
 	return out, nil

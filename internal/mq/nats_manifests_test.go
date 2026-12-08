@@ -71,8 +71,9 @@ func TestWriteNATSManifests_ConsumerSettings(t *testing.T) {
 	t.Parallel()
 	var b bytes.Buffer
 	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1, Shards: 2, AckWait: 90 * time.Second, MaxAckPending: 2000}}))
-	assert.Equal(t, 2, strings.Count(b.String(), "ackWait: 1m30s\n"))
+	assert.Equal(t, 4, strings.Count(b.String(), "ackWait: 1m30s\n"), "each shard's durable and its deferred one")
 	assert.Equal(t, 2, strings.Count(b.String(), "maxAckPending: 2000\n"))
+	assert.Equal(t, 2, strings.Count(b.String(), "maxAckPending: -1\n"), "a deferred durable has no cap")
 	assert.Contains(t, b.String(), "--ack-wait 1m30s --max-ack-pending 2000\n")
 	b.Reset()
 	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1, Shards: 1}}))
@@ -151,7 +152,8 @@ func TestVerifyNATSTopology_ProbesTheShardPermissions(t *testing.T) {
 	var want []string
 	for p := range 4 {
 		for s := 8; s < 16; s++ {
-			want = append(want, "WH_INGEST_"+strconv.Itoa(p)+"/"+natsShardDurable(DefaultNATSIngestConsumer, s))
+			want = append(want, "WH_INGEST_"+strconv.Itoa(p)+"/"+natsShardDurable(DefaultNATSIngestConsumer, s),
+				"WH_INGEST_"+strconv.Itoa(p)+"/"+natsDeferredDurable(DefaultNATSIngestConsumer, s))
 		}
 	}
 	assert.ElementsMatch(t, want, denied)
