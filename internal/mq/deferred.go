@@ -109,7 +109,7 @@ func init() {
 func newDeferredCounter(m metric.Meter) (metric.Int64Counter, error) {
 	return m.Int64Counter(
 		"wavehouse_mq_rows_deferred_total",
-		metric.WithDescription("Rows a shard handed back for a retry that were moved to the shard's deferred subject and acked, because the shard's unacked rows had reached half its max_ack_pending (external NATS only)"),
+		metric.WithDescription("Rows a shard handed back for a retry whose copy the partition stored under the shard's deferred subject, because the shard's unacked rows had reached half its max_ack_pending (external NATS only)"),
 	)
 }
 
