@@ -94,7 +94,9 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 		if extra {
 			slog.Info("mq: draining a shard durable outside the configured ones", "component", "nats", "unit", name, "pending", h.CachedInfo().NumPending)
 		}
-		c.parts = append(c.parts, &consumerPart{unit: u, extra: extra, h: h, ackWait: have.AckWait})
+		part := &consumerPart{unit: u, extra: extra, h: h, ackWait: have.AckWait}
+		part.waiting.limit = have.MaxAckPending / waitingShare
+		c.parts = append(c.parts, part)
 	}
 	return c, nil
 }
@@ -132,6 +134,8 @@ type consumerPart struct {
 	// ackWait is the durable's: a row not settled by then is the server's to
 	// redeliver, so it no longer counts against the cap.
 	ackWait time.Duration
+	// waiting bounds the unit's rows waiting out a retry (putback.go).
+	waiting waitingRows
 	// pin is the pin id of the last row this process received from the
 	// unit, nil before the first or once the server said it lost the pin.
 	pin atomic.Pointer[string]
@@ -584,6 +588,9 @@ func (c *externalConsumer) deliver(part *consumerPart, handler func(*Message)) {
 		letGo := sync.OnceFunc(part.settle)
 		expire := time.AfterFunc(part.ackWait, letGo)
 		msg.OnSettled(func() { expire.Stop(); letGo() })
+		// Over the settling forms, so a row put back settles when it is
+		// acked, or handed back after all.
+		msg.nakDelayFn = c.handBack(part, m, msg.nakDelayFn, msg.ackFn)
 		handler(msg)
 	}
 }

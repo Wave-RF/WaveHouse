@@ -696,16 +696,15 @@ func (e *ExternalNATS) lostTopology(problem string) {
 
 // wrapMsg adapts a message a shard durable delivered: its topic key is the
 // subject with the prefix, partition and shard stripped, and it was accepted
-// when its partition stored it.
+// when its partition first stored it.
 func (e *ExternalNATS) wrapMsg(ctx context.Context, m jetstream.Msg) *Message {
 	key, ok := natsTopicKey(e.topo.Prefix, m.Subject())
 	if !ok {
 		key = m.Subject()
 	}
 	msg := newMessage(ctx, key, m.Data(), time.Now(), m.DoubleAck, m.Ack, m.Nak, WithNakDelay(m.NakWithDelay))
-	if meta, err := m.Metadata(); err == nil {
-		msg.accepted = meta.Timestamp
-	}
+	// What the row says, for one put back on its partition (putback.go).
+	msg.accepted = acceptedAt(m)
 	return msg
 }
 
