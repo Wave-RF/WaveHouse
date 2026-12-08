@@ -56,6 +56,10 @@ type replaySource struct {
 	// consumer is the template of the consumers the history is read through:
 	// ack-less and expiring once idle.
 	consumer jetstream.ConsumerConfig
+	// putsBack is a broker that stores a waiting row again at the end of its
+	// queue (the external one, putback.go): a replay then reads what the
+	// queues stored while it read them too (movedOn).
+	putsBack bool
 }
 
 // replayQueue is an ingest stream and the subject, or the wildcard, a topic's
@@ -109,7 +113,10 @@ func (r replaySource) replay(ctx context.Context, since time.Time, send func(dat
 		return err
 	}
 	for i, q := range r.queues {
-		more, err := r.waiting(ctx, q, lasts[i], since, send)
+		more, err := r.waiting(ctx, q, 0, lasts[i], since, send)
+		if err == nil && more && r.putsBack && lasts[i] > 0 {
+			more, err = r.movedOn(ctx, q, lasts[i], since, send)
+		}
 		switch {
 		case err == nil && !more:
 			return nil
@@ -267,9 +274,18 @@ func nextFrom(subject string, since time.Time) msgGetRequest {
 // replay began, so no live event will carry them. So the leader is asked last
 // for whatever follows the last row read. more is false once send has returned
 // false.
-func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, since time.Time, send func(data []byte) bool) (more bool, err error) {
+//
+// With from set, the read starts at that sequence instead and sends only the
+// rows that were put back (movedOn).
+func (r replaySource) waiting(ctx context.Context, q replayQueue, from, last uint64, since time.Time, send func(data []byte) bool) (more bool, err error) {
 	if last == 0 {
 		return true, nil
+	}
+	first := nextFrom(q.subject, since)
+	skip := func(hdr nats.Header) bool { return acceptedBefore(hdr, since) }
+	if from > 0 {
+		first = msgGetRequest{Seq: from, NextFor: q.subject}
+		skip = func(hdr nats.Header) bool { return hdr.Get(acceptedHeader) == "" || acceptedBefore(hdr, since) }
 	}
 	inbox := r.nc.NewInbox()
 	replies, err := r.nc.SubscribeSync(inbox)
@@ -278,11 +294,11 @@ func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, s
 	}
 	defer func() { _ = replies.Unsubscribe() }()
 
-	req := nextFrom(q.subject, since)
+	req := first
 	var cursor uint64 // the last sequence read
 	for {
 		req.Batch = replayBatch
-		read, pending, done, err := r.directGet(ctx, q.stream, replies, inbox, req, last, since, send)
+		read, pending, done, err := r.directGet(ctx, q.stream, replies, inbox, req, last, skip, send)
 		if err != nil {
 			return false, err
 		}
@@ -299,7 +315,7 @@ func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, s
 		req = msgGetRequest{Seq: read + 1, NextFor: q.subject}
 	}
 
-	req = nextFrom(q.subject, since)
+	req = first
 	if cursor > 0 {
 		req = msgGetRequest{Seq: cursor + 1, NextFor: q.subject}
 	}
@@ -311,7 +327,7 @@ func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, s
 		if !found || seq > last {
 			return true, nil
 		}
-		if !acceptedBefore(hdr, since) && !send(data) {
+		if !skip(hdr) && !send(data) {
 			return false, nil
 		}
 		if err := r.usable(ctx); err != nil {
@@ -321,12 +337,44 @@ func (r replaySource) waiting(ctx context.Context, q replayQueue, last uint64, s
 	}
 }
 
+// replayMovedPasses is how many times a replay reads what a queue stored
+// while it was being read (movedOn).
+const replayMovedPasses = 3
+
+// movedOn sends the topic's waiting events that were put back on q (the
+// external broker's putback.go) after the replay began, past sequence last,
+// where waiting stopped: a row stored again at the end of its partition
+// before waiting reached it, and acked where it was, was not sent, and the
+// live feed drops its copy. So the rows the queue stored since are read too,
+// and the copies among them sent. A row waiting had already sent and that
+// was put back afterwards is sent again; a replay may repeat an event, and
+// must not miss one. The read is repeated over what was stored during it, up
+// to replayMovedPasses times, since a copy can be put back in its turn
+// before it is read: one that moved on ahead of every pass is missed.
+func (r replaySource) movedOn(ctx context.Context, q replayQueue, last uint64, since time.Time, send func(data []byte) bool) (more bool, err error) {
+	for range replayMovedPasses {
+		queue, err := r.js.Stream(ctx, q.stream)
+		if err != nil {
+			return false, fmt.Errorf("replay: ingest stream %s: %w", q.stream, err)
+		}
+		end := queue.CachedInfo().State.LastSeq
+		if end <= last {
+			return true, nil
+		}
+		if more, err := r.waiting(ctx, q, last+1, end, since, send); err != nil || !more {
+			return more, err
+		}
+		last = end
+	}
+	return true, nil
+}
+
 // directGet sends one batched direct get of the ingest stream and hands the
 // rows it answers with to send, stopping at the first one past sequence last.
 // read is the last sequence it took from the answer (0 for none), pending the
 // rows of the subject the batch left unread, and done whether send returned
 // false.
-func (r replaySource) directGet(ctx context.Context, stream string, replies *nats.Subscription, inbox string, req msgGetRequest, last uint64, since time.Time, send func(data []byte) bool) (read, pending uint64, done bool, err error) {
+func (r replaySource) directGet(ctx context.Context, stream string, replies *nats.Subscription, inbox string, req msgGetRequest, last uint64, skip func(nats.Header) bool, send func(data []byte) bool) (read, pending uint64, done bool, err error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return 0, 0, false, err
@@ -354,7 +402,7 @@ func (r replaySource) directGet(ctx context.Context, stream string, replies *nat
 				return seq, 0, false, nil
 			}
 			read = seq
-			if !acceptedBefore(m.Header, since) && !send(m.Data) {
+			if !skip(m.Header) && !send(m.Data) {
 				return read, 0, true, nil
 			}
 			if err := r.usable(ctx); err != nil {

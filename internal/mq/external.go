@@ -99,6 +99,10 @@ type ExternalNATS struct {
 	js   jetstream.JetStream
 	// hist records written rows on the history stream (Record).
 	hist historyWriter
+	// putBackJS stores rows again on their partition (putback.go): a context
+	// of its own, so a store with no answer is given up after the publish
+	// timeout, and its cap on stores awaiting one is no other publisher's.
+	putBackJS jetstream.JetStream
 	// apiPrefix is the JetStream API's subject prefix, the domain's if set.
 	apiPrefix string
 	// activeWithin overrides each durable's pinned_ttl as the window
@@ -199,6 +203,9 @@ func NewNATS(ctx context.Context, cfg NATSConfig) (*ExternalNATS, error) {
 	}
 	if err == nil {
 		e.hist, err = newHistoryWriter(e.nc, cfg.JSDomain, RecordTimeout)
+	}
+	if err == nil {
+		e.putBackJS, err = asyncJetStream(e.nc, cfg.JSDomain, e.topo.PublishTimeout)
 	}
 	if err != nil {
 		e.nc.Close()
@@ -1006,7 +1013,7 @@ func (e *ExternalNATS) ReplaySince(ctx context.Context, topic Topic, since time.
 		}
 	}
 	src := replaySource{
-		nc: e.nc, js: e.js, apiPrefix: e.apiPrefix,
+		nc: e.nc, js: e.js, apiPrefix: e.apiPrefix, putsBack: true,
 		history: e.topo.HistoryStream, historySubject: historySubject,
 		queues: queues,
 		consumer: jetstream.ConsumerConfig{

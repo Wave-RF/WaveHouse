@@ -46,6 +46,18 @@ type historyWriter struct {
 // newHistoryWriter is a writer over a JetStream context of its own on nc,
 // under domain when set, so its publish timeout is no other publisher's.
 func newHistoryWriter(nc *nats.Conn, domain string, timeout time.Duration) (historyWriter, error) {
+	js, err := asyncJetStream(nc, domain, timeout)
+	if err != nil {
+		return historyWriter{}, err
+	}
+	return historyWriter{js: js, timeout: timeout}, nil
+}
+
+// asyncJetStream is a JetStream context of its own on nc, under domain when
+// set, whose asynchronous publishes give up after timeout: one that got no
+// answer is then let go, where the client would otherwise count it as
+// awaiting one until the connection is lost.
+func asyncJetStream(nc *nats.Conn, domain string, timeout time.Duration) (jetstream.JetStream, error) {
 	opts := []jetstream.JetStreamOpt{jetstream.WithPublishAsyncTimeout(timeout)}
 	var (
 		js  jetstream.JetStream
@@ -57,9 +69,9 @@ func newHistoryWriter(nc *nats.Conn, domain string, timeout time.Duration) (hist
 		js, err = jetstream.New(nc, opts...)
 	}
 	if err != nil {
-		return historyWriter{}, fmt.Errorf("jetstream: %w", err)
+		return nil, fmt.Errorf("jetstream: %w", err)
 	}
-	return historyWriter{js: js, timeout: timeout}, nil
+	return js, nil
 }
 
 // record publishes each of msgs to the subject subjectOf gives it, in order,

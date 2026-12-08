@@ -287,3 +287,58 @@ func TestExternalNATS_ARowPutBackIsOneEvent(t *testing.T) {
 	assert.Equal(t, []string{"row", "next"}, replayed(time.Time{}))
 	assert.Equal(t, []string{"next"}, replayed(after), "the row was accepted before, whenever it was stored again")
 }
+
+// A row put back while a replay reads its partition is past where that read
+// ends, and gone from where it was. The replay's read of what the partition
+// stored meanwhile sends it, and only it: a row accepted since is the live
+// feed's.
+func TestExternalNATS_AReplaySendsARowPutBackAheadOfIt(t *testing.T) {
+	t.Parallel()
+	topic := Topic{Tenant: "acme", Table: "events"}
+	f, stream, durable, _ := putBackFixture(t, topic, 16, nil)
+	e := f.broker(t, nil)
+	for _, row := range []string{"a", "b"} {
+		require.NoError(t, e.Publish(t.Context(), topic, []byte(row)))
+	}
+	s, err := f.admin.Stream(t.Context(), stream)
+	require.NoError(t, err)
+	began := s.CachedInfo().State.LastSeq // what a replay beginning now reads up to
+
+	c, err := e.CreateConsumer(t.Context(), ConsumerConfig{Durable: workerDurable, Units: []string{stream + "/" + durable}})
+	require.NoError(t, err)
+	part := c.(*externalConsumer).parts[0]
+	part.waiting.limit, part.waiting.pending, part.waiting.readAt = 1, 1, time.Now().Add(time.Hour)
+	var putBack atomic.Bool
+	stop, _, err := c.Consume(func(m *Message) {
+		if string(m.Data) == "b" && putBack.CompareAndSwap(false, true) {
+			assert.NoError(t, m.NakWithDelay(time.Minute))
+		}
+	}, 16)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	require.Eventually(t, func() bool {
+		info, err := s.Info(t.Context())
+		return err == nil && info.State.Msgs == 2 && info.State.LastSeq > began
+	}, 20*time.Second, 10*time.Millisecond, "b is put back and acked where it was")
+	require.NoError(t, e.Publish(t.Context(), topic, []byte("c")))
+
+	p, _ := natsRoute(topic, 4, 8)
+	subj, err := natsWaitingSubject(DefaultNATSSubjectPrefix, p, topic)
+	require.NoError(t, err)
+	src := replaySource{nc: e.nc, js: e.js, apiPrefix: e.apiPrefix, putsBack: true}
+	q := replayQueue{stream: stream, subject: subj}
+	var got []string
+	send := func(data []byte) bool { got = append(got, string(data)); return true }
+	more, err := src.waiting(t.Context(), q, 0, began, time.Time{}, send)
+	require.NoError(t, err)
+	require.True(t, more)
+	require.Equal(t, []string{"a"}, got, "b is no longer where the replay began reading")
+	more, err = src.movedOn(t.Context(), q, began, time.Time{}, send)
+	require.NoError(t, err)
+	require.True(t, more)
+	assert.Equal(t, []string{"a", "b"}, got, "the row put back, and not the one accepted since")
+
+	all := []string{}
+	require.NoError(t, e.ReplaySince(t.Context(), topic, time.Time{}, func(data []byte) bool { all = append(all, string(data)); return true }))
+	assert.Equal(t, []string{"a", "b", "c"}, all)
+}

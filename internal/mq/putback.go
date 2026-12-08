@@ -18,7 +18,9 @@
 // the copy to the live subject as it does every row it stores; the live feed
 // drops it there, and a replay leaves out one accepted before the time it
 // was asked for (live.go, replay.go), by the accepted time only a copy
-// carries on an ingest stream.
+// carries on an ingest stream. A replay also reads what a partition stored
+// while it read the waiting rows, for the rows put back ahead of it
+// (replaySource.movedOn).
 //
 // A row can be written twice, as after any lost ack: when the ack of a row
 // put back is lost, or its store got no answer in time and was stored all
@@ -227,12 +229,12 @@ func (e *ExternalNATS) putBack(m jetstream.Msg, done func(error)) {
 	if out.Header.Get(acceptedHeader) == "" {
 		out.Header.Set(acceptedHeader, meta.Timestamp.UTC().Format(time.RFC3339Nano))
 	}
-	ack, err := e.js.PublishMsgAsync(out,
+	ack, err := e.putBackJS.PublishMsgAsync(out,
 		jetstream.WithMsgID(putBackIDPrefix+meta.Stream+"."+strconv.FormatUint(meta.Sequence.Stream, 10)),
 		jetstream.WithExpectStream(meta.Stream),
-		// Past the client's cap on publishes awaiting an answer, wait for
-		// room rather than fail: the caller's hold on its rows is what slows
-		// the shard's fetches down to what the partition takes.
+		// Past the client's cap on stores awaiting an answer, wait for room
+		// rather than fail: the caller's hold on its rows is what slows the
+		// shard's fetches down to what the partition takes.
 		jetstream.WithStallWait(e.topo.PublishTimeout),
 	)
 	if err != nil {
@@ -241,20 +243,17 @@ func (e *ExternalNATS) putBack(m jetstream.Msg, done func(error)) {
 	}
 	go func() {
 		defer observability.Crash("mq_consumer", slog.String("stream", meta.Stream))
-		timeout := time.NewTimer(e.topo.PublishTimeout)
-		defer timeout.Stop()
 		select {
 		case <-ack.Ok():
 			done(nil)
 		case err := <-ack.Err():
-			done(err)
-		case <-timeout.C:
+			// No answer within the publish timeout among them (putBackJS).
 			// Stored or not, the row is handed back, since no answer is no
 			// proof it was stored. If it was, the row is in the partition
 			// twice and may be written twice: only a next delivery that is
 			// put back too, within the stream's duplicate window, is
 			// dropped under the same id.
-			done(context.DeadlineExceeded)
+			done(err)
 		}
 	}()
 }
