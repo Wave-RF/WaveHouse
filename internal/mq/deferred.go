@@ -42,7 +42,8 @@
 // A row is stored again before it is acked, so it needs room: a table at its
 // max_msgs_per_subject of deferred rows, or a full partition, takes none, and
 // the row is handed back with its delay as before. So is every row of a unit
-// whose deferred durable is missing.
+// left over from a larger topology whose deferred durable is gone; a
+// configured unit's must exist (deferredPart).
 
 package mq
 
