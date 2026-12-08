@@ -136,7 +136,8 @@ type consumerPart struct {
 	// ackWait is the durable's: a row not settled by then is the server's to
 	// redeliver, so it no longer counts against the cap.
 	ackWait time.Duration
-	// waiting bounds the unit's rows waiting out a retry (putback.go).
+	// waiting is how near the unit's unacked rows are to its cap, for the
+	// rows handed back with a delay (putback.go).
 	waiting waitingRows
 	// pin is the pin id of the last row this process received from the
 	// unit, nil before the first or once the server said it lost the pin.

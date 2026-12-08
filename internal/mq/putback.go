@@ -8,19 +8,23 @@
 // waiting out their retry, and the server would then deliver nothing more from
 // the shard: every other tenant's table in it stopped.
 //
-// So the rows waiting out a retry may take half a unit's cap, and no more.
-// Past that a row handed back with a delay is stored again at the end of its
-// own partition, under its own subject, and acked: it stops counting toward
-// the cap, and the rows behind it are delivered. It comes round again in its
-// turn, with no delay, so while the outage lasts the rows past that half are
-// rewritten each time the shard reaches them. Order within a table is not
-// kept, which a delayed redelivery never kept either. The stream republishes
-// the copy to the live subject as it does every row it stores; the live feed
-// drops it there, and a replay leaves out one accepted before the time it
-// was asked for (live.go, replay.go), by the accepted time only a copy
-// carries on an ingest stream. A replay also reads what a partition stored
-// while it read the waiting rows, for the rows put back ahead of it
-// (replaySource.movedOn).
+// So a row is handed back with a delay only while its unit's unacked rows,
+// whatever they wait for, are under half the cap. Past that a row handed back
+// with a delay is stored again at the end of its own partition, under its own
+// subject, and acked: it stops counting toward the cap, and the rows behind
+// it are delivered. It comes round again in its turn, with no delay of the
+// broker's, so each is put back no sooner than putBackEvery after it was
+// last stored: a few rows past the half are stored again once in that time
+// each, where they would otherwise go round as fast as the shard delivers. A
+// backlog the shard takes longer than that to pass over is stored again each
+// time the shard reaches it, for as long as the outage lasts. Order within a
+// table is not kept, which a delayed redelivery never kept either. The
+// stream republishes the copy to the live subject as it does every row it
+// stores; the live feed drops it there, and a replay leaves out one accepted
+// before the time it was asked for (live.go, replay.go), by the accepted
+// time only a copy carries on an ingest stream. A replay also reads what a
+// partition stored while it read the waiting rows, for the rows put back
+// ahead of it (replaySource.movedOn).
 //
 // A row can be written twice, as after any lost ack: when the ack of a row
 // put back is lost, or its store got no answer in time and was stored all
@@ -56,9 +60,12 @@ const (
 	// stream and sequence it was stored at: a redelivery of a row already put
 	// back, whose ack was lost, is a duplicate the partition drops.
 	putBackIDPrefix = "putback."
-	// waitingShare is the part of a unit's max_ack_pending its rows waiting
-	// out a retry may take: one in waitingShare.
+	// waitingShare is the part of a unit's max_ack_pending its unacked rows
+	// may reach before a row handed back with a delay is put back instead:
+	// one in waitingShare.
 	waitingShare = 2
+	// putBackEvery is the least time between two stores of one row.
+	putBackEvery = time.Second
 	// waitingReadEvery is how often a unit handing rows back reads how many
 	// the server counts against its cap, and waitingReadTimeout bounds one
 	// read.
@@ -81,7 +88,7 @@ func init() {
 func newPutBackCounter(m metric.Meter) (metric.Int64Counter, error) {
 	return m.Int64Counter(
 		"wavehouse_mq_rows_put_back_total",
-		metric.WithDescription("Rows a shard handed back for a retry that were stored again at the end of their partition and acked, because the rows waiting out a retry had reached half the shard's max_ack_pending (external NATS only)"),
+		metric.WithDescription("Rows a shard handed back for a retry that were stored again at the end of their partition and acked, because the shard's unacked rows had reached half its max_ack_pending (external NATS only)"),
 	)
 }
 
@@ -101,7 +108,8 @@ func UsePutBackMeter(m metric.Meter) (restore func(), err error) {
 // with a delay since. The sum is never under the truth for long: a row
 // settled since the read is still in it, until the next read.
 type waitingRows struct {
-	// limit is the most that may wait out a retry, 0 for no limit.
+	// limit is how many unacked rows the unit may have before a row handed
+	// back with a delay is put back instead, 0 for no limit.
 	limit int
 
 	mu sync.Mutex
@@ -116,7 +124,7 @@ type waitingRows struct {
 }
 
 // mayWait reports whether one more row may wait out a retry under the unit's
-// cap, and counts it if so. read is started, on a goroutine of its own, when
+// cap, its unacked rows being under the limit, and counts it if so. read is started, on a goroutine of its own, when
 // the server's count is older than waitingReadEvery.
 func (w *waitingRows) mayWait(now time.Time, unit string, read func()) bool {
 	w.mu.Lock()
@@ -137,7 +145,7 @@ func (w *waitingRows) mayWait(now time.Time, unit string, read func()) bool {
 	}
 	if !w.over {
 		w.over = true
-		slog.Warn("mq: the rows a shard has waiting out a retry reached half its max_ack_pending; until they drop, a row handed back is put at the end of its partition instead, so the shard's other tables are still delivered",
+		slog.Warn("mq: a shard's unacked rows reached half its max_ack_pending; until they drop, a row handed back for a retry is put at the end of its partition instead, so the shard's other tables are still delivered",
 			"component", "nats", "unit", unit, "limit", w.limit)
 	}
 	return false
@@ -155,7 +163,7 @@ func (w *waitingRows) read(now time.Time, unit string, pending int, err error) {
 	w.pending, w.since = pending, 0
 	if w.over && pending < w.limit {
 		w.over = false
-		slog.Info("mq: the rows a shard has waiting out a retry are under half its max_ack_pending again", "component", "nats", "unit", unit, "ack_pending", pending)
+		slog.Info("mq: a shard's unacked rows are under half its max_ack_pending again", "component", "nats", "unit", unit, "ack_pending", pending)
 	}
 }
 
@@ -188,25 +196,46 @@ func (c *externalConsumer) readWaiting(part *consumerPart) {
 }
 
 // handBack is msg's delayed nak for a row of part: the delay itself while
-// part's waiting rows are under their limit, and past it the row put back on
-// its partition and acked. nakDelay and ack are msg's own, which settle it.
+// part's unacked rows are under their limit, and past it the row put back on
+// its partition and acked, once putBackEvery has passed since it was stored.
+// nakDelay and ack are msg's own, which settle it: the row counts as held
+// until then.
 func (c *externalConsumer) handBack(part *consumerPart, m jetstream.Msg, nakDelay func(time.Duration) error, ack func() error) func(time.Duration) error {
 	unit := part.unit.id()
 	return func(d time.Duration) error {
 		if d <= 0 || part.waiting.mayWait(time.Now(), unit, func() { c.readWaiting(part) }) {
 			return nakDelay(d)
 		}
-		c.e.putBack(m, func(err error) {
-			part.waiting.putBackResult(unit, err)
-			if err != nil {
-				_ = nakDelay(d)
-				return
-			}
-			(*putBackRows.Load()).Add(c.ctx, 1, metric.WithAttributes(attribute.String("shard", unit)))
-			_ = ack()
-		})
+		put := func() {
+			defer observability.Crash("mq_consumer", slog.String("unit", unit))
+			c.e.putBack(m, func(err error) {
+				part.waiting.putBackResult(unit, err)
+				if err != nil {
+					_ = nakDelay(d)
+					return
+				}
+				(*putBackRows.Load()).Add(c.ctx, 1, metric.WithAttributes(attribute.String("shard", unit)))
+				_ = ack()
+			})
+		}
+		if wait := sinceStored(m, time.Now()); wait > 0 {
+			time.AfterFunc(wait, put)
+			return nil
+		}
+		put()
 		return nil
 	}
+}
+
+// sinceStored is how long m has still to wait before it may be stored again:
+// what is left of putBackEvery since its stream stored it, by the server's
+// clock against this process's, so never more than putBackEvery.
+func sinceStored(m jetstream.Msg, now time.Time) time.Duration {
+	meta, err := m.Metadata()
+	if err != nil {
+		return 0
+	}
+	return min(putBackEvery, meta.Timestamp.Add(putBackEvery).Sub(now))
 }
 
 // putBack stores m again at the end of its stream, under its subject, and

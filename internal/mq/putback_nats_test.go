@@ -132,7 +132,12 @@ func TestExternalNATS_RowsWaitingOutARetryDoNotStallTheirShard(t *testing.T) { /
 			require.FailNow(t, "the neighbour's rows were not delivered: the shard stalled behind the rows waiting out a retry")
 		}
 	}
-	assert.Positive(t, putBackCount(t, reader, unit), "rows past half the cap were put back")
+	before := putBackCount(t, reader, unit)
+	assert.Positive(t, before, "rows past half the cap were put back")
+	// And each no more than once in putBackEvery, however fast the shard
+	// brings it round: unpaced, these rows go round thousands of times.
+	time.Sleep(2 * putBackEvery)
+	assert.LessOrEqual(t, putBackCount(t, reader, unit)-before, int64(3*rows), "each row is stored again at most once in putBackEvery")
 
 	refusing.Store(false)
 	require.Eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(acked) == rows }, 60*time.Second, 50*time.Millisecond, "every row is written once its table takes rows")
@@ -193,12 +198,11 @@ func (m deliveredMsg) Metadata() (*jetstream.MsgMetadata, error) {
 func TestExternalNATS_ARowPutBackTwiceIsStoredOnce(t *testing.T) {
 	t.Parallel()
 	topic := Topic{Tenant: "acme", Table: "events"}
-	f, stream, durable, _ := putBackFixture(t, topic, 16, nil)
+	f, stream, _, _ := putBackFixture(t, topic, 16, nil)
 	e := f.broker(t, nil)
 	require.NoError(t, e.Publish(t.Context(), topic, []byte("row"), WithHeader("X-Trace", "abc"), WithIdempotencyKey("key-1")))
 	s, err := f.admin.Stream(t.Context(), stream)
 	require.NoError(t, err)
-	_ = durable
 	subj, _, err := natsIngestSubject(DefaultNATSSubjectPrefix, 4, 8, topic)
 	require.NoError(t, err)
 	first, err := s.GetLastMsgForSubject(t.Context(), subj)
