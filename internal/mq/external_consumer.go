@@ -97,7 +97,7 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 			slog.Info("mq: draining a shard durable outside the configured ones", "component", "nats", "unit", name, "pending", h.CachedInfo().NumPending)
 		}
 		part := &consumerPart{unit: u, extra: extra, h: h, ackWait: have.AckWait}
-		part.waiting.limit = have.MaxAckPending / waitingShare
+		part.waiting.on, part.waiting.limit = true, have.MaxAckPending/waitingShare
 		c.parts = append(c.parts, part)
 		deferred, err := e.deferredPart(ctx, u, extra, cfg.AckWait)
 		if err != nil {

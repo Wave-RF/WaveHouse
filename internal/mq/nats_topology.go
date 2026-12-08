@@ -714,8 +714,15 @@ func findExtraUnits(ctx context.Context, js jetstream.JetStream, t NATSTopology,
 			info := c.CachedInfo()
 			rows := info.NumPending + uint64(max(0, info.NumAckPending))
 			// And its deferred rows, which its deferred durable drains.
-			if dc, err := s.Consumer(ctx, natsDeferredDurable(t.IngestConsumer, sh)); err == nil {
+			// One with none (a topology applied before there were any, or
+			// drained and deleted) has no deferred rows.
+			deferred := natsDeferredDurable(t.IngestConsumer, sh)
+			switch dc, err := s.Consumer(ctx, deferred); {
+			case err == nil:
 				rows += dc.CachedInfo().NumPending + uint64(max(0, dc.CachedInfo().NumAckPending))
+			case errors.Is(err, jetstream.ErrConsumerNotFound), errors.Is(err, jetstream.ErrNotPullConsumer):
+			default:
+				return nil, fmt.Errorf("consumer %s/%s: %w", name, deferred, err)
 			}
 			out = append(out, natsUnit{stream: name, durable: durable, rows: rows})
 		}

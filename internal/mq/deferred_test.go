@@ -27,10 +27,14 @@ func TestWaitingRows_MayWait(t *testing.T) {
 	}
 
 	var none waitingRows
-	assert.True(t, none.mayWait(now, "u", read), "no limit: every row may wait")
+	assert.True(t, none.mayWait(now, "u", read), "a unit that defers nothing: every row may wait")
 	assert.Empty(t, reads, "and nothing is read")
+	// A limit of 0, half of a max_ack_pending of 1: no row may wait.
+	one := waitingRows{on: true}
+	assert.False(t, one.mayWait(now, "u", read))
+	require.True(t, readStarted())
 
-	w := waitingRows{limit: 2}
+	w := waitingRows{on: true, limit: 2}
 	assert.True(t, w.mayWait(now, "u", read))
 	require.True(t, readStarted(), "the first row handed back starts a read")
 	assert.True(t, w.mayWait(now, "u", read))

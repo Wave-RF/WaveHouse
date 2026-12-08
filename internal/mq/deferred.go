@@ -42,8 +42,15 @@
 // A row is stored again before it is acked, so it needs room: a table at its
 // max_msgs_per_subject of deferred rows, or a full partition, takes none, and
 // the row is handed back with its delay as before. So is every row of a unit
-// left over from a larger topology whose deferred durable is gone; a
-// configured unit's must exist (deferredPart).
+// left over from a larger topology whose deferred durable is gone, which can
+// therefore still stall on one tenant while it drains; a configured unit's
+// must exist (deferredPart).
+//
+// The server pins each durable to a puller on its own, so two processes whose
+// views of the members differ (for up to a lease, internal/ingest/claims.go)
+// may be given one of a unit's two durables each. A table's rows are then
+// batched by two processes until the views agree: more, smaller inserts, and
+// no row lost or written twice by it.
 
 package mq
 
@@ -81,8 +88,9 @@ const (
 	waitingReadTimeout = 5 * time.Second
 	// deferredMaxDelay is the longest a deferred row handed back again waits
 	// for its next delivery: the delay asked for, doubled for each delivery
-	// the row has had from the deferred durable, up to this. It is also the
-	// longest such a row can wait after its ClickHouse is back.
+	// the row has had from the deferred durable, up to this; a longer delay
+	// asked for is kept as it is. So it is also the longest such a row can
+	// wait after its ClickHouse is back, unless the worker asks for longer.
 	deferredMaxDelay = 5 * time.Minute
 	// natsHeaderPrefix leads the headers the server and its client set on a
 	// message: none is carried onto the row stored again.
@@ -122,7 +130,10 @@ func UseDeferredMeter(m metric.Meter) (restore func(), err error) {
 // settled since the read is still in it, until the next read.
 type waitingRows struct {
 	// limit is how many unacked rows the unit may have before a row handed
-	// back with a delay is deferred instead, 0 for no limit.
+	// back with a delay is deferred instead, while on is set: a unit that
+	// defers nothing has no limit, whereas a limit of 0, half of a
+	// max_ack_pending of 1, defers every row.
+	on    bool
 	limit int
 
 	mu sync.Mutex
@@ -142,7 +153,7 @@ type waitingRows struct {
 func (w *waitingRows) mayWait(now time.Time, unit string, read func()) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.limit <= 0 {
+	if !w.on {
 		return true
 	}
 	if !w.reading && now.Sub(w.readAt) >= waitingReadEvery {
@@ -218,13 +229,17 @@ func (c *externalConsumer) handBack(part *consumerPart, m jetstream.Msg, nakDela
 		if d <= 0 || part.waiting.mayWait(time.Now(), unit, func() { c.readWaiting(part) }) {
 			return nakDelay(d)
 		}
-		c.e.deferRow(m, func(err error) {
+		c.e.deferRow(m, func(stored bool, err error) {
 			part.waiting.deferResult(unit, err)
 			if err != nil {
 				_ = nakDelay(d)
 				return
 			}
-			(*deferredRows.Load()).Add(c.ctx, 1, metric.WithAttributes(attribute.String("shard", unit)))
+			// Not a row deferred already, whose ack was lost: its copy was
+			// counted when it was stored.
+			if stored {
+				(*deferredRows.Load()).Add(c.ctx, 1, metric.WithAttributes(attribute.String("shard", unit)))
+			}
 			_ = ack()
 		})
 		return nil
@@ -257,17 +272,18 @@ func deferredDelay(d time.Duration, deliveries uint64) time.Duration {
 
 // deferRow stores m again in its stream, under its shard's deferred subject,
 // and calls done with what came of it, on another goroutine unless it failed
-// at once. The copy carries m's own headers (its trace, among them) and when
+// at once: stored is false when the stream already held this row's copy and
+// dropped this one as a duplicate. The copy carries m's own headers (its trace, among them) and when
 // its partition first accepted it, and none of the server's.
-func (e *ExternalNATS) deferRow(m jetstream.Msg, done func(error)) {
+func (e *ExternalNATS) deferRow(m jetstream.Msg, done func(stored bool, err error)) {
 	meta, err := m.Metadata()
 	if err != nil {
-		done(err)
+		done(false, err)
 		return
 	}
 	subj, ok := natsDeferredSubject(e.topo.Prefix, m.Subject())
 	if !ok {
-		done(errNotAShardSubject)
+		done(false, errNotAShardSubject)
 		return
 	}
 	out := nats.NewMsg(subj)
@@ -289,14 +305,14 @@ func (e *ExternalNATS) deferRow(m jetstream.Msg, done func(error)) {
 		jetstream.WithStallWait(e.topo.PublishTimeout),
 	)
 	if err != nil {
-		done(err)
+		done(false, err)
 		return
 	}
 	go func() {
 		defer observability.Crash("mq_consumer", slog.String("stream", meta.Stream))
 		select {
-		case <-ack.Ok():
-			done(nil)
+		case stored := <-ack.Ok():
+			done(stored == nil || !stored.Duplicate, nil)
 		case err := <-ack.Err():
 			// No answer within the publish timeout among them (deferJS).
 			// Stored or not, the row is handed back, since no answer is no
@@ -304,7 +320,7 @@ func (e *ExternalNATS) deferRow(m jetstream.Msg, done func(error)) {
 			// twice and may be written twice: only a next delivery that is
 			// deferred too, within the stream's duplicate window, is dropped
 			// under the same id.
-			done(err)
+			done(false, err)
 		}
 	}()
 }

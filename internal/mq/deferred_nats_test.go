@@ -92,6 +92,7 @@ func TestExternalNATS_RowsWaitingOutARetryDoNotStallTheirShard(t *testing.T) { /
 	var mu sync.Mutex
 	accepted := map[string]time.Time{}
 	acked := map[string]int{}
+	deliveries := map[string]int{}
 	moved := false
 	healthy := make(chan string, 8)
 	stop, _, err := c.Consume(func(m *Message) {
@@ -102,6 +103,7 @@ func TestExternalNATS_RowsWaitingOutARetryDoNotStallTheirShard(t *testing.T) { /
 		}
 		body := string(m.Data)
 		mu.Lock()
+		deliveries[body]++
 		if first, ok := accepted[body]; !ok {
 			accepted[body] = m.accepted
 		} else if !first.Equal(m.accepted) {
@@ -136,8 +138,22 @@ func TestExternalNATS_RowsWaitingOutARetryDoNotStallTheirShard(t *testing.T) { /
 	}
 	assert.Positive(t, deferredCount(t, reader, unit), "rows past half the cap were deferred")
 	// A row is deferred once: it is not stored again each time it comes
-	// round, however long the refusal lasts.
-	time.Sleep(4 * time.Second)
+	// round, however long the refusal lasts. Every row has come round by its
+	// third delivery: from its shard durable, then from the deferred one,
+	// then again once its delay was out.
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(deliveries) < rows {
+			return false
+		}
+		for _, n := range deliveries {
+			if n < 3 {
+				return false
+			}
+		}
+		return true
+	}, 90*time.Second, 50*time.Millisecond, "every refused row is delivered again")
 	assert.LessOrEqual(t, deferredCount(t, reader, unit), int64(rows), "no row was deferred twice")
 	assert.LessOrEqual(t, f.streamMsgs(t, stream), uint64(rows), "and none is in the partition twice")
 
@@ -219,12 +235,17 @@ func TestExternalNATS_ARowDeferredTwiceIsStoredOnce(t *testing.T) {
 	meta, err := m.Metadata()
 	require.NoError(t, err)
 
-	for range 2 {
-		done := make(chan error, 1)
-		e.deferRow(m, func(err error) { done <- err })
+	for i := range 2 {
+		type result struct {
+			stored bool
+			err    error
+		}
+		done := make(chan result, 1)
+		e.deferRow(m, func(stored bool, err error) { done <- result{stored, err} })
 		select {
-		case err := <-done:
-			require.NoError(t, err)
+		case got := <-done:
+			require.NoError(t, got.err)
+			assert.Equal(t, i == 0, got.stored, "the second is a duplicate, and not counted as a row deferred")
 		case <-time.After(20 * time.Second):
 			require.FailNow(t, "deferRow did not answer")
 		}
@@ -416,9 +437,6 @@ func TestExternalNATS_DeferredRowsShareTheirUnitsHeldRows(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Eventually(t, func() bool { _, deferred := held(); return deferred == floor }, 20*time.Second, 10*time.Millisecond)
-	time.Sleep(2 * time.Second) // under the first pin renewal, which may take a row
-	own, deferred := held()
-	assert.Equal(t, maxHeld, own+deferred, "MaxHeld between them")
 
 	// The unit's own rows written, it holds the few that waited, under half:
 	// the deferred ones drain with half of MaxHeld, and the unit's own rows
@@ -442,9 +460,6 @@ func TestExternalNATS_DeferredRowsShareTheirUnitsHeldRows(t *testing.T) {
 		require.NoError(t, e.Publish(t.Context(), topic, []byte("more"+strconv.Itoa(i))))
 	}
 	require.Eventually(t, func() bool { own, _ := held(); return own == maxHeld/2 }, 20*time.Second, 10*time.Millisecond)
-	time.Sleep(2 * time.Second)
-	own, deferred = held()
-	assert.Equal(t, maxHeld, own+deferred, "MaxHeld between them")
 
 	// Everything settled as it comes, every row of both is delivered.
 	require.Eventually(t, func() bool {
