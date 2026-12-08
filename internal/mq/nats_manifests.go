@@ -484,10 +484,14 @@ func natsPermissions(t NATSTopology, domain string) natsPermissionSet {
 	for s := range t.Shards {
 		durables = append(durables, natsDeferredDurable(t.IngestConsumer, s))
 	}
-	for _, verb := range []string{"MSG.NEXT", "UNPIN", "RESET"} {
+	for _, verb := range []string{"MSG.NEXT", "UNPIN"} {
 		for _, d := range durables {
 			allow = append(allow, api("CONSUMER."+verb+".*."+d)...)
 		}
+	}
+	// A deferred durable is never reset (ResetOrphaned), so the user may not.
+	for s := range t.Shards {
+		allow = append(allow, api("CONSUMER.RESET.*."+natsShardDurable(t.IngestConsumer, s))...)
 	}
 	// An ack goes to the reply subject the server delivered the row with:
 	// $JS.ACK.<stream>.<consumer>.… (v1, the server's default), or

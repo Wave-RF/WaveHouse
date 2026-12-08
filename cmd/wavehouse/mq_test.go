@@ -80,6 +80,11 @@ func TestRunMQPermissions(t *testing.T) {
 		assert.Contains(t, out.String(), want)
 	}
 	assert.NotContains(t, out.String(), "wh-ingest-3")
+	// Each shard's deferred durable is pulled and unpinned, and never reset.
+	assert.Contains(t, out.String(), "$JS.API.CONSUMER.MSG.NEXT.*.wh-ingest-deferred-2")
+	assert.Contains(t, out.String(), "$JS.API.CONSUMER.UNPIN.*.wh-ingest-deferred-0")
+	assert.Contains(t, out.String(), "$JS.ACK.*.wh-ingest-deferred-1.>")
+	assert.NotContains(t, out.String(), "CONSUMER.RESET.*.wh-ingest-deferred")
 	out.Reset()
 	errOut.Reset()
 	assert.Equal(t, 2, runMQ([]string{"permissions", "--shards", "0"}, &out, &errOut))
