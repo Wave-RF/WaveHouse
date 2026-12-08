@@ -230,8 +230,7 @@ func TestShardClaims_BlockedOwnerKeepsItsShard(t *testing.T) {
 	}
 	pin, delivered, ackPending := unitState(t, srv, unit)
 	require.NotEmpty(t, pin)
-	// An eighth of the share is kept for the unit's deferred rows.
-	require.GreaterOrEqual(t, ackPending, share-share/8, "the unit's share of its own rows is full")
+	require.GreaterOrEqual(t, ackPending, share, "the unit's share is full")
 
 	other := shardBroker(t, srv.URL())
 	blocked := time.Now()
@@ -270,14 +269,11 @@ func TestShardClaims_StuckShardDoesNotStallTheOthers(t *testing.T) {
 	t.Parallel()
 	const (
 		share = 8
-		// more rows take more/own batch windows, rounded up: the healthy unit
-		// holds at most own rows, too few to fill a batch, so each batch is
-		// written as its window (the worker's 5s) closes.
+		// more rows take more/share batch windows: the healthy unit holds at
+		// most share rows, too few to fill a batch, so each batch is written
+		// as its window (the worker's 5s) closes.
 		more   = 3 * share
 		window = 5 * time.Second
-		// own is what a unit holds of its own rows: an eighth of its share
-		// is kept for its deferred rows.
-		own = share - share/8
 	)
 	srv := natstest.Start(t)
 	pub := shardBroker(t, srv.URL())
@@ -311,7 +307,7 @@ func TestShardClaims_StuckShardDoesNotStallTheOthers(t *testing.T) {
 		t.Fatal("the stuck table's insert never started")
 	}
 	_, _, held := unitState(t, srv, stuckUnit)
-	require.GreaterOrEqual(t, held, own, "the stuck unit's share of its own rows is full")
+	require.GreaterOrEqual(t, held, share, "the stuck unit's share is full")
 	// Row 0 opened the healthy table's first window when the worker started,
 	// as the stuck table's rows did; the rows start a window of their own
 	// once it has closed.
@@ -326,7 +322,7 @@ func TestShardClaims_StuckShardDoesNotStallTheOthers(t *testing.T) {
 	// between windows.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Len(c, log.table(healthy.Table), more+1, "the healthy table stalled behind the stuck one")
-	}, ((more+own-1)/own+1)*window, 50*time.Millisecond)
+	}, (more/share+1)*window, 50*time.Millisecond)
 	t.Logf("with %s's share full, %s's %d rows were written %s after they were published",
 		stuck.Table, healthy.Table, more, time.Since(began).Round(10*time.Millisecond))
 	assert.True(t, inOrder(log.table(healthy.Table), more+1))

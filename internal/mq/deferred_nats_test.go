@@ -361,23 +361,19 @@ func TestExternalNATS_AReplaySendsARowDeferredAheadOfIt(t *testing.T) {
 }
 
 // A unit's MaxHeld is split between its rows and its deferred rows, so the
-// process holds no more of the two together than MaxHeld, and a backlog of
-// one does not keep the other from being delivered.
+// process holds no more of the two together than MaxHeld. A unit with no
+// deferred rows keeps nearly all of it for its own; while deferred rows
+// drain, each has half.
 func TestExternalNATS_DeferredRowsShareTheirUnitsHeldRows(t *testing.T) {
 	t.Parallel()
-	const rows, maxHeld = 24, 16
+	const rows, maxHeld = 200, 128
 	topic := Topic{Tenant: "acme", Table: "events"}
-	f, stream, durable, _ := deferFixture(t, topic, 64, nil)
+	f, stream, durable, _ := deferFixture(t, topic, 1000, nil)
 	e := f.broker(t, nil)
 	subj, _, err := natsIngestSubject(DefaultNATSSubjectPrefix, 4, 8, topic)
 	require.NoError(t, err)
 	deferredSubj, ok := natsDeferredSubject(DefaultNATSSubjectPrefix, subj)
 	require.True(t, ok)
-	for i := range rows {
-		require.NoError(t, e.Publish(t.Context(), topic, []byte(strconv.Itoa(i))))
-		_, err := f.admin.Publish(t.Context(), deferredSubj, []byte("d"+strconv.Itoa(i)))
-		require.NoError(t, err)
-	}
 	c, err := e.CreateConsumer(t.Context(), ConsumerConfig{
 		Durable: workerDurable, Units: []string{stream + "/" + durable}, MaxHeld: func() int { return maxHeld },
 	})
@@ -396,29 +392,68 @@ func TestExternalNATS_DeferredRowsShareTheirUnitsHeldRows(t *testing.T) {
 		}
 		return own, deferred
 	}
+	seen := map[string]bool{}
 	stop, _, err := c.Consume(func(m *Message) {
 		mu.Lock()
 		msgs = append(msgs, m)
+		seen[string(m.Data)] = true
 		mu.Unlock()
-	}, 64)
+	}, 256)
 	require.NoError(t, err)
 	t.Cleanup(stop)
-	require.Eventually(t, func() bool { own, deferred := held(); return own+deferred == maxHeld }, 20*time.Second, 10*time.Millisecond)
+
+	// Nothing deferred: the unit's own rows have all but the floor. A few
+	// more of them wait than it may hold.
+	floor := maxHeld / deferredHeldFloor
+	const waiting = 20
+	for i := range maxHeld - floor + waiting {
+		require.NoError(t, e.Publish(t.Context(), topic, []byte(strconv.Itoa(i))))
+	}
+	require.Eventually(t, func() bool { own, _ := held(); return own == maxHeld-floor }, 20*time.Second, 10*time.Millisecond)
+	// Deferred rows behind a unit holding more than half: read at the floor.
+	for i := range rows {
+		_, err := f.admin.Publish(t.Context(), deferredSubj, []byte("d"+strconv.Itoa(i)))
+		require.NoError(t, err)
+	}
+	require.Eventually(t, func() bool { _, deferred := held(); return deferred == floor }, 20*time.Second, 10*time.Millisecond)
 	time.Sleep(2 * time.Second) // under the first pin renewal, which may take a row
 	own, deferred := held()
-	assert.Equal(t, maxHeld-maxHeld/deferredHeldShare, own, "the unit's own rows")
-	assert.Equal(t, maxHeld/deferredHeldShare, deferred, "and its deferred ones, MaxHeld between them")
+	assert.Equal(t, maxHeld, own+deferred, "MaxHeld between them")
 
-	// Settling them makes room for the rest, from both.
-	seen := map[string]bool{}
+	// The unit's own rows written, it holds the few that waited, under half:
+	// the deferred ones drain with half of MaxHeld, and the unit's own rows
+	// that come meanwhile are held in the other half.
+	settle := func(keep func(*Message) bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		kept := msgs[:0]
+		for _, m := range msgs {
+			if keep(m) {
+				kept = append(kept, m)
+			} else {
+				_ = m.Ack()
+			}
+		}
+		msgs = kept
+	}
+	settle(func(m *Message) bool { return strings.HasPrefix(string(m.Data), "d") })
+	require.Eventually(t, func() bool { _, deferred := held(); return deferred == maxHeld/2 }, 20*time.Second, 10*time.Millisecond, "a drain has half")
+	for i := range rows {
+		require.NoError(t, e.Publish(t.Context(), topic, []byte("more"+strconv.Itoa(i))))
+	}
+	require.Eventually(t, func() bool { own, _ := held(); return own == maxHeld/2 }, 20*time.Second, 10*time.Millisecond)
+	time.Sleep(2 * time.Second)
+	own, deferred = held()
+	assert.Equal(t, maxHeld, own+deferred, "MaxHeld between them")
+
+	// Everything settled as it comes, every row of both is delivered.
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, m := range msgs {
-			seen[string(m.Data)] = true
 			_ = m.Ack()
 		}
 		msgs = msgs[:0]
-		return len(seen) == 2*rows
-	}, 30*time.Second, 20*time.Millisecond, "every row of the unit and every deferred one is delivered")
+		return len(seen) == maxHeld-floor+waiting+2*rows
+	}, 60*time.Second, 20*time.Millisecond, "the rest of the unit's rows and of its deferred ones are delivered")
 }

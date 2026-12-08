@@ -106,6 +106,8 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 		if deferred != nil {
 			part.defers = true
 			part.sibling, deferred.sibling = deferred, part
+			part.split = &unitSplit{}
+			deferred.split = part.split
 			c.parts = append(c.parts, deferred)
 		}
 	}
@@ -180,8 +182,12 @@ type consumerPart struct {
 	// delay may be deferred (deferred.go).
 	deferred, defers bool
 	// sibling is the other part of a unit that has two: the unit's MaxHeld
-	// is split between them (heldCap).
-	sibling *consumerPart
+	// is split between them (heldCap), by whether the deferred rows are
+	// draining, which the two share in split. fetchedNone is whether the
+	// part's last fetch brought no row (its puller's only).
+	sibling     *consumerPart
+	split       *unitSplit
+	fetchedNone bool
 	// waiting is how near the unit's unacked rows are to its cap, for the
 	// rows handed back with a delay.
 	waiting waitingRows
@@ -240,6 +246,9 @@ func (p *consumerPart) halted() bool {
 
 // room is how many rows the unit may fetch now.
 func (p *consumerPart) room() int {
+	if p.sibling != nil && p.maxHeld != nil {
+		p.setDraining()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	n := p.share - len(p.queue)
@@ -249,24 +258,70 @@ func (p *consumerPart) room() int {
 	return n
 }
 
-// deferredHeldShare is the part of a unit's MaxHeld kept for its deferred
-// rows: one in deferredHeldShare.
-const deferredHeldShare = 8
+// deferredHeldFloor is the part of a unit's MaxHeld its deferred part may
+// always hold: one in deferredHeldFloor.
+const deferredHeldFloor = 64
 
 // heldCap is the most rows the part may hold: the unit's MaxHeld, split in
 // two for a unit with a deferred part, so that the two together hold no more
-// than a unit of one part would, and neither waits on the other. The
-// deferred part's share is at least one row, which for a MaxHeld under
-// deferredHeldShare is one past it.
+// than a unit of one part would, and neither waits on the other. Outside a
+// drain the deferred part has a sixty-fourth of it and the unit's own part
+// the rest, so a unit with nothing deferred gives up next to nothing; while
+// the deferred rows drain (setDraining) each has half, so a backlog deferred
+// in an outage is written at half the unit's pace and not a sixty-fourth. The deferred part's
+// share is at least one row, which for a MaxHeld under deferredHeldFloor is
+// one past it.
 func (p *consumerPart) heldCap() int {
 	m := p.maxHeld()
 	if p.sibling == nil {
 		return m
 	}
-	if p.deferred {
-		return max(1, m/deferredHeldShare)
+	floor, half := m/deferredHeldFloor, m/2
+	draining := p.split.draining.Load() && half > floor
+	switch {
+	case p.deferred && draining:
+		return half
+	case p.deferred:
+		return max(1, floor)
+	case draining:
+		return m - half
 	}
-	return m - m/deferredHeldShare
+	return m - floor
+}
+
+// setDraining moves the unit into or out of a drain of its deferred rows,
+// for heldCap. Each part's puller calls it between its own fetches, and each
+// makes only the change that shrinks its own cap, so no fetch is in flight
+// under a cap larger than the one it ends with:
+//
+//   - The deferred part asks for a drain when it holds all its floor allows,
+//     which is rows being written again and not handed straight back.
+//   - The unit's own part starts the drain, at its next fetch, if it holds no
+//     more than the half it is left with. While the unit's own rows take more
+//     than half its MaxHeld, the deferred ones are read at the floor.
+//   - The deferred part ends it once a fetch of the deferred durable brings
+//     nothing and it holds none.
+func (p *consumerPart) setDraining() {
+	m := p.maxHeld()
+	p.mu.Lock()
+	held := p.held
+	p.mu.Unlock()
+	switch draining := p.split.draining.Load(); {
+	case p.deferred && !draining:
+		p.split.wanted.Store(held >= max(1, m/deferredHeldFloor))
+	case p.deferred && held == 0 && p.fetchedNone:
+		p.split.wanted.Store(false)
+		p.split.draining.Store(false)
+		signal(p.sibling.wake) // its room is back
+	case !p.deferred && !draining && p.split.wanted.Load() && held <= m-m/2:
+		p.split.draining.Store(true)
+		signal(p.sibling.wake)
+	}
+}
+
+// unitSplit is how a unit of two parts splits its MaxHeld (setDraining).
+type unitSplit struct {
+	wanted, draining atomic.Bool
 }
 
 // mayOvershoot reports whether a unit at its cap may renew its pin by taking
@@ -455,9 +510,12 @@ func (c *externalConsumer) pull(part *consumerPart) bool {
 		part.lastPull = time.Now()
 		batch, err := part.h.Fetch(n, jetstream.FetchMaxWait(fetchExpiry), jetstream.FetchPriorityGroup(natsPriorityGroup))
 		if err == nil {
+			got := 0
 			for m := range batch.Messages() {
 				part.enqueue(m)
+				got++
 			}
+			part.fetchedNone = got == 0
 			err = batch.Error()
 		}
 		switch {

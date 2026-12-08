@@ -298,7 +298,7 @@ flowchart TD
     end
     API["API processes"] -->|"publish: jump hash of tenant.table → (partition, shard)"| P0
     API --> P1
-    P0 -->|"one pinned-client durable per shard"| W["ingest workers (one per shard at a time)"]
+    P0 -->|"two pinned-client durables per shard (own + deferred)"| W["ingest workers (one per shard at a time)"]
     P1 --> W
     P0 -. "republish to the live subject" .-> Hub["each API process's SSE hub"]
     P1 -. republish .-> Hub
