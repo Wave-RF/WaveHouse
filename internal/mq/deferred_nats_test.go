@@ -139,8 +139,9 @@ func TestExternalNATS_RowsWaitingOutARetryDoNotStallTheirShard(t *testing.T) { /
 	assert.Positive(t, deferredCount(t, reader, unit), "rows past half the cap were deferred")
 	// A row is deferred once: it is not stored again each time it comes
 	// round, however long the refusal lasts. Every row has come round by its
-	// third delivery: from its shard durable, then from the deferred one,
-	// then again once its delay was out.
+	// third delivery: a deferred one from its shard durable, then from the
+	// deferred one, then again once its delay was out; one of the few kept
+	// under the limit, from its shard durable each time.
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -381,10 +382,10 @@ func TestExternalNATS_AReplaySendsARowDeferredAheadOfIt(t *testing.T) {
 	assert.Equal(t, []string{"a", "b", "c"}, all)
 }
 
-// A unit's MaxHeld is split between its rows and its deferred rows, so the
-// process holds no more of the two together than MaxHeld. A unit with no
-// deferred rows keeps nearly all of it for its own; while deferred rows
-// drain, each has half.
+// A unit's MaxHeld is split between its rows and its deferred rows. A unit
+// with no deferred rows keeps nearly all of it for its own; while deferred
+// rows drain, each has half. TestConsumerPart_SplitsItsUnitsHeldRows has the
+// arithmetic; this is the two durables following it.
 func TestExternalNATS_DeferredRowsShareTheirUnitsHeldRows(t *testing.T) {
 	t.Parallel()
 	const rows, maxHeld = 200, 128

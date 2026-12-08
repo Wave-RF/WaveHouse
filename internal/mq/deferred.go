@@ -235,8 +235,9 @@ func (c *externalConsumer) handBack(part *consumerPart, m jetstream.Msg, nakDela
 				_ = nakDelay(d)
 				return
 			}
-			// Not a row deferred already, whose ack was lost: its copy was
-			// counted when it was stored.
+			// Counted once the stream says it stored the copy: not a row
+			// deferred already, whose ack was lost and whose copy the stream
+			// still knows.
 			if stored {
 				(*deferredRows.Load()).Add(c.ctx, 1, metric.WithAttributes(attribute.String("shard", unit)))
 			}

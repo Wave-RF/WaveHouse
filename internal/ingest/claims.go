@@ -25,7 +25,11 @@ import (
 // one partition — is consumed by one ingest process, so every table, which
 // lives in one unit, has one process batching its inserts. The broker makes
 // that exclusive (one pinned puller receives at a time); the claims make it
-// balanced.
+// balanced. A broker may deliver a unit through more than one pinned
+// consumer, as the external NATS one does for the rows it deferred
+// (internal/mq/deferred.go): while two processes' views differ (below), each
+// may then be given part of a unit, and a table has two processes batching
+// its inserts until they agree.
 //
 // Membership. Each process holds one lease, "ingest.m<j>" for the lowest free
 // j below the number of configured units (at most maxMembers), and every tick
