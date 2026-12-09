@@ -86,9 +86,6 @@ const (
 	// read.
 	waitingReadEvery   = time.Second
 	waitingReadTimeout = 5 * time.Second
-	// waitingQuiet is how long a unit may hand no row back before the count
-	// it last read is taken to say nothing of it any more.
-	waitingQuiet = 5 * time.Second
 	// deferredMaxDelay is the longest a deferred row handed back again waits
 	// for its next delivery: the delay asked for, doubled for each delivery
 	// the row has had from the deferred durable, up to this; a longer delay
@@ -141,9 +138,9 @@ type waitingRows struct {
 
 	mu sync.Mutex
 	// pending is the server's count at readAt; since the rows handed back
-	// with a delay after it; asked when a row was last handed back.
+	// with a delay after it.
 	pending, since int
-	readAt, asked  time.Time
+	readAt         time.Time
 	reading        bool
 	// over is whether the last answer was that the unit is at its limit, and
 	// failing whether the last row could not be deferred: each logs once.
@@ -154,18 +151,17 @@ type waitingRows struct {
 // cap, its unacked rows being under the limit, and counts it if so. read is
 // started, on a goroutine of its own, when the server's count is older than
 // waitingReadEvery. The count is refreshed only while rows are handed back,
-// so after waitingQuiet with none it says nothing of the unit now, and is
-// dropped: the rows handed back until the read answers are counted from 0.
+// and the last one stands until the read answers, however old it is: rows
+// handed back before, waiting out a long delay, are still in the unit's
+// unacked rows though nothing was handed back since. So the first rows
+// handed back after a quiet spell can be deferred on a count the unit is no
+// longer at, which costs them the move and nothing else.
 func (w *waitingRows) mayWait(now time.Time, unit string, read func()) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.on {
 		return true
 	}
-	if !w.asked.IsZero() && now.Sub(w.asked) >= waitingQuiet {
-		w.pending, w.since = 0, 0
-	}
-	w.asked = now
 	if !w.reading && now.Sub(w.readAt) >= waitingReadEvery {
 		w.reading = true
 		go func() {

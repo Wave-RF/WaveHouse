@@ -60,16 +60,15 @@ func TestWaitingRows_MayWait(t *testing.T) {
 	assert.False(t, w.mayWait(now.Add(3*waitingReadEvery), "u", read))
 	require.True(t, readStarted(), "a failed read is tried again after waitingReadEvery")
 
-	// A count from before a quiet spell says nothing of the unit now: the
-	// first row handed back after one is not deferred on it, and a read is
-	// started.
+	// A count from before a quiet spell stands until a read answers: the
+	// rows handed back then may still be waiting out their delay, so no new
+	// allowance is given on the strength of the silence.
 	w.read(now.Add(3*waitingReadEvery), "u", 2, nil)
-	assert.False(t, w.mayWait(now.Add(3*waitingReadEvery), "u", read), "at the limit, while rows are handed back")
-	later := now.Add(3*waitingReadEvery + waitingQuiet)
-	assert.True(t, w.mayWait(later, "u", read), "the old count is dropped")
-	require.True(t, readStarted())
-	assert.True(t, w.mayWait(later, "u", read))
-	assert.False(t, w.mayWait(later, "u", read), "the rows handed back since are counted from 0")
+	later := now.Add(3*waitingReadEvery + time.Hour)
+	assert.False(t, w.mayWait(later, "u", read), "the old count stands")
+	require.True(t, readStarted(), "and is read again")
+	w.read(later, "u", 0, nil)
+	assert.True(t, w.mayWait(later, "u", read), "the fresh one says the unit has room")
 }
 
 // A deferred row handed back again waits the delay asked for, doubled for
