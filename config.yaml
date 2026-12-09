@@ -81,9 +81,10 @@ mq:
   # boot over a flat settings directory and leaves that tenant with no
   # limits over a nested one.
   # max_ack_pending caps the rows delivered and unacked per tenant queue
-  # (per shard under nats, where the durables must agree: wavehouse mq
-  # manifests --ack-wait --max-ack-pending), and with it the worker's
-  # memory; prefetch is what the consumer fetches ahead, at most max_ack_pending.
+  # (under nats it is the rows an ingest process holds, shared out over its
+  # shards; the durables have no cap, and agree on ack_wait: wavehouse mq
+  # manifests --ack-wait), and with it the worker's memory; prefetch is what
+  # the consumer fetches ahead, at most max_ack_pending.
   ack_wait: 60s
   max_ack_pending: 100000
   prefetch: 500

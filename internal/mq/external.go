@@ -853,12 +853,11 @@ func (e *ExternalNATS) UnitStates(ctx context.Context) ([]UnitState, error) {
 		}
 		info := c.CachedInfo()
 		states = append(states, UnitState{
-			Unit:          u.id(),
-			Pending:       int(min(info.NumPending, uint64(math.MaxInt))), //nolint:gosec // G115: clamped
-			AckPending:    info.NumAckPending,
-			MaxAckPending: info.Config.MaxAckPending,
-			Redelivered:   info.NumRedelivered,
-			Held:          pinnedClient(info) != "" || e.recentlyActive(info),
+			Unit:        u.id(),
+			Pending:     int(min(info.NumPending, uint64(math.MaxInt))), //nolint:gosec // G115: clamped
+			AckPending:  info.NumAckPending,
+			Redelivered: info.NumRedelivered,
+			Held:        pinnedClient(info) != "" || e.recentlyActive(info),
 		})
 	}
 	return states, nil

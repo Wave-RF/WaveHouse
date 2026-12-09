@@ -301,10 +301,10 @@ type Sharded interface {
 type UnitState struct {
 	Unit string
 	// Pending is the rows stored and not yet delivered; AckPending the rows
-	// delivered and awaiting a settlement, which the broker caps at
-	// MaxAckPending, delivering nothing more from the unit while it is
-	// reached; Redelivered the rows among them delivered more than once.
-	Pending, AckPending, MaxAckPending, Redelivered int
+	// delivered and not yet acked, the ones handed back and waiting to be
+	// delivered again among them; Redelivered the rows among them delivered
+	// more than once.
+	Pending, AckPending, Redelivered int
 	// Held reports a consumer holding the unit, or one that received from
 	// it or settled a message of it recently enough to be judged live.
 	Held bool

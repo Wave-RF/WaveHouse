@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -50,8 +51,8 @@ const (
 )
 
 // CreateConsumer finds the operator's shard durables — it never creates one
-// — and checks each against cfg: its ack_wait must cover cfg.AckWait and its
-// max_ack_pending must be set, else ErrConsumerMismatch. cfg.Units picks the
+// — and checks each against cfg: its ack_wait must cover cfg.AckWait and a
+// configured unit's must have no max_ack_pending, else ErrConsumerMismatch. cfg.Units picks the
 // units (nil: every one, the extras still draining included). A durable name
 // that does not map to the operator's, or a configured unit whose durable or
 // stream is gone, is ErrConsumerNotFound; an extra whose durable is gone by
@@ -65,7 +66,7 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 		configured, extra := e.IngestUnits()
 		names = slices.Concat(configured, extra)
 	}
-	c := &externalConsumer{e: e, ctx: ctx, whole: cfg.Units == nil, maxHeld: cfg.MaxHeld, failed: make(chan error, 1)}
+	c := &externalConsumer{e: e, ctx: ctx, whole: cfg.Units == nil, maxHeld: cfg.MaxHeld, failed: make(chan error, 1), spread: rand.Float64}
 	for _, name := range names {
 		u, extra, ok := e.unit(name)
 		if !ok {
@@ -88,8 +89,11 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 		if have.AckWait < cfg.AckWait {
 			return nil, fmt.Errorf("consumer %s: %w: ack_wait %s is shorter than the %s asked for", name, ErrConsumerMismatch, have.AckWait, cfg.AckWait)
 		}
-		if have.MaxAckPending <= 0 {
-			return nil, fmt.Errorf("consumer %s: %w: max_ack_pending must be set", name, ErrConsumerMismatch)
+		// A cap on its unacked rows lets the rows one tenant's ClickHouse
+		// refuses, waiting out their retries, stop the shard's other tables
+		// (#702). An extra keeps what it was created with while it drains.
+		if !extra && have.MaxAckPending != -1 {
+			return nil, fmt.Errorf("consumer %s: %w: max_ack_pending is %d, and must be -1 (no limit)", name, ErrConsumerMismatch, have.MaxAckPending)
 		}
 		if extra {
 			slog.Info("mq: draining a shard durable outside the configured ones", "component", "nats", "unit", name, "pending", h.CachedInfo().NumPending)
@@ -119,6 +123,9 @@ type externalConsumer struct {
 	maxHeld func() int
 	parts   []*consumerPart
 	failed  chan error
+	// spread is the share of itself each redelivery delay is lengthened by,
+	// 0 to 1 (redeliveryDelay); random, and a test's to fix.
+	spread func() float64
 	// reported and stopped keep failed to one error, none after stop.
 	reported, stopped atomic.Bool
 }
@@ -571,7 +578,9 @@ func (c *externalConsumer) end(part *consumerPart, reason error) {
 }
 
 // deliver hands part's fetched rows to handler, in order, each counted
-// against the unit's cap until it settles or its ack_wait passes.
+// against the unit's cap until it settles or its ack_wait passes. A row
+// handed back with a delay waits for its next delivery as redeliveryDelay
+// says.
 func (c *externalConsumer) deliver(part *consumerPart, handler func(*Message)) {
 	for {
 		f, ok := part.next()
@@ -581,6 +590,13 @@ func (c *externalConsumer) deliver(part *consumerPart, handler func(*Message)) {
 		m := f.m
 		msg := c.e.wrapMsg(observability.ExtractHeaders(c.ctx, m.Headers()), m)
 		msg.Timestamp = f.at // when it was fetched, not when its turn came
+		msg.nakDelayFn = func(d time.Duration) error {
+			var deliveries uint64
+			if meta, err := m.Metadata(); err == nil {
+				deliveries = meta.NumDelivered
+			}
+			return m.NakWithDelay(redeliveryDelay(d, deliveries, c.spread()))
+		}
 		letGo := sync.OnceFunc(part.settle)
 		expire := time.AfterFunc(part.ackWait, letGo)
 		msg.OnSettled(func() { expire.Stop(); letGo() })
