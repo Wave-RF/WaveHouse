@@ -27,9 +27,11 @@ import (
 // are accepted into one table. After more than the replay window a replay
 // from before the first row still sends them: they are waiting to be written,
 // whatever their age. Once ClickHouse is back and they are inserted, a replay
-// right after the insert sends them too, although they were accepted longer
-// ago than the window, and they leave the broker only when the window has
-// passed since the insert.
+// right after the last insert still sends what was inserted within the
+// window, although every row was accepted longer ago than that: a row stays
+// replayable for the window from its own insert, and then leaves the broker.
+// The embedded queue hands the rows back together, so there every one is
+// replayed; external NATS brings each back in its own time.
 func TestReplay_RowsWaitingForClickHouse(t *testing.T) {
 	t.Parallel()
 	const window = 4 * time.Second
@@ -121,6 +123,9 @@ func TestReplay_RowsWaitingForClickHouse(t *testing.T) {
 			got, err = replayed()
 			require.NoError(t, err)
 			assert.NotEmpty(t, got, "just inserted: replayable for the window from the insert, not from when they were accepted")
+			if name == "embedded" {
+				assert.Equal(t, []int{0, 1, 2}, got, "inserted together, so every one")
+			}
 
 			// Half a window on, by this process's clock, which need not keep
 			// the broker's time: still replayable.
