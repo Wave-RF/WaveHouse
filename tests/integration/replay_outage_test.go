@@ -34,7 +34,7 @@ import (
 // replayed; external NATS brings each back in its own time.
 func TestReplay_RowsWaitingForClickHouse(t *testing.T) {
 	t.Parallel()
-	const window = 4 * time.Second
+	const window = 6 * time.Second
 	ctx := context.Background()
 	brokers := map[string]func(t *testing.T) mq.Broker{
 		// The window is the tenant's, as its stream.gap_window_minutes is.
@@ -120,6 +120,7 @@ func TestReplay_RowsWaitingForClickHouse(t *testing.T) {
 			// back each in its own time, so they are not all inserted at
 			// once; the one inserted last is replayable for the window from
 			// its insert, though every one was accepted longer ago than that.
+			inserted := time.Now()
 			got, err = replayed()
 			require.NoError(t, err)
 			assert.NotEmpty(t, got, "just inserted: replayable for the window from the insert, not from when they were accepted")
@@ -127,17 +128,15 @@ func TestReplay_RowsWaitingForClickHouse(t *testing.T) {
 				assert.Equal(t, []int{0, 1, 2}, got, "inserted together, so every one")
 			}
 
-			// Half a window on, by this process's clock, which need not keep
-			// the broker's time: still replayable.
-			time.Sleep(window / 2)
-			got, err = replayed()
-			require.NoError(t, err)
-			assert.NotEmpty(t, got, "and not gone before the window has passed since the insert")
-
 			require.Eventually(t, func() bool {
 				got, err := replayed()
 				return err == nil && len(got) == 0
 			}, window+20*time.Second, 100*time.Millisecond, "the rows never left the broker")
+			// The broker ages a row by its own clock and this is timed by
+			// the test's, which on a loaded machine sees the insert late
+			// and need not run at the broker's rate: three quarters of the
+			// window is the least the last row can be seen to have stayed.
+			assert.GreaterOrEqual(t, time.Since(inserted), window*3/4, "and not before the window had passed since the last insert")
 			select {
 			case err := <-failed:
 				t.Fatalf("the worker ended: %v", err)
