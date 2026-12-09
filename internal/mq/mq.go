@@ -340,6 +340,19 @@ type Halter interface {
 	Halt()
 }
 
+// Retrier is implemented by a broker that can deliver a row again ahead of
+// the delay its consumer handed it back with (Message.NakWithDelay), where
+// the broker makes that delay longer than the consumer asked: once whatever
+// refused the row takes rows again, there is nothing left to wait for.
+type Retrier interface {
+	// RetryNow asks for the rows this process handed back with a delay, on
+	// the topics match names, to be delivered again now, and reports how
+	// many. Best effort: a row the broker no longer remembers, or whose
+	// unit this process has given up, waits its delay out. It does not
+	// block on the broker.
+	RetryNow(match func(Topic) bool) int
+}
+
 // ErrUnitHeld is ResetOrphaned's answer while a consumer still holds the
 // unit, or has received from it or settled a message of it too recently to
 // be judged gone.

@@ -164,6 +164,14 @@ type claimingQueue struct {
 	cfg ClaimConfig
 }
 
+// RetryNow implements mq.Retrier where the queue does; 0 where it does not.
+func (q *claimingQueue) RetryNow(match func(mq.Topic) bool) int {
+	if r, ok := q.sq.(mq.Retrier); ok {
+		return r.RetryNow(match)
+	}
+	return 0
+}
+
 // CreateConsumer checks every configured unit's durable now, as a consumer
 // of all of them would, so a missing one still refuses boot; units are bound
 // one by one as they are claimed.

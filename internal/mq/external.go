@@ -101,6 +101,8 @@ type ExternalNATS struct {
 	hist historyWriter
 	// apiPrefix is the JetStream API's subject prefix, the domain's if set.
 	apiPrefix string
+	// waiting is the rows its consumers handed back with a delay (RetryNow).
+	waiting waitingRows
 	// activeWithin overrides each durable's pinned_ttl as the window
 	// recentlyActive reads (tests).
 	activeWithin time.Duration

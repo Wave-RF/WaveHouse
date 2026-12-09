@@ -8,6 +8,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Wave-RF/WaveHouse/internal/chconn"
+	"github.com/Wave-RF/WaveHouse/internal/mq"
+	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
 
 // noJitter makes every spread 0, so a delay is exactly half its step.
@@ -263,4 +265,50 @@ func TestBackoff_ReleaseProbeOnlyTheProbeStillOut(t *testing.T) {
 	b.releaseProbe(second)
 	_, ok = b.allow(now, testCap)
 	assert.True(t, ok, "its holder hands it back, and the next flush takes it")
+}
+
+type fakeRetrier struct {
+	match func(mq.Topic) bool
+	rows  int
+}
+
+func (r *fakeRetrier) RetryNow(match func(mq.Topic) bool) int {
+	r.match = match
+	return r.rows
+}
+
+// A backoff that closes asks the queue for the rows handed back to wait for
+// it: every tenant's on the pool when the pool recovered, the one table's
+// when the table did, and nothing when no backoff was open.
+func TestCloseBackoff_AsksTheQueueForTheRowsThatWaited(t *testing.T) {
+	t.Parallel()
+	shared := chconn.Target{URL: "http://ch-a", Database: "db"}
+	targets := map[tenant.ID]chconn.Target{"acme": shared, "globex": shared, "initech": {URL: "http://ch-b", Database: "db"}}
+	r := &fakeRetrier{rows: 3}
+	now := time.Unix(1000, 0)
+	w := &IngestWorker{retrier: r, now: func() time.Time { return now }, target: func(id tenant.ID) chconn.Target { return targets[id] }}
+
+	pool, table := w.backoffs.forTarget(shared), w.backoffs.forTable(shared, "events")
+	w.closeBackoff(t.Context(), pool, "acme", "events", shared, "ClickHouse")
+	assert.Nil(t, r.match, "nothing was backing off")
+
+	pool.fail(now, time.Second)
+	w.closeBackoff(t.Context(), pool, "acme", "events", shared, "ClickHouse")
+	require.NotNil(t, r.match)
+	assert.True(t, r.match(mq.Topic{Tenant: "acme", Table: "events"}))
+	assert.True(t, r.match(mq.Topic{Tenant: "globex", Table: "orders"}), "another tenant on the same ClickHouse")
+	assert.False(t, r.match(mq.Topic{Tenant: "initech", Table: "events"}), "another ClickHouse")
+
+	r.match = nil
+	table.fail(now, time.Second)
+	w.closeBackoff(t.Context(), table, "acme", "events", shared, "the table")
+	require.NotNil(t, r.match)
+	assert.True(t, r.match(mq.Topic{Tenant: "globex", Table: "events"}), "the table by name, on the pool")
+	assert.False(t, r.match(mq.Topic{Tenant: "acme", Table: "orders"}))
+	assert.False(t, r.match(mq.Topic{Tenant: "initech", Table: "events"}))
+
+	// A queue with no retrier: its rows are back within the backoff.
+	w.retrier = nil
+	pool.fail(now, time.Second)
+	w.closeBackoff(t.Context(), pool, "acme", "events", shared, "ClickHouse")
 }

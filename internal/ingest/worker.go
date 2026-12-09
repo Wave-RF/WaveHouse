@@ -62,6 +62,9 @@ type IngestWorker struct {
 		mq.DeadLetterer
 		mq.Recorder
 	}
+	// retrier, where the queue has one, delivers again the rows handed back
+	// to wait once their ClickHouse or table takes rows again (retryNow).
+	retrier mq.Retrier
 	// failed carries the one error that ends the worker on its own — the
 	// consumer could not start, or delivery ended underneath it. Buffered so
 	// the dispatch loop never blocks on a caller that has already gone.
@@ -279,6 +282,7 @@ func StartIngestWorker(
 		consumer:   consumer,
 		dlqEnabled: dlqEnabled,
 	}
+	worker.retrier, _ = queue.(mq.Retrier)
 
 	zeroWorkerCounters()
 
@@ -989,7 +993,7 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 		if chconn.TableScoped(err) {
 			// The server answered for the table alone: the pool is up.
 			failed, scope = table, "the table"
-			w.closeBackoff(ctx, pool, id, tableName, t.URL, "ClickHouse")
+			w.closeBackoff(ctx, pool, id, tableName, t, "ClickHouse")
 		} else {
 			table.releaseProbe(tableProbe)
 		}
@@ -1005,17 +1009,41 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 		w.retryLater(ctx, tableName, unsettled, wait, class.String())
 		return
 	}
-	w.closeBackoff(ctx, pool, id, tableName, t.URL, "ClickHouse")
-	w.closeBackoff(ctx, table, id, tableName, t.URL, "the table")
+	w.closeBackoff(ctx, pool, id, tableName, t, "ClickHouse")
+	w.closeBackoff(ctx, table, id, tableName, t, "the table")
 }
 
-// closeBackoff closes bo after an answer that was not an outage, logging the
-// recovery when it was open.
-func (w *IngestWorker) closeBackoff(ctx context.Context, bo *backoff, id tenant.ID, tableName, url, scope string) {
-	if recovered, lasted := bo.succeed(w.clock()); recovered {
-		slog.InfoContext(ctx, scope+" is taking inserts again", "tenant", id, "table", tableName,
-			"clickhouse", url, "outage", lasted)
+// closeBackoff closes bo, t's pool's or (scope "the table") tableName's on
+// it, after an answer that was not an outage. When it was open it logs the
+// recovery and asks the queue for the rows that were handed back to wait.
+func (w *IngestWorker) closeBackoff(ctx context.Context, bo *backoff, id tenant.ID, tableName string, t chconn.Target, scope string) {
+	recovered, lasted := bo.succeed(w.clock())
+	if !recovered {
+		return
 	}
+	only := ""
+	if scope == "the table" {
+		only = tableName
+	}
+	rows := w.retryNow(t, only)
+	slog.InfoContext(ctx, scope+" is taking inserts again", "tenant", id, "table", tableName,
+		"clickhouse", t.URL, "outage", lasted, "rows_retried_now", rows)
+}
+
+// retryNow asks the queue, where it can (mq.Retrier), to deliver again now
+// the rows handed back to wait for t's pool — every tenant's on it, or with
+// table only that table's — and reports how many. A queue that keeps to the
+// delay the worker asks for has no need: its rows are back within the
+// backoff that just closed. One that lengthens it (external NATS) would have
+// them wait on after there is nothing to wait for.
+func (w *IngestWorker) retryNow(t chconn.Target, table string) int {
+	if w.retrier == nil {
+		return 0
+	}
+	pool := keyOf(t, "")
+	return w.retrier.RetryNow(func(topic mq.Topic) bool {
+		return (table == "" || topic.Table == table) && keyOf(w.target(topic.Tenant), "") == pool
+	})
 }
 
 // groupByColumns splits a table's batch by column list. Arrival order is

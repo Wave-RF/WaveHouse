@@ -98,7 +98,7 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 		if extra {
 			slog.Info("mq: draining a shard durable outside the configured ones", "component", "nats", "unit", name, "pending", h.CachedInfo().NumPending)
 		}
-		c.parts = append(c.parts, &consumerPart{unit: u, extra: extra, h: h, ackWait: have.AckWait})
+		c.parts = append(c.parts, &consumerPart{unit: u, extra: extra, h: h, ackWait: have.AckWait, waiting: &e.waiting})
 	}
 	return c, nil
 }
@@ -146,6 +146,14 @@ type consumerPart struct {
 	share   int
 	maxHeld func() int
 
+	// waiting is the broker's record of the rows handed back with a delay
+	// (RetryNow), this unit's among them until its renewals end. ackPrefix,
+	// its rows' ack subject up to the delivery, and forgotten are that
+	// record's, under its lock.
+	waiting   *waitingRows
+	ackPrefix string
+	forgotten bool
+
 	mu sync.Mutex
 	// queue is fetched and not yet handed to the handler; held is fetched
 	// and not yet settled, queue included.
@@ -180,8 +188,15 @@ func signal(ch chan struct{}) {
 	}
 }
 
-func (p *consumerPart) halt()        { p.haltOnce.Do(func() { close(p.halting) }) }
-func (p *consumerPart) endRenewals() { p.endOnce.Do(func() { close(p.end) }) }
+func (p *consumerPart) halt() { p.haltOnce.Do(func() { close(p.halting) }) }
+func (p *consumerPart) endRenewals() {
+	p.endOnce.Do(func() {
+		close(p.end)
+		if p.waiting != nil {
+			p.waiting.forget(p, true)
+		}
+	})
+}
 
 func (p *consumerPart) halted() bool {
 	select {
@@ -396,6 +411,9 @@ func (c *externalConsumer) pull(part *consumerPart) bool {
 			// Another puller holds the pin, or the consumer's leader moved:
 			// the next pull tries again, and nothing is lost.
 			noAnswers = 0
+			if errors.Is(err, jetstream.ErrPinIDMismatch) {
+				part.waiting.forget(part, false)
+			}
 			slog.Debug("mq: shard delivery paused", "component", "nats", "unit", part.unit.id(), "reason", err)
 		case errors.Is(err, nats.ErrNoResponders):
 			if noAnswers++; noAnswers >= noAnswersBeforeCheck && c.gone(part) {
@@ -526,6 +544,7 @@ func (c *externalConsumer) renew(part *consumerPart, pin string) bool {
 		if cur := part.pin.Load(); cur != nil && *cur == pin {
 			part.pin.Store(nil)
 		}
+		part.waiting.forget(part, false)
 		slog.Debug("mq: a shard's pin was lost while it fetched nothing", "component", "nats", "unit", part.unit.id())
 	}
 	// 408 (nothing waiting), 409 over max_bytes (a row held back) or a
@@ -590,12 +609,20 @@ func (c *externalConsumer) deliver(part *consumerPart, handler func(*Message)) {
 		m := f.m
 		msg := c.e.wrapMsg(observability.ExtractHeaders(c.ctx, m.Headers()), m)
 		msg.Timestamp = f.at // when it was fetched, not when its turn came
+		var deliveries, seq uint64
+		if meta, err := m.Metadata(); err == nil {
+			deliveries, seq = meta.NumDelivered, meta.Sequence.Stream
+		}
+		if deliveries > 1 {
+			part.waiting.delivered(part, msg.topicKey, seq)
+		}
 		msg.nakDelayFn = func(d time.Duration) error {
-			var deliveries uint64
-			if meta, err := m.Metadata(); err == nil {
-				deliveries = meta.NumDelivered
+			wait := redeliveryDelay(d, deliveries, c.spread())
+			err := m.NakWithDelay(wait)
+			if err == nil && wait > 0 && seq > 0 {
+				part.waiting.handedBack(part, msg.topicKey, seq, m.Reply())
 			}
-			return m.NakWithDelay(redeliveryDelay(d, deliveries, c.spread()))
+			return err
 		}
 		letGo := sync.OnceFunc(part.settle)
 		expire := time.AfterFunc(part.ackWait, letGo)

@@ -154,3 +154,71 @@ func TestExternalNATS_ARowHandedBackAgainWaitsLonger(t *testing.T) {
 		assert.Less(t, gap, want+want/2+time.Second, "delivery %d", i+2)
 	}
 }
+
+// Rows handed back with a delay are delivered again as soon as they are
+// asked for (RetryNow), long before the delay is out: the rows of the topics
+// named, each once, and no other topic's.
+func TestExternalNATS_RetryNowBringsWaitingRowsBack(t *testing.T) {
+	t.Parallel()
+	const rows = 3000 // three chunks of the sender's
+	asked := Topic{Tenant: "acme", Table: "events"}
+	other, stream, durable := sameShard(t, asked)
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	c, err := e.CreateConsumer(t.Context(), ConsumerConfig{Durable: workerDurable, Units: []string{stream + "/" + durable}, MaxHeld: func() int { return 500 }})
+	require.NoError(t, err)
+
+	var mu sync.Mutex
+	refusing := true
+	handedBack, acked := 0, map[string]int{}
+	stop, _, err := c.Consume(func(m *Message) {
+		mu.Lock()
+		defer mu.Unlock()
+		if refusing {
+			assert.NoError(t, m.NakWithDelay(10*time.Minute))
+			handedBack++
+			return
+		}
+		assert.NoError(t, m.Ack())
+		acked[m.Topic().Table+"/"+string(m.Data)]++
+	}, 64)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+
+	for i := range rows {
+		require.NoError(t, e.Publish(t.Context(), asked, []byte(strconv.Itoa(i))))
+	}
+	for i := range 10 {
+		require.NoError(t, e.Publish(t.Context(), other, []byte(strconv.Itoa(i))))
+	}
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return handedBack == rows+10
+	}, 30*time.Second, 20*time.Millisecond)
+
+	mu.Lock()
+	refusing = false
+	mu.Unlock()
+	assert.Zero(t, e.RetryNow(func(tp Topic) bool { return tp.Tenant == "nobody" }))
+	assert.Equal(t, rows, e.RetryNow(func(tp Topic) bool { return tp == asked }))
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(acked) == rows
+	}, 30*time.Second, 20*time.Millisecond, "the rows asked for never came back")
+	assert.Zero(t, e.RetryNow(func(tp Topic) bool { return tp == asked }), "asked for once")
+
+	cons, err := f.admin.Consumer(t.Context(), stream, durable)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		info, err := cons.Info(t.Context())
+		return err == nil && info.NumAckPending == 10
+	}, 10*time.Second, 50*time.Millisecond, "the other topic's rows wait on")
+	mu.Lock()
+	defer mu.Unlock()
+	for row, n := range acked {
+		assert.Equal(t, 1, n, "row %s", row)
+		assert.Equal(t, asked.Table, row[:len(asked.Table)])
+	}
+}
