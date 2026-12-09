@@ -126,8 +126,9 @@ func UseDeferredMeter(m metric.Meter) (restore func(), err error) {
 
 // waitingRows is what a unit knows of the rows counted against its cap: the
 // server's count at the last read, and the rows this process has handed back
-// with a delay since. The sum is never under the truth for long: a row
-// settled since the read is still in it, until the next read.
+// with a delay since that read was started. The sum is never under the truth
+// for long: a row settled since the read is still in it, until the next
+// read, and so may be a row handed back while the read was out.
 type waitingRows struct {
 	// limit is how many unacked rows the unit may have before a row handed
 	// back with a delay is deferred instead, while on is set: a unit that
@@ -138,10 +139,12 @@ type waitingRows struct {
 
 	mu sync.Mutex
 	// pending is the server's count at readAt; since the rows handed back
-	// with a delay after it.
-	pending, since int
-	readAt         time.Time
-	reading        bool
+	// with a delay that it does not cover, and sinceAtRead how many of them
+	// there were when the read in flight was started, which its answer
+	// covers.
+	pending, since, sinceAtRead int
+	readAt                      time.Time
+	reading                     bool
 	// over is whether the last answer was that the unit is at its limit, and
 	// failing whether the last row could not be deferred: each logs once.
 	over, failing bool
@@ -163,7 +166,7 @@ func (w *waitingRows) mayWait(now time.Time, unit string, read func()) bool {
 		return true
 	}
 	if !w.reading && now.Sub(w.readAt) >= waitingReadEvery {
-		w.reading = true
+		w.reading, w.sinceAtRead = true, w.since
 		go func() {
 			defer observability.Crash("mq_consumer", slog.String("unit", unit))
 			read()
@@ -183,6 +186,10 @@ func (w *waitingRows) mayWait(now time.Time, unit string, read func()) bool {
 
 // read takes in the server's count, or leaves the last one standing when
 // err is set: the rows handed back since then keep counting on top of it.
+// The answer covers the rows handed back before the read was started; the
+// ones handed back while it was out may not be in it, and stay counted on top
+// until the next read, which can count a row twice for that long and never
+// misses one.
 func (w *waitingRows) read(now time.Time, unit string, pending int, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -190,8 +197,8 @@ func (w *waitingRows) read(now time.Time, unit string, pending int, err error) {
 	if err != nil {
 		return
 	}
-	w.pending, w.since = pending, 0
-	if w.over && pending < w.limit {
+	w.pending, w.since = pending, w.since-w.sinceAtRead
+	if w.over && w.pending+w.since < w.limit {
 		w.over = false
 		slog.Info("mq: a shard's unacked rows are under half its max_ack_pending again", "component", "nats", "unit", unit, "ack_pending", pending)
 	}

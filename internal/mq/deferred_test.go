@@ -41,30 +41,34 @@ func TestWaitingRows_MayWait(t *testing.T) {
 	assert.False(t, w.mayWait(now, "u", read), "the third is past the limit")
 	assert.Empty(t, reads, "one read at a time")
 
+	// The answer does not cover the rows handed back while the read was
+	// out: they stay counted on top of it.
 	w.read(now, "u", 0, nil)
-	assert.True(t, w.mayWait(now.Add(time.Millisecond), "u", read), "the server counts none: the rows handed back before the read are in its answer")
+	assert.False(t, w.mayWait(now.Add(time.Millisecond), "u", read), "two handed back since the read began, which its answer may not count")
 	assert.Empty(t, reads, "the answer is fresh for waitingReadEvery")
-	assert.True(t, w.mayWait(now.Add(waitingReadEvery), "u", read))
-	require.True(t, readStarted(), "then it is read again")
+	// The next read began after them, so its answer covers them.
 	assert.False(t, w.mayWait(now.Add(waitingReadEvery), "u", read))
-
+	require.True(t, readStarted(), "then it is read again")
 	w.read(now.Add(waitingReadEvery), "u", 2, nil)
-	assert.False(t, w.mayWait(now.Add(waitingReadEvery), "u", read), "the server counts the limit already, rows another process handed back among them")
+	assert.False(t, w.mayWait(now.Add(waitingReadEvery), "u", read), "the server counts the limit, rows another process handed back among them")
+	assert.False(t, w.mayWait(now.Add(2*waitingReadEvery), "u", read))
+	require.True(t, readStarted())
+	w.read(now.Add(2*waitingReadEvery), "u", 0, nil)
+	assert.True(t, w.mayWait(now.Add(2*waitingReadEvery), "u", read), "the server counts none, and none was handed back while it was asked")
 
 	// A read that failed leaves the count standing, and is tried again.
-	w.read(now.Add(waitingReadEvery), "u", 1, nil)
-	assert.True(t, w.mayWait(now.Add(2*waitingReadEvery), "u", read))
+	assert.True(t, w.mayWait(now.Add(3*waitingReadEvery), "u", read))
 	require.True(t, readStarted())
-	w.read(now.Add(2*waitingReadEvery), "u", 0, errors.New("no answer"))
-	assert.False(t, w.mayWait(now.Add(2*waitingReadEvery), "u", read), "one counted and one handed back since: at the limit")
-	assert.False(t, w.mayWait(now.Add(3*waitingReadEvery), "u", read))
+	w.read(now.Add(3*waitingReadEvery), "u", 0, errors.New("no answer"))
+	assert.False(t, w.mayWait(now.Add(3*waitingReadEvery), "u", read), "two handed back since the last answer: at the limit")
+	assert.False(t, w.mayWait(now.Add(4*waitingReadEvery), "u", read))
 	require.True(t, readStarted(), "a failed read is tried again after waitingReadEvery")
 
 	// A count from before a quiet spell stands until a read answers: the
 	// rows handed back then may still be waiting out their delay, so no new
 	// allowance is given on the strength of the silence.
-	w.read(now.Add(3*waitingReadEvery), "u", 2, nil)
-	later := now.Add(3*waitingReadEvery + time.Hour)
+	w.read(now.Add(4*waitingReadEvery), "u", 2, nil)
+	later := now.Add(4*waitingReadEvery + time.Hour)
 	assert.False(t, w.mayWait(later, "u", read), "the old count stands")
 	require.True(t, readStarted(), "and is read again")
 	w.read(later, "u", 0, nil)
