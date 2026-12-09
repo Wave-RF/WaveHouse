@@ -400,6 +400,7 @@ func (c *externalConsumer) pull(part *consumerPart) bool {
 		batch, err := part.h.Fetch(n, jetstream.FetchMaxWait(fetchExpiry), jetstream.FetchPriorityGroup(natsPriorityGroup))
 		if err == nil {
 			for m := range batch.Messages() {
+				c.forgetWaiting(part, m)
 				part.enqueue(m)
 			}
 			err = batch.Error()
@@ -613,9 +614,6 @@ func (c *externalConsumer) deliver(part *consumerPart, handler func(*Message)) {
 		if meta, err := m.Metadata(); err == nil {
 			deliveries, seq = meta.NumDelivered, meta.Sequence.Stream
 		}
-		if deliveries > 1 {
-			part.waiting.delivered(part, msg.topicKey, seq)
-		}
 		msg.nakDelayFn = func(d time.Duration) error {
 			wait := redeliveryDelay(d, deliveries, c.spread())
 			err := m.NakWithDelay(wait)
@@ -629,6 +627,22 @@ func (c *externalConsumer) deliver(part *consumerPart, handler func(*Message)) {
 		msg.OnSettled(func() { expire.Stop(); letGo() })
 		handler(msg)
 	}
+}
+
+// forgetWaiting takes a row part has fetched again off the rows waiting out
+// a delay (RetryNow), as soon as it is fetched and not when its turn with the
+// handler comes: a nak sent for it from then on would have the server
+// deliver it once more while this process holds it.
+func (c *externalConsumer) forgetWaiting(part *consumerPart, m jetstream.Msg) {
+	meta, err := m.Metadata()
+	if err != nil || meta.NumDelivered <= 1 {
+		return
+	}
+	key, ok := natsTopicKey(c.e.topo.Prefix, m.Subject())
+	if !ok {
+		key = m.Subject()
+	}
+	part.waiting.delivered(part, key, meta.Sequence.Stream)
 }
 
 // takeOver resets every unit no one holds that has rows awaiting an ack,

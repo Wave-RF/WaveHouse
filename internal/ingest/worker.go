@@ -990,14 +990,19 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 		}
 		class := chconn.Classify(err)
 		failed, scope := pool, "ClickHouse"
-		if chconn.TableScoped(err) {
-			// The server answered for the table alone: the pool is up.
+		tableScoped := chconn.TableScoped(err)
+		if tableScoped {
 			failed, scope = table, "the table"
-			w.closeBackoff(ctx, pool, id, tableName, t, "ClickHouse")
 		} else {
 			table.releaseProbe(tableProbe)
 		}
 		wait, first, log := failed.fail(w.clock(), lim.RetryBackoffMax)
+		if tableScoped {
+			// The server answered for the table alone: the pool is up. After
+			// the table's own backoff has opened, so that the rows the pool
+			// kept waiting are asked for again without this table's.
+			w.closeBackoff(ctx, pool, id, tableName, t, "ClickHouse")
+		}
 		if log {
 			msg := scope + " cannot take inserts, retrying with backoff; no row goes to the DLQ"
 			if !first {
@@ -1032,7 +1037,9 @@ func (w *IngestWorker) closeBackoff(ctx context.Context, bo *backoff, id tenant.
 
 // retryNow asks the queue, where it can (mq.Retrier), to deliver again now
 // the rows handed back to wait for t's pool — every tenant's on it, or with
-// table only that table's — and reports how many. A queue that keeps to the
+// table only that table's — and reports how many. A table whose own backoff
+// is still open is left out of the pool's: its rows would only be handed
+// back again. A queue that keeps to the
 // delay the worker asks for has no need: its rows are back within the
 // backoff that just closed. One that lengthens it (external NATS) would have
 // them wait on after there is nothing to wait for.
@@ -1042,7 +1049,11 @@ func (w *IngestWorker) retryNow(t chconn.Target, table string) int {
 	}
 	pool := keyOf(t, "")
 	return w.retrier.RetryNow(func(topic mq.Topic) bool {
-		return (table == "" || topic.Table == table) && keyOf(w.target(topic.Tenant), "") == pool
+		if table != "" && topic.Table != table {
+			return false
+		}
+		on := w.target(topic.Tenant)
+		return keyOf(on, "") == pool && (table != "" || !w.backoffs.tableOpen(on, topic.Table))
 	})
 }
 

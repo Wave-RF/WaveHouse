@@ -222,3 +222,63 @@ func TestExternalNATS_RetryNowBringsWaitingRowsBack(t *testing.T) {
 		assert.Equal(t, asked.Table, row[:len(asked.Table)])
 	}
 }
+
+// A row handed back is no longer one to ask for once it has been fetched
+// again, though the handler is busy and has not been given it: a nak for it
+// then would have the server deliver it once more while this process holds
+// it.
+func TestExternalNATS_ARowFetchedAgainIsNotAskedFor(t *testing.T) {
+	t.Parallel()
+	topic := Topic{Tenant: "acme", Table: "events"}
+	_, stream, durable := sameShard(t, topic)
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	c, err := e.CreateConsumer(t.Context(), ConsumerConfig{Durable: workerDurable, Units: []string{stream + "/" + durable}, MaxHeld: func() int { return 100 }})
+	require.NoError(t, err)
+	c.(*externalConsumer).spread = func() float64 { return 0 }
+	waiting := func() int {
+		e.waiting.mu.Lock()
+		defer e.waiting.mu.Unlock()
+		return e.waiting.n
+	}
+
+	busy, release := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	seen := map[string]int{}
+	stop, _, err := c.Consume(func(m *Message) {
+		mu.Lock()
+		seen[string(m.Data)]++
+		first := seen[string(m.Data)] == 1
+		mu.Unlock()
+		switch {
+		case string(m.Data) == "waits" && first:
+			assert.NoError(t, m.NakWithDelay(time.Second))
+		case string(m.Data) == "blocks":
+			close(busy)
+			<-release
+			assert.NoError(t, m.Ack())
+		default:
+			assert.NoError(t, m.Ack())
+		}
+	}, 64)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+
+	require.NoError(t, e.Publish(t.Context(), topic, []byte("waits")))
+	require.Eventually(t, func() bool { return waiting() == 1 }, 10*time.Second, 10*time.Millisecond)
+	require.NoError(t, e.Publish(t.Context(), topic, []byte("blocks")))
+	<-busy
+	// Its delay runs out with the handler busy: fetched, queued, forgotten.
+	require.Eventually(t, func() bool { return waiting() == 0 }, 10*time.Second, 10*time.Millisecond, "still one to ask for while it sits fetched")
+	assert.Zero(t, e.RetryNow(func(Topic) bool { return true }))
+	close(release)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return seen["waits"] == 2
+	}, 10*time.Second, 10*time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 2, seen["waits"], "delivered again once, not twice")
+}

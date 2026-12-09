@@ -75,6 +75,23 @@ func (b *backoffs) forTable(t chconn.Target, table string) *backoff {
 	return b.get(keyOf(t, table))
 }
 
+// tableOpen reports whether table's own backoff on t's pool is open, without
+// creating it.
+func (b *backoffs) tableOpen(t chconn.Target, table string) bool {
+	if b.open.Load() == 0 {
+		return false
+	}
+	b.mu.RLock()
+	bo := b.m[keyOf(t, table)]
+	b.mu.RUnlock()
+	if bo == nil {
+		return false
+	}
+	bo.mu.Lock()
+	defer bo.mu.Unlock()
+	return bo.failures > 0
+}
+
 func (b *backoffs) get(k poolKey) *backoff {
 	b.mu.RLock()
 	bo, ok := b.m[k]

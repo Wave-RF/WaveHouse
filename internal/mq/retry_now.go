@@ -39,11 +39,13 @@ type topicWaiting struct {
 // ahead of their delay: a plain nak on the row's ack subject, which the
 // server takes for a row still awaiting its ack whatever delay it was given.
 //
-// A row leaves when it is delivered again (delivered), and a unit's rows when
-// the unit is no longer this process's (forget): a nak for a row another
-// process has since received would have it delivered twice. One for a row on
-// its way here is the same race at this process's own door, and as rare as a
-// row's delay running out in the instant it is asked for.
+// The server does not tell an old delivery's nak from the current one's, so
+// a nak for a row some process holds again has it delivered once more, and
+// inserted twice. A row therefore leaves as soon as it is fetched again
+// (delivered), before it waits its turn with the handler, and a unit's rows
+// when the unit is no longer this process's (forget). What is left is a row
+// whose delay runs out while its nak is on the way: the two cross on the
+// wire, and the row is delivered twice, as any retry may deliver a row.
 type waitingRows struct {
 	mu sync.Mutex
 	// n counts the rows held, at most waitingRowsMax.
@@ -105,7 +107,7 @@ func (w *waitingRows) handedBack(part *consumerPart, topicKey string, seq uint64
 	t.waiting[k] = strings.Clone(tail) // not the whole subject it is a part of
 }
 
-// delivered forgets a row part has received again.
+// delivered forgets a row part has fetched again.
 func (w *waitingRows) delivered(part *consumerPart, topicKey string, seq uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
