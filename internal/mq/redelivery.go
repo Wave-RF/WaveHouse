@@ -21,9 +21,9 @@ const redeliveryMaxDelay = 5 * time.Minute
 // once, would hold the other tables' rows up for as long as it takes to hand
 // it back again. So the delay asked for is doubled for each delivery the row
 // has had after its first, up to redeliveryMaxDelay (a longer one asked for
-// is kept), and
-// then lengthened by a share of itself, spread (0 to 1, random for each row),
-// so the rows handed back together do not come due together.
+// is kept), and then lengthened by a share of itself, spread (0 to 1, random
+// for each row), so the rows handed back together do not come due together:
+// at most twice redeliveryMaxDelay, or twice a longer delay asked for.
 //
 // A row handed back with no delay is delivered again at once.
 func redeliveryDelay(d time.Duration, deliveries uint64, spread float64) time.Duration {

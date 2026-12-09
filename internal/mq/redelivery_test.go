@@ -8,8 +8,9 @@ import (
 )
 
 // A row handed back waits the delay asked for, doubled for each delivery it
-// has had after its first, up to redeliveryMaxDelay, and lengthened by a share of itself so
-// rows handed back together come due apart; never less than it was asked to.
+// has had after its first, up to redeliveryMaxDelay, and lengthened by a
+// share of itself so rows handed back together come due apart; never less
+// than it was asked to.
 func TestRedeliveryDelay(t *testing.T) {
 	t.Parallel()
 	const s = 2 * time.Second

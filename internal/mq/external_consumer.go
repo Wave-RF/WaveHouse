@@ -52,8 +52,9 @@ const (
 
 // CreateConsumer finds the operator's shard durables — it never creates one
 // — and checks each against cfg: its ack_wait must cover cfg.AckWait and a
-// configured unit's must have no max_ack_pending, else ErrConsumerMismatch. cfg.Units picks the
-// units (nil: every one, the extras still draining included). A durable name
+// configured unit's must have no max_ack_pending, else ErrConsumerMismatch.
+// cfg.Units picks the units (nil: every one, the extras still draining
+// included). A durable name
 // that does not map to the operator's, or a configured unit whose durable or
 // stream is gone, is ErrConsumerNotFound; an extra whose durable is gone by
 // now is skipped.

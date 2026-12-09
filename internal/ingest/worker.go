@@ -182,8 +182,10 @@ type Limits struct {
 	// delay doubles from a second up to it. The backoff is per pool, which
 	// the tenants on one ClickHouse tuple share: a window opens under the
 	// cap of the tenant whose flush met the failure, and any tenant whose
-	// rows meet it cuts it to its own, so none waits longer than its own
-	// cap (backoff.adopt).
+	// rows meet it cuts it to its own, so none is asked to wait longer than
+	// its own cap (backoff.adopt). The external NATS broker makes a row
+	// handed back again and again wait longer than it was asked to
+	// (internal/mq/redelivery.go).
 	RetryBackoffMax time.Duration
 }
 
