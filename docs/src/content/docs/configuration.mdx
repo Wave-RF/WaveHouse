@@ -213,7 +213,7 @@ WaveHouse's per-role caps are sent as per-query `SETTINGS` on its connection, so
 
 ### Message Queue (NATS)
 
-Three keys tune the ingest worker's durable consumer of the queue, on either [backend](#backends): under `embedded` they shape the consumer on each tenant's queue; under `nats`, `mq.ack_wait` is what the operator's shard durables must agree with, checked at boot like the shard count ([Create the topology](/deployment#create-the-topology)), and `wavehouse mq manifests --ack-wait` generates durables that do; the other two are the worker's own. They are sized once per process, which is why they are boot config; the batch triggers, which a tenant's row width decides, are the [settings directory's](/settings-directory#ingest).
+Three keys tune the ingest worker's durable consumer of the queue, on either [backend](#backends): under `embedded` they shape the consumer on each tenant's queue; under `nats`, `mq.ack_wait` and `mq.prefetch` are what the operator's shard durables must agree with (`ack_wait` at least the worker's, `max_request_batch` unset or at least the prefetch), checked at boot like the shard count ([Create the topology](/deployment#create-the-topology)), and `wavehouse mq manifests --ack-wait` generates durables that do; `mq.max_ack_pending` is the worker's own budget. They are sized once per process, which is why they are boot config; the batch triggers, which a tenant's row width decides, are the [settings directory's](/settings-directory#ingest).
 
 | YAML Key | Env Var | Default | Description |
 | --- | --- | ------- | ----------- |

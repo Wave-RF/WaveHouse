@@ -20,7 +20,8 @@ const redeliveryMaxDelay = 5 * time.Minute
 // yet delivered: an outage's backlog coming due every few seconds, or all at
 // once, would hold the other tables' rows up for as long as it takes to hand
 // it back again. So the delay asked for is doubled for each delivery the row
-// has had, up to redeliveryMaxDelay (a longer one asked for is kept), and
+// has had after its first, up to redeliveryMaxDelay (a longer one asked for
+// is kept), and
 // then lengthened by a share of itself, spread (0 to 1, random for each row),
 // so the rows handed back together do not come due together.
 //

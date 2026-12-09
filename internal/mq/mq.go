@@ -257,10 +257,13 @@ type ConsumerConfig struct {
 	// AckWait is the redelivery timeout: a message not acked within it is
 	// delivered again.
 	AckWait time.Duration
-	// MaxAckPending caps unacked messages broker-side, per delivery unit (a
-	// tenant's queue, or the partition that holds it): delivery from a unit
-	// pauses when its unacked messages hit it (backpressure), and no other
-	// unit's does.
+	// MaxAckPending caps unacked messages broker-side, per delivery unit,
+	// on a broker whose units each serve one tenant (the embedded one's
+	// queues): delivery from a unit pauses when its unacked messages hit it
+	// (backpressure), and no other unit's does. A Sharded broker's units
+	// serve many tenants and have no such cap, since one tenant's messages
+	// waiting to be retried would stop the others' at it; MaxHeld bounds
+	// what this process holds of them.
 	MaxAckPending int
 	// MaxHeld, when set, caps the messages each unit of a Sharded broker's
 	// queue has delivered to this process and not yet had settled: at the
@@ -344,7 +347,7 @@ var ErrUnitHeld = errors.New("unit held by a consumer")
 
 // ErrConsumerMismatch is CreateConsumer's answer when a consumer the broker's
 // operator owns no longer fits the ConsumerConfig: its ack_wait is shorter,
-// or its max_ack_pending unset.
+// or it has a max_ack_pending, which a Sharded broker's units must not.
 var ErrConsumerMismatch = errors.New("consumer does not match its config")
 
 // ErrUnitsUnsupported is CreateConsumer's answer to a ConsumerConfig naming

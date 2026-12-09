@@ -833,7 +833,7 @@ func (e *ExternalNATS) ResetOrphaned(ctx context.Context, name string) (bool, er
 }
 
 // UnitStates implements Sharded: each durable's pending, ack-pending and
-// redelivered counts, its max_ack_pending, and whether a client holds its
+// redelivered counts, and whether a client holds its
 // pin or was active on it within its pinned_ttl. A live owner keeps its pin
 // by pulling, even with nothing more to fetch, so a unit with rows and no
 // holder has nobody writing it.

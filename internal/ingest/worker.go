@@ -202,10 +202,12 @@ type Limits struct {
 type ConsumerSettings struct {
 	// AckWait is the redelivery timeout.
 	AckWait time.Duration
-	// MaxAckPending is the server-side cap on a delivery unit's unacked
-	// messages — a tenant's embedded queue, or a shard of the operator's
-	// partitions; it suspends that unit's delivery when hit (backpressure),
-	// and no other unit's. The worker holds every delivered row until its
+	// MaxAckPending is the cap on a delivery unit's unacked messages: on
+	// the embedded queue the server's, per tenant queue, which suspends that
+	// unit's delivery when hit (backpressure), and no other unit's; over a
+	// shard of the operator's partitions, which has no server-side cap, the
+	// budget of unsettled rows the process shares out over its shards
+	// (ClaimConfig.MaxHeld). The worker holds every delivered row until its
 	// batch is acked, so while ClickHouse stalls it can hold up to this many
 	// rows per unit: the in-memory bound grows with the units served.
 	MaxAckPending int
