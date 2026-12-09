@@ -1436,6 +1436,11 @@ func TestExternalNATS_RedeliveryOrderKeptAtTheCap(t *testing.T) {
 		held = held[n:]
 		return out
 	}
+	// The rows are to wait out their delay on the shard's own durable, and
+	// no row does before the unit's unacked rows are first counted
+	// (deferred.go): this is about the order they come back in, not deferral.
+	waiting := &c.(*externalConsumer).parts[0].waiting
+	require.Eventually(t, func() bool { waiting.mu.Lock(); defer waiting.mu.Unlock(); return waiting.known }, 20*time.Second, 5*time.Millisecond)
 	for _, m := range take(4) { // 0..3 come due in 3s, while 4..7 fill the cap
 		require.NoError(t, m.NakWithDelay(3*time.Second))
 	}
