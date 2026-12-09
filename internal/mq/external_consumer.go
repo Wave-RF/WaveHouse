@@ -54,10 +54,9 @@ const (
 // — and checks each against cfg: its ack_wait must cover cfg.AckWait and a
 // configured unit's must have no max_ack_pending, else ErrConsumerMismatch.
 // cfg.Units picks the units (nil: every one, the extras still draining
-// included). A durable name
-// that does not map to the operator's, or a configured unit whose durable or
-// stream is gone, is ErrConsumerNotFound; an extra whose durable is gone by
-// now is skipped.
+// included). A durable name that does not map to the operator's, or a
+// configured unit whose durable or stream is gone, is ErrConsumerNotFound;
+// an extra whose durable is gone by now is skipped.
 func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (Consumer, error) {
 	if _, ok := e.durable(cfg.Durable); !ok {
 		return nil, fmt.Errorf("consumer %q: %w: the ingest durables are %s-<shard>", cfg.Durable, ErrConsumerNotFound, e.topo.IngestConsumer)
