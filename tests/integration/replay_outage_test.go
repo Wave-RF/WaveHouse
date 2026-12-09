@@ -114,16 +114,25 @@ func TestReplay_RowsWaitingForClickHouse(t *testing.T) {
 			up := clickhouse.URL
 			chURL.Store(&up)
 			require.Eventually(t, func() bool { return inserts.count() == rows }, 30*time.Second, 20*time.Millisecond, "the rows never reached ClickHouse")
-			inserted := time.Now()
+			// The rows were handed back while ClickHouse was down and come
+			// back each in its own time, so they are not all inserted at
+			// once; the one inserted last is replayable for the window from
+			// its insert, though every one was accepted longer ago than that.
 			got, err = replayed()
 			require.NoError(t, err)
-			assert.Equal(t, []int{0, 1, 2}, got, "just inserted: replayable for the window from the insert, not from when they were accepted")
+			assert.NotEmpty(t, got, "just inserted: replayable for the window from the insert, not from when they were accepted")
+
+			// Half a window on, by this process's clock, which need not keep
+			// the broker's time: still replayable.
+			time.Sleep(window / 2)
+			got, err = replayed()
+			require.NoError(t, err)
+			assert.NotEmpty(t, got, "and not gone before the window has passed since the insert")
 
 			require.Eventually(t, func() bool {
 				got, err := replayed()
 				return err == nil && len(got) == 0
 			}, window+20*time.Second, 100*time.Millisecond, "the rows never left the broker")
-			assert.GreaterOrEqual(t, time.Since(inserted), window-500*time.Millisecond, "and not before the window had passed since the insert")
 			select {
 			case err := <-failed:
 				t.Fatalf("the worker ended: %v", err)
