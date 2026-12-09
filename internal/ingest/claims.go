@@ -810,7 +810,7 @@ func registerClaimGauges(l *claimLoop) (metric.Registration, error) {
 		return nil, err
 	}
 	ackPending, err := meter.Int64ObservableGauge("wavehouse_ingest_shard_ack_pending",
-		metric.WithDescription("Rows delivered from the shard and awaiting an ack or a nak, as the lowest-ranked member last read it; at wavehouse_ingest_shard_max_ack_pending the broker delivers nothing more from the shard"))
+		metric.WithDescription("Rows delivered from the shard and not yet acked, the ones handed back with a delay and waiting it out among them, as the lowest-ranked member last read it; at wavehouse_ingest_shard_max_ack_pending the broker delivers nothing more from the shard"))
 	if err != nil {
 		return nil, err
 	}
