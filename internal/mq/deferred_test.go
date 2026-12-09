@@ -30,13 +30,27 @@ func TestWaitingRows_MayWait(t *testing.T) {
 	assert.True(t, none.mayWait(now, "u", read), "a unit that defers nothing: every row may wait")
 	assert.Empty(t, reads, "and nothing is read")
 	// A limit of 0, half of a max_ack_pending of 1: no row may wait.
-	one := waitingRows{on: true}
+	one := waitingRows{on: true, known: true}
 	assert.False(t, one.mayWait(now, "u", read))
 	require.True(t, readStarted())
 
+	// Before the server's count is known no row may wait: a previous owner
+	// may have left the unit nearly full.
 	w := waitingRows{on: true, limit: 2}
-	assert.True(t, w.mayWait(now, "u", read))
+	assert.False(t, w.mayWait(now, "u", read), "the count is not known yet")
 	require.True(t, readStarted(), "the first row handed back starts a read")
+	assert.False(t, w.mayWait(now, "u", read))
+	assert.Empty(t, reads, "one read at a time")
+	w.read(now, "u", 0, errors.New("no answer"))
+	assert.False(t, w.mayWait(now, "u", read), "nor after a read that failed")
+	now = now.Add(waitingReadEvery)
+	assert.False(t, w.mayWait(now, "u", read))
+	require.True(t, readStarted())
+	w.read(now, "u", 0, nil)
+	now = now.Add(waitingReadEvery)
+
+	assert.True(t, w.mayWait(now, "u", read))
+	require.True(t, readStarted(), "a count a second old is read again")
 	assert.True(t, w.mayWait(now, "u", read))
 	assert.False(t, w.mayWait(now, "u", read), "the third is past the limit")
 	assert.Empty(t, reads, "one read at a time")

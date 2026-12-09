@@ -289,7 +289,7 @@ func TestExternalNATS_ADeferredRowIsOneEvent(t *testing.T) {
 	c, err := e.CreateConsumer(t.Context(), ConsumerConfig{Durable: workerDurable, Units: []string{stream + "/" + durable}})
 	require.NoError(t, err)
 	part := c.(*externalConsumer).parts[0]
-	part.waiting.limit, part.waiting.pending, part.waiting.readAt = 1, 1, time.Now().Add(time.Hour)
+	part.waiting.limit = 0 // every row handed back with a delay is deferred
 	var deliveries atomic.Int32
 	stop, _, err := c.Consume(func(m *Message) {
 		if deliveries.Add(1) == 1 {
@@ -336,7 +336,7 @@ func TestExternalNATS_AReplaySendsARowDeferredAheadOfIt(t *testing.T) {
 	c, err := e.CreateConsumer(t.Context(), ConsumerConfig{Durable: workerDurable, Units: []string{stream + "/" + durable}})
 	require.NoError(t, err)
 	part := c.(*externalConsumer).parts[0]
-	part.waiting.limit, part.waiting.pending, part.waiting.readAt = 1, 1, time.Now().Add(time.Hour)
+	part.waiting.limit = 0 // every row handed back with a delay is deferred
 	var handedBack atomic.Bool
 	stop, _, err := c.Consume(func(m *Message) {
 		if string(m.Data) == "b" && handedBack.CompareAndSwap(false, true) {

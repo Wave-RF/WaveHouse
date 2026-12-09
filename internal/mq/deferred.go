@@ -145,6 +145,8 @@ type waitingRows struct {
 	pending, since, sinceAtRead int
 	readAt                      time.Time
 	reading                     bool
+	// known is whether the server's count has been read at all.
+	known bool
 	// over is whether the last answer was that the unit is at its limit, and
 	// failing whether the last row could not be deferred: each logs once.
 	over, failing bool
@@ -165,12 +167,15 @@ func (w *waitingRows) mayWait(now time.Time, unit string, read func()) bool {
 	if !w.on {
 		return true
 	}
-	if !w.reading && now.Sub(w.readAt) >= waitingReadEvery {
-		w.reading, w.sinceAtRead = true, w.since
-		go func() {
-			defer observability.Crash("mq_consumer", slog.String("unit", unit))
-			read()
-		}()
+	if now.Sub(w.readAt) >= waitingReadEvery {
+		w.startRead(unit, read)
+	}
+	// Before the first answer the unit's unacked rows are not known: a
+	// previous owner may have left it nearly full of rows waiting out their
+	// delay. Until then no row waits, which costs a row the move; the count
+	// is first read when the unit starts being consumed, so few are.
+	if !w.known {
+		return false
 	}
 	if w.pending+w.since < w.limit {
 		w.since++
@@ -182,6 +187,19 @@ func (w *waitingRows) mayWait(now time.Time, unit string, read func()) bool {
 			"component", "nats", "unit", unit, "limit", w.limit)
 	}
 	return false
+}
+
+// startRead runs read on a goroutine of its own, unless one is out already.
+// Under mu.
+func (w *waitingRows) startRead(unit string, read func()) {
+	if w.reading {
+		return
+	}
+	w.reading, w.sinceAtRead = true, w.since
+	go func() {
+		defer observability.Crash("mq_consumer", slog.String("unit", unit))
+		read()
+	}()
 }
 
 // read takes in the server's count, or leaves the last one standing when
@@ -197,6 +215,7 @@ func (w *waitingRows) read(now time.Time, unit string, pending int, err error) {
 	if err != nil {
 		return
 	}
+	w.known = true
 	w.pending, w.since = pending, w.since-w.sinceAtRead
 	if w.over && w.pending+w.since < w.limit {
 		w.over = false

@@ -426,6 +426,10 @@ func (c *externalConsumer) Consume(handler func(msg *Message), prefetch int) (fu
 		}
 		part.start(share, c.maxHeld)
 		if part.defers {
+			// So the unit's count is known by the time it hands a row back.
+			part.waiting.mu.Lock()
+			part.waiting.startRead(part.unit.id(), func() { c.readWaiting(part) })
+			part.waiting.mu.Unlock()
 			// From 0, so the first deferred row shows as an increase (#905).
 			(*deferredRows.Load()).Add(c.ctx, 0, metric.WithAttributes(attribute.String("shard", part.unit.id())))
 		}
