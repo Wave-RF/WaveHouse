@@ -120,23 +120,29 @@ func TestReplay_RowsWaitingForClickHouse(t *testing.T) {
 			// back each in its own time, so they are not all inserted at
 			// once; the one inserted last is replayable for the window from
 			// its insert, though every one was accepted longer ago than that.
-			inserted := time.Now()
+			inserts.mu.Lock()
+			lastRow, inserted := inserts.rows[table][len(inserts.rows[table])-1], inserts.last[name][table]
+			inserts.mu.Unlock()
 			got, err = replayed()
 			require.NoError(t, err)
-			assert.NotEmpty(t, got, "just inserted: replayable for the window from the insert, not from when they were accepted")
+			assert.Contains(t, got, lastRow, "just inserted: replayable for the window from the insert, not from when it was accepted")
 			if name == "embedded" {
 				assert.Equal(t, []int{0, 1, 2}, got, "inserted together, so every one")
 			}
 
 			require.Eventually(t, func() bool {
 				got, err := replayed()
-				return err == nil && len(got) == 0
-			}, window+20*time.Second, 100*time.Millisecond, "the rows never left the broker")
+				return err == nil && !slices.Contains(got, lastRow)
+			}, window+20*time.Second, 100*time.Millisecond, "the last row never left the broker")
 			// The broker ages a row by its own clock and this is timed by
-			// the test's, which on a loaded machine sees the insert late
-			// and need not run at the broker's rate: three quarters of the
-			// window is the least the last row can be seen to have stayed.
-			assert.GreaterOrEqual(t, time.Since(inserted), window*3/4, "and not before the window had passed since the last insert")
+			// the test's, which need not run at the broker's rate: three
+			// quarters of the window is the least the last row can be seen
+			// to have stayed.
+			assert.GreaterOrEqual(t, time.Since(inserted), window*3/4, "and not before the window had passed since its insert")
+			require.Eventually(t, func() bool {
+				got, err := replayed()
+				return err == nil && len(got) == 0
+			}, 20*time.Second, 100*time.Millisecond, "the rows never left the broker")
 			select {
 			case err := <-failed:
 				t.Fatalf("the worker ended: %v", err)
