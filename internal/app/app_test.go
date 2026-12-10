@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +66,24 @@ func closedAddr(t *testing.T) string {
 	return addr
 }
 
+// refusedAddr returns a 127.0.0.1 address that refuses connections for the
+// whole test: a socket bound to an ephemeral port and never listened on,
+// closed when the test ends. closedAddr's port is free again once it returns,
+// and a listener opened later in the process (the test's own, an httptest
+// server) can be given it; a ClickHouse client that then dials it reaches a
+// server that never answers its handshake, and the read outlives the cancel
+// that a shutdown waits on. For the addresses a test never listens on itself.
+func refusedAddr(t *testing.T) string {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	require.NoError(t, syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}))
+	sa, err := syscall.Getsockname(fd)
+	require.NoError(t, err)
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(sa.(*syscall.SockaddrInet4).Port))
+}
+
 // closedPort is closedAddr's port number, for the config fields that take one.
 func closedPort(t *testing.T) int {
 	t.Helper()
@@ -84,7 +103,7 @@ func writeSettings(t *testing.T, patch map[string]any) string {
 	require.NoError(t, json.Unmarshal(files[model.FileConfig], &doc))
 	var ch map[string]any
 	require.NoError(t, json.Unmarshal(doc["clickhouse"], &ch))
-	ch["addr"] = closedAddr(t)
+	ch["addr"] = refusedAddr(t)
 	doc["clickhouse"], err = json.Marshal(ch)
 	require.NoError(t, err)
 	// The seed's auth block validates no token; the tests mint HMAC tokens.
