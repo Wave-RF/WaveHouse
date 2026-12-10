@@ -58,15 +58,24 @@ type waitingRows struct {
 }
 
 // ackTail splits a row's ack subject after its stream and consumer, which
-// are the unit's: what is left is the row's delivery.
+// are the unit's: what is left is the row's delivery. The subject has nine
+// tokens, $JS.ACK.<stream>.<consumer> and five of the delivery, or eleven
+// and more, with a domain and an account hash ahead of the stream and
+// whatever a later server appends; one of any other length is not split.
 func ackTail(reply string) (prefix, tail string, ok bool) {
-	i := len(reply)
-	for range 5 {
-		if i = strings.LastIndexByte(reply[:i], '.'); i < 0 {
-			return "", "", false
-		}
+	lead := 4
+	switch n := strings.Count(reply, ".") + 1; {
+	case n == 9:
+	case n >= 11:
+		lead = 6
+	default:
+		return "", "", false
 	}
-	return reply[:i+1], reply[i+1:], true
+	i := 0
+	for range lead {
+		i += strings.IndexByte(reply[i:], '.') + 1
+	}
+	return reply[:i], reply[i:], true
 }
 
 // handedBack remembers a row part delivered and its handler handed back with

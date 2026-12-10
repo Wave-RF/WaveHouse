@@ -320,6 +320,17 @@ func TestCloseBackoff_AsksTheQueueForTheRowsThatWaited(t *testing.T) {
 	assert.True(t, r.match(mq.Topic{Tenant: "acme", Table: "orders"}))
 	w.closeBackoff(t.Context(), table, "acme", "events", shared, "the table")
 
+	// The table recovers, and a flush beside it has opened the pool's backoff
+	// since: nothing is asked for until the pool closes.
+	r.match = nil
+	table.fail(now, time.Second)
+	table.succeed(now)
+	pool.fail(now, time.Second)
+	w.retryNow(shared, "events")
+	require.NotNil(t, r.match)
+	assert.False(t, r.match(mq.Topic{Tenant: "acme", Table: "events"}), "the pool is backing off again")
+	pool.succeed(now)
+
 	// A queue with no retrier: its rows are back within the backoff.
 	w.retrier = nil
 	pool.fail(now, time.Second)

@@ -1047,9 +1047,10 @@ func (w *IngestWorker) closeBackoff(ctx context.Context, bo *backoff, id tenant.
 
 // retryNow asks the queue, where it can (mq.Retrier), to deliver again now
 // the rows handed back to wait for t's pool — every tenant's on it, or with
-// table only that table's — and reports how many. A table whose own backoff
-// is still open is left out of the pool's: its rows would only be handed
-// back again. A queue that keeps to the
+// table only that table's — and reports how many. A table is left out while
+// the pool's backoff or its own is open, which a flush beside this one may
+// have opened since this one's answer: its rows would only be handed back
+// again, and the backoff asks for them when it closes. A queue that keeps to the
 // delay the worker asks for has no need: its rows are back within the
 // backoff that just closed. One that lengthens it (external NATS) would have
 // them wait on after there is nothing to wait for.
@@ -1063,7 +1064,7 @@ func (w *IngestWorker) retryNow(t chconn.Target, table string) int {
 			return false
 		}
 		on := w.target(topic.Tenant)
-		return keyOf(on, "") == pool && (table != "" || !w.backoffs.isOpen(on, topic.Table))
+		return keyOf(on, "") == pool && !w.backoffs.isOpen(on, "") && !w.backoffs.isOpen(on, topic.Table)
 	})
 }
 

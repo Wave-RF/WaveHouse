@@ -245,7 +245,7 @@ func TestExternalNATS_ARowFetchedAgainIsNotAskedFor(t *testing.T) {
 	busy, release := make(chan struct{}), make(chan struct{})
 	var mu sync.Mutex
 	seen := map[string]int{}
-	stop, _, err := c.Consume(func(m *Message) {
+	stop, failed, err := c.Consume(func(m *Message) {
 		mu.Lock()
 		seen[string(m.Data)]++
 		first := seen[string(m.Data)] == 1
@@ -267,7 +267,13 @@ func TestExternalNATS_ARowFetchedAgainIsNotAskedFor(t *testing.T) {
 	require.NoError(t, e.Publish(t.Context(), topic, []byte("waits")))
 	require.Eventually(t, func() bool { return waiting() == 1 }, 10*time.Second, 10*time.Millisecond)
 	require.NoError(t, e.Publish(t.Context(), topic, []byte("blocks")))
-	<-busy
+	select {
+	case <-busy:
+	case err := <-failed:
+		t.Fatalf("delivery ended: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the blocking row never reached the handler")
+	}
 	// Its delay runs out with the handler busy: fetched, queued, forgotten.
 	require.Eventually(t, func() bool { return waiting() == 0 }, 10*time.Second, 10*time.Millisecond, "still one to ask for while it sits fetched")
 	assert.Zero(t, e.RetryNow(func(Topic) bool { return true }))

@@ -14,13 +14,19 @@ func TestAckTail(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "$JS.ACK.WH_INGEST_2.wh-ingest-0.", prefix)
 	assert.Equal(t, "1.7.9.1796849462866526238.4999", tail)
-	// With a domain and an account hash ahead of the stream.
-	prefix, tail, ok = ackTail("$JS.ACK.hub.acc.WH_INGEST_2.wh-ingest-0.1.7.9.1796849462866526238.4999.x")
-	require.True(t, ok)
-	assert.Equal(t, "$JS.ACK.hub.acc.WH_INGEST_2.wh-ingest-0.1.", prefix)
-	assert.Equal(t, "7.9.1796849462866526238.4999.x", tail)
-	_, _, ok = ackTail("no.dots")
-	assert.False(t, ok)
+	// With a domain and an account hash ahead of the stream, and a token a
+	// later server appended: the delivery count stays in the tail, so a
+	// row's deliveries share one prefix.
+	for _, extra := range []string{"", ".x", ".x.y"} {
+		prefix, tail, ok = ackTail("$JS.ACK.hub.acc.WH_INGEST_2.wh-ingest-0.1.7.9.1796849462866526238.4999" + extra)
+		require.True(t, ok)
+		assert.Equal(t, "$JS.ACK.hub.acc.WH_INGEST_2.wh-ingest-0.", prefix)
+		assert.Equal(t, "1.7.9.1796849462866526238.4999"+extra, tail)
+	}
+	for _, not := range []string{"no.dots", "$JS.ACK.S.c.1.7.9.5", "$JS.ACK.d.S.c.1.7.9.5.0"} {
+		_, _, ok = ackTail(not)
+		assert.False(t, ok, not)
+	}
 }
 
 func reply(seq uint64) string {
