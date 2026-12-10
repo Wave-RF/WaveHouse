@@ -66,9 +66,12 @@ func closedAddr(t *testing.T) string {
 	return addr
 }
 
-// refusedAddr returns a 127.0.0.1 address that refuses connections for the
-// whole test: a socket bound to an ephemeral port and never listened on,
-// closed when the test ends. closedAddr's port is free again once it returns,
+// refusedAddr returns a 127.0.0.1 address that refuses connections for as
+// long as the test process runs: a socket bound to an ephemeral port, never
+// listened on and never closed. Not closed with the test, because a cleanup
+// registered here by a settings rewrite runs before the one that closes the
+// app, whose discovery may still be dialing the address; the process's exit
+// frees the few hundred sockets. closedAddr's port is free again once it returns,
 // and a listener opened later in the process (the test's own, an httptest
 // server) can be given it; a ClickHouse client that then dials it reaches a
 // server that never answers its handshake, and the read outlives the cancel
@@ -77,7 +80,6 @@ func refusedAddr(t *testing.T) string {
 	t.Helper()
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = syscall.Close(fd) })
 	require.NoError(t, syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}))
 	sa, err := syscall.Getsockname(fd)
 	require.NoError(t, err)
