@@ -75,9 +75,9 @@ func (b *backoffs) forTable(t chconn.Target, table string) *backoff {
 	return b.get(keyOf(t, table))
 }
 
-// tableOpen reports whether table's own backoff on t's pool is open, without
-// creating it.
-func (b *backoffs) tableOpen(t chconn.Target, table string) bool {
+// isOpen reports whether a backoff is open, without creating it: table's own
+// on t's pool, or with no table the pool's.
+func (b *backoffs) isOpen(t chconn.Target, table string) bool {
 	if b.open.Load() == 0 {
 		return false
 	}

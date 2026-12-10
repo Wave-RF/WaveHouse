@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wave-RF/WaveHouse/internal/cache"
@@ -65,6 +66,12 @@ type IngestWorker struct {
 	// retrier, where the queue has one, delivers again the rows handed back
 	// to wait once their ClickHouse or table takes rows again (retryNow).
 	retrier mq.Retrier
+	// unconfigured is the tenants whose rows were handed back for having no
+	// ingest limits, until a row of theirs is seen with some (nowConfigured);
+	// unconfiguredN counts them, so the per-batch check costs one atomic
+	// load while there is none.
+	unconfigured  sync.Map
+	unconfiguredN atomic.Int32
 	// failed carries the one error that ends the worker on its own — the
 	// consumer could not start, or delivery ended underneath it. Buffered so
 	// the dispatch loop never blocks on a caller that has already gone.
@@ -687,9 +694,12 @@ func (b *tableBatcher) add(ctx context.Context, pm parsedMsg) {
 				// wait — settled, so it holds no shard's share — to be written
 				// once a reload adopts valid limits. The reload's error and the
 				// retry counter say so; nothing is parked.
+				b.w.markUnconfigured(pm.tenant)
 				b.w.retryLater(withMetricTenant(ctx, pm.tenant, t), b.table, []parsedMsg{pm}, b.w.consumer.AckWait, "unconfigured")
 				return
 			}
+		} else {
+			b.w.nowConfigured(ctx, pm.tenant)
 		}
 		// A tenant with no limits and no pool — no longer served, or served
 		// with both refused — has its rows flushed at once, zero limits, to
@@ -1053,8 +1063,41 @@ func (w *IngestWorker) retryNow(t chconn.Target, table string) int {
 			return false
 		}
 		on := w.target(topic.Tenant)
-		return keyOf(on, "") == pool && (table != "" || !w.backoffs.tableOpen(on, topic.Table))
+		return keyOf(on, "") == pool && (table != "" || !w.backoffs.isOpen(on, topic.Table))
 	})
+}
+
+// markUnconfigured notes that id's rows are being handed back to wait for
+// ingest limits, where the queue can deliver them again early.
+func (w *IngestWorker) markUnconfigured(id tenant.ID) {
+	if w.retrier == nil {
+		return
+	}
+	if _, was := w.unconfigured.LoadOrStore(id, struct{}{}); !was {
+		w.unconfiguredN.Add(1)
+	}
+}
+
+// nowConfigured is called with a tenant a batch has just found limits for.
+// If its rows were handed back for having none, a reload has given it some
+// since, and the first row to arrive after it — a new one, or a waiting one
+// whose delay ran out — asks the queue for the rest (mq.Retrier), less the
+// tables a backoff still keeps waiting, which that backoff asks for when it
+// closes. The reload itself does not ask: it adopts every tenant whose
+// folder is valid, changed or not.
+func (w *IngestWorker) nowConfigured(ctx context.Context, id tenant.ID) {
+	if w.unconfiguredN.Load() == 0 {
+		return
+	}
+	if _, was := w.unconfigured.LoadAndDelete(id); !was {
+		return
+	}
+	w.unconfiguredN.Add(-1)
+	on := w.target(id)
+	rows := w.retrier.RetryNow(func(topic mq.Topic) bool {
+		return topic.Tenant == id && !w.backoffs.isOpen(on, "") && !w.backoffs.isOpen(on, topic.Table)
+	})
+	slog.InfoContext(ctx, "tenant has ingest limits again; its waiting rows are asked for", "tenant", id, "rows_retried_now", rows)
 }
 
 // groupByColumns splits a table's batch by column list. Arrival order is

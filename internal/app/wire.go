@@ -790,10 +790,7 @@ func (a *App) wireIngestWorker() error {
 		return fmt.Errorf("ingest limits: %w", err)
 	}
 	a.ingestLimits = limits
-	a.tenants.AfterAdopt(func(adopted []tenant.ID) {
-		a.tenants.Reconciled("ingest", limits.reconcile(false))
-		retryAdopted(a.mq, adopted)
-	})
+	a.tenants.AfterAdopt(func([]tenant.ID) { a.tenants.Reconciled("ingest", limits.reconcile(false)) })
 	a.add(component{name: "ingest worker", run: func(ctx context.Context) error {
 		var queue ingest.Queue = a.mq
 		if _, ok := a.mq.(mq.Sharded); ok {
@@ -1162,21 +1159,4 @@ func (a *App) serve(ctx context.Context, name string, srv *http.Server, ln net.L
 // shutdownContext caps how long a graceful stop waits (server.shutdown_timeout).
 func (a *App) shutdownContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), time.Duration(a.cfg.Server.ShutdownTimeout)*time.Second)
-}
-
-// retryAdopted asks the queue, where it can (mq.Retrier), to deliver again
-// now the rows of the tenants a reload adopted that were handed back to
-// wait: what kept them waiting — no ingest limits, a ClickHouse the tenant
-// no longer points at — may be what the reload changed, and under external
-// NATS they would wait on for minutes after it.
-func retryAdopted(queue any, adopted []tenant.ID) int {
-	r, ok := queue.(mq.Retrier)
-	if !ok || len(adopted) == 0 {
-		return 0
-	}
-	rows := r.RetryNow(func(topic mq.Topic) bool { return slices.Contains(adopted, topic.Tenant) })
-	if rows > 0 {
-		slog.Info("ingest: asked the queue for the adopted tenants' waiting rows again", "tenants", len(adopted), "rows", rows)
-	}
-	return rows
 }
