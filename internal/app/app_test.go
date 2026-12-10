@@ -1855,7 +1855,7 @@ func poolSettings(addr string, open int) map[string]any {
 // refuses to boot naming both numbers (#530).
 func TestNew_RefusesAPoolAboveTheCeiling(t *testing.T) {
 	t.Parallel()
-	cfg := testConfig(t, writeSettings(t, poolSettings(closedAddr(t), 10)))
+	cfg := testConfig(t, writeSettings(t, poolSettings(refusedAddr(t), 10)))
 	cfg.ClickHouse.MaxTotalConns = 4
 	_, err := New(t.Context(), Options{Config: cfg})
 	require.ErrorContains(t, err, "clickhouse.max_open_conns 10")
@@ -1866,7 +1866,7 @@ func TestNew_RefusesAPoolAboveTheCeiling(t *testing.T) {
 // pool above the ceiling is refused whole — the connection keeps its wiring,
 // not just its size — and the next reload that fits applies.
 func TestReload_PoolAboveTheCeilingKeepsTheConnection(t *testing.T) {
-	boot, moved := closedAddr(t), "127.0.0.1:9"
+	boot, moved := refusedAddr(t), "127.0.0.1:9"
 	dir := writeSettings(t, poolSettings(boot, 10))
 	cfg := testConfig(t, dir)
 	cfg.ClickHouse.MaxTotalConns = 10
@@ -1909,7 +1909,7 @@ func chSettings(addr, user string, open int) map[string]any {
 // ask — the worked example of the story.
 func TestNew_NestedPoolsFollowEachTenantsTuple(t *testing.T) {
 	t.Parallel()
-	shared, other := closedAddr(t), closedAddr(t)
+	shared, other := refusedAddr(t), refusedAddr(t)
 	root := writeNestedSettings(t, map[string]map[string]any{
 		"acme":    chSettings(shared, "default", 10),
 		"globex":  chSettings(shared, "default", 20),
@@ -1947,7 +1947,7 @@ func TestNew_NestedPoolsFollowEachTenantsTuple(t *testing.T) {
 // directory's one pool refuses boot (TestNew_RefusesAPoolAboveTheCeiling).
 func TestNew_NestedPoolAboveTheCeilingServesTheTenantOnNone(t *testing.T) {
 	t.Parallel()
-	a1, a2 := closedAddr(t), closedAddr(t)
+	a1, a2 := refusedAddr(t), refusedAddr(t)
 	root := writeNestedSettings(t, map[string]map[string]any{
 		"acme":   chSettings(a1, "default", 10),
 		"globex": chSettings(a2, "default", 10),
@@ -1989,7 +1989,7 @@ func TestNew_NestedPoolsAllAboveTheCeilingStillBoot(t *testing.T) {
 // discovered — and the open pools untouched; the next reload that frees the
 // budget opens it.
 func TestReload_CeilingRefusesAThirdTupleThenOpensIt(t *testing.T) {
-	a1, a2, a3 := closedAddr(t), closedAddr(t), closedAddr(t)
+	a1, a2, a3 := refusedAddr(t), refusedAddr(t), refusedAddr(t)
 	root := writeNestedSettings(t, map[string]map[string]any{
 		"acme":   chSettings(a1, "default", 10),
 		"globex": chSettings(a2, "default", 10),
@@ -2259,7 +2259,7 @@ func databaseSettings(addr, database string) map[string]any {
 // reload that moves nobody, keep the registry and the loop they had.
 func TestReload_MovedTenantDiscoversTheNewDatabase(t *testing.T) {
 	t.Parallel()
-	addr := closedAddr(t)
+	addr := refusedAddr(t)
 	root := writeNestedSettings(t, map[string]map[string]any{
 		"acme":   databaseSettings(addr, "default"),
 		"globex": databaseSettings(addr, "default"),
@@ -2301,7 +2301,7 @@ func TestReload_MovedTenantDiscoversTheNewDatabase(t *testing.T) {
 // A flat directory's tenant 0 moves the same way.
 func TestReload_MovedTenantDiscoversTheNewDatabase_Flat(t *testing.T) {
 	t.Parallel()
-	addr := closedAddr(t)
+	addr := refusedAddr(t)
 	dir := writeSettings(t, databaseSettings(addr, "default"))
 	a := newApp(t, testConfig(t, dir), Options{})
 	newFakeClickHouse(t, a, map[string][]string{"default": {"events"}, "moved_db": {"orders"}})
@@ -2324,14 +2324,14 @@ func TestReload_MovedTenantDiscoversTheNewDatabase_Flat(t *testing.T) {
 // table the previous database had too — with the failure logged under its
 // tenant, and its loop keeps retrying until the database answers.
 func TestReload_MovedTenantFailedDiscoveryIsRetried(t *testing.T) {
-	addr := closedAddr(t)
+	addr := refusedAddr(t)
 	root := writeNestedSettings(t, map[string]map[string]any{"acme": databaseSettings(addr, "default")})
 	a := newApp(t, testConfig(t, root), Options{})
 	fake := newFakeClickHouse(t, a, map[string][]string{"default": {"events"}})
 	a.discoveries.backoff = 10 * time.Millisecond
 
 	logs := logtest.Capture(t, slog.LevelWarn)
-	// No fake names moved_db: its discovery dials the closed port.
+	// No fake names moved_db: its discovery dials the refusing port.
 	rewriteSettings(t, filepath.Join(root, "acme"), databaseSettings(addr, "moved_db"))
 	_, adopted := a.tenants.Reload("test")
 	require.True(t, adopted)
@@ -2379,7 +2379,7 @@ func (c *registryAtInvalidation) InvalidateTenant(ctx context.Context, id tenant
 // database's schema.
 func TestReload_MovedTenantRegistryIsDroppedBeforeTheCacheInvalidation(t *testing.T) {
 	t.Parallel()
-	addr := closedAddr(t)
+	addr := refusedAddr(t)
 	root := writeNestedSettings(t, map[string]map[string]any{"acme": databaseSettings(addr, "default")})
 	a := newApp(t, testConfig(t, root), Options{})
 	newFakeClickHouse(t, a, map[string][]string{"default": {"events"}, "moved_db": {"orders"}})
