@@ -70,15 +70,15 @@ func TestNATSFixture_ReservesAgainstTheShippedFileStore(t *testing.T) {
 func TestWriteNATSManifests_ConsumerSettings(t *testing.T) {
 	t.Parallel()
 	var b bytes.Buffer
-	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1, Shards: 2, AckWait: 90 * time.Second, MaxAckPending: 2000}}))
+	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1, Shards: 2, AckWait: 90 * time.Second}}))
 	assert.Equal(t, 2, strings.Count(b.String(), "ackWait: 1m30s\n"))
-	assert.Equal(t, 2, strings.Count(b.String(), "maxAckPending: 2000\n"))
-	assert.Contains(t, b.String(), "--ack-wait 1m30s --max-ack-pending 2000\n")
+	assert.Equal(t, 2, strings.Count(b.String(), "maxAckPending: -1\n"), "a shard durable has no cap on unacked rows, whatever the worker's own budget")
+	assert.Contains(t, b.String(), "--ack-wait 1m30s\n")
 	b.Reset()
 	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1, Shards: 1}}))
 	assert.Contains(t, b.String(), "ackWait: 1m\n", "zero takes the default")
 	assert.NotContains(t, b.String(), "--ack-wait", "a default is not recorded")
-	for _, bad := range []NATSTopology{{AckWait: -time.Second}, {MaxAckPending: -1}, {Prefetch: -1}} {
+	for _, bad := range []NATSTopology{{AckWait: -time.Second}, {Prefetch: -1}} {
 		assert.Error(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: bad}), "%+v", bad)
 	}
 }

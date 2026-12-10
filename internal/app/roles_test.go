@@ -154,7 +154,7 @@ func TestNew_OpsOnlyReadiness(t *testing.T) {
 // api role, which has no schema registry to start over.
 func TestReload_OpsOnlyMovedTenant(t *testing.T) {
 	t.Parallel()
-	addr := closedAddr(t)
+	addr := refusedAddr(t)
 	dir := writeSettings(t, databaseSettings(addr, "default"))
 	cfg := testConfig(t, dir)
 	cfg.Roles = []config.Role{config.RoleIngest}

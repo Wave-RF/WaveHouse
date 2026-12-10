@@ -8,6 +8,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Wave-RF/WaveHouse/internal/chconn"
+	"github.com/Wave-RF/WaveHouse/internal/mq"
+	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
 
 // noJitter makes every spread 0, so a delay is exactly half its step.
@@ -263,4 +265,119 @@ func TestBackoff_ReleaseProbeOnlyTheProbeStillOut(t *testing.T) {
 	b.releaseProbe(second)
 	_, ok = b.allow(now, testCap)
 	assert.True(t, ok, "its holder hands it back, and the next flush takes it")
+}
+
+type fakeRetrier struct {
+	match func(mq.Topic) bool
+	rows  int
+}
+
+func (r *fakeRetrier) RetryNow(match func(mq.Topic) bool) int {
+	r.match = match
+	return r.rows
+}
+
+// A backoff that closes asks the queue for the rows handed back to wait for
+// it: every tenant's on the pool when the pool recovered, the one table's
+// when the table did, and nothing when no backoff was open.
+func TestCloseBackoff_AsksTheQueueForTheRowsThatWaited(t *testing.T) {
+	t.Parallel()
+	shared := chconn.Target{URL: "http://ch-a", Database: "db"}
+	targets := map[tenant.ID]chconn.Target{"acme": shared, "globex": shared, "initech": {URL: "http://ch-b", Database: "db"}}
+	r := &fakeRetrier{rows: 3}
+	now := time.Unix(1000, 0)
+	w := &IngestWorker{retrier: r, now: func() time.Time { return now }, target: func(id tenant.ID) chconn.Target { return targets[id] }}
+
+	pool, table := w.backoffs.forTarget(shared), w.backoffs.forTable(shared, "events")
+	w.closeBackoff(t.Context(), pool, "acme", "events", shared, "ClickHouse")
+	assert.Nil(t, r.match, "nothing was backing off")
+
+	pool.fail(now, time.Second)
+	w.closeBackoff(t.Context(), pool, "acme", "events", shared, "ClickHouse")
+	require.NotNil(t, r.match)
+	assert.True(t, r.match(mq.Topic{Tenant: "acme", Table: "events"}))
+	assert.True(t, r.match(mq.Topic{Tenant: "globex", Table: "orders"}), "another tenant on the same ClickHouse")
+	assert.False(t, r.match(mq.Topic{Tenant: "initech", Table: "events"}), "another ClickHouse")
+
+	r.match = nil
+	table.fail(now, time.Second)
+	w.closeBackoff(t.Context(), table, "acme", "events", shared, "the table")
+	require.NotNil(t, r.match)
+	assert.True(t, r.match(mq.Topic{Tenant: "globex", Table: "events"}), "the table by name, on the pool")
+	assert.False(t, r.match(mq.Topic{Tenant: "acme", Table: "orders"}))
+	assert.False(t, r.match(mq.Topic{Tenant: "initech", Table: "events"}))
+
+	// The pool recovers while one of its tables is still refused on its own:
+	// that table's rows would only be handed back again, so they are not
+	// asked for; the pool's other tables' are.
+	r.match = nil
+	pool.fail(now, time.Second)
+	table.fail(now, time.Second)
+	w.closeBackoff(t.Context(), pool, "acme", "orders", shared, "ClickHouse")
+	require.NotNil(t, r.match)
+	assert.False(t, r.match(mq.Topic{Tenant: "acme", Table: "events"}), "still backing off on its own")
+	assert.False(t, r.match(mq.Topic{Tenant: "globex", Table: "events"}), "the same table of the pool")
+	assert.True(t, r.match(mq.Topic{Tenant: "acme", Table: "orders"}))
+	w.closeBackoff(t.Context(), table, "acme", "events", shared, "the table")
+
+	// The table recovers, and a flush beside it has opened the pool's backoff
+	// since: nothing is asked for until the pool closes.
+	r.match = nil
+	table.fail(now, time.Second)
+	table.succeed(now)
+	pool.fail(now, time.Second)
+	w.retryNow(shared, "events")
+	require.NotNil(t, r.match)
+	assert.False(t, r.match(mq.Topic{Tenant: "acme", Table: "events"}), "the pool is backing off again")
+	pool.succeed(now)
+
+	// A queue with no retrier: its rows are back within the backoff.
+	w.retrier = nil
+	pool.fail(now, time.Second)
+	w.closeBackoff(t.Context(), pool, "acme", "events", shared, "ClickHouse")
+}
+
+// A tenant whose rows were handed back for having no ingest limits has them
+// asked for once, when a row of its is first seen with limits again; less
+// the tables a backoff still keeps waiting. A tenant never turned away asks
+// for nothing.
+func TestNowConfigured_AsksForTheRowsThatWaitedForLimits(t *testing.T) {
+	t.Parallel()
+	on := chconn.Target{URL: "http://ch-a", Database: "db"}
+	r := &fakeRetrier{rows: 4}
+	now := time.Unix(1000, 0)
+	w := &IngestWorker{retrier: r, now: func() time.Time { return now }, target: func(tenant.ID) chconn.Target { return on }}
+
+	w.nowConfigured(t.Context(), "acme")
+	assert.Nil(t, r.match, "never turned away")
+
+	w.markUnconfigured("acme")
+	w.markUnconfigured("acme")
+	assert.EqualValues(t, 1, w.unconfiguredN.Load())
+	w.nowConfigured(t.Context(), "globex")
+	assert.Nil(t, r.match, "another tenant")
+
+	w.backoffs.forTable(on, "orders").fail(now, time.Second)
+	w.nowConfigured(t.Context(), "acme")
+	require.NotNil(t, r.match)
+	assert.True(t, r.match(mq.Topic{Tenant: "acme", Table: "events"}))
+	assert.False(t, r.match(mq.Topic{Tenant: "globex", Table: "events"}))
+	assert.False(t, r.match(mq.Topic{Tenant: "acme", Table: "orders"}), "its own backoff asks for it when it closes")
+	assert.Zero(t, w.unconfiguredN.Load())
+
+	r.match = nil
+	w.nowConfigured(t.Context(), "acme")
+	assert.Nil(t, r.match, "asked for once")
+
+	// With the pool itself backing off, nothing is asked for.
+	w.markUnconfigured("acme")
+	w.backoffs.forTarget(on).fail(now, time.Second)
+	w.nowConfigured(t.Context(), "acme")
+	require.NotNil(t, r.match)
+	assert.False(t, r.match(mq.Topic{Tenant: "acme", Table: "events"}))
+
+	// A queue with no retrier keeps no list.
+	w.retrier = nil
+	w.markUnconfigured("initech")
+	assert.Zero(t, w.unconfiguredN.Load())
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -50,12 +51,12 @@ const (
 )
 
 // CreateConsumer finds the operator's shard durables — it never creates one
-// — and checks each against cfg: its ack_wait must cover cfg.AckWait and its
-// max_ack_pending must be set, else ErrConsumerMismatch. cfg.Units picks the
-// units (nil: every one, the extras still draining included). A durable name
-// that does not map to the operator's, or a configured unit whose durable or
-// stream is gone, is ErrConsumerNotFound; an extra whose durable is gone by
-// now is skipped.
+// — and checks each against cfg: its ack_wait must cover cfg.AckWait and a
+// configured unit's must have no max_ack_pending, else ErrConsumerMismatch.
+// cfg.Units picks the units (nil: every one, the extras still draining
+// included). A durable name that does not map to the operator's, or a
+// configured unit whose durable or stream is gone, is ErrConsumerNotFound;
+// an extra whose durable is gone by now is skipped.
 func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (Consumer, error) {
 	if _, ok := e.durable(cfg.Durable); !ok {
 		return nil, fmt.Errorf("consumer %q: %w: the ingest durables are %s-<shard>", cfg.Durable, ErrConsumerNotFound, e.topo.IngestConsumer)
@@ -65,7 +66,7 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 		configured, extra := e.IngestUnits()
 		names = slices.Concat(configured, extra)
 	}
-	c := &externalConsumer{e: e, ctx: ctx, whole: cfg.Units == nil, maxHeld: cfg.MaxHeld, failed: make(chan error, 1)}
+	c := &externalConsumer{e: e, ctx: ctx, whole: cfg.Units == nil, maxHeld: cfg.MaxHeld, failed: make(chan error, 1), spread: rand.Float64}
 	for _, name := range names {
 		u, extra, ok := e.unit(name)
 		if !ok {
@@ -88,13 +89,16 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 		if have.AckWait < cfg.AckWait {
 			return nil, fmt.Errorf("consumer %s: %w: ack_wait %s is shorter than the %s asked for", name, ErrConsumerMismatch, have.AckWait, cfg.AckWait)
 		}
-		if have.MaxAckPending <= 0 {
-			return nil, fmt.Errorf("consumer %s: %w: max_ack_pending must be set", name, ErrConsumerMismatch)
+		// A cap on its unacked rows lets the rows one tenant's ClickHouse
+		// refuses, waiting out their retries, stop the shard's other tables
+		// (#702). An extra keeps what it was created with while it drains.
+		if !extra && have.MaxAckPending != -1 {
+			return nil, fmt.Errorf("consumer %s: %w: max_ack_pending is %d, and must be -1 (no limit)", name, ErrConsumerMismatch, have.MaxAckPending)
 		}
 		if extra {
 			slog.Info("mq: draining a shard durable outside the configured ones", "component", "nats", "unit", name, "pending", h.CachedInfo().NumPending)
 		}
-		c.parts = append(c.parts, &consumerPart{unit: u, extra: extra, h: h, ackWait: have.AckWait})
+		c.parts = append(c.parts, &consumerPart{unit: u, extra: extra, h: h, ackWait: have.AckWait, waiting: &e.waiting})
 	}
 	return c, nil
 }
@@ -119,6 +123,9 @@ type externalConsumer struct {
 	maxHeld func() int
 	parts   []*consumerPart
 	failed  chan error
+	// spread is the share of itself each redelivery delay is lengthened by,
+	// 0 to 1 (redeliveryDelay); random, and a test's to fix.
+	spread func() float64
 	// reported and stopped keep failed to one error, none after stop.
 	reported, stopped atomic.Bool
 }
@@ -138,6 +145,14 @@ type consumerPart struct {
 
 	share   int
 	maxHeld func() int
+
+	// waiting is the broker's record of the rows handed back with a delay
+	// (RetryNow), this unit's among them until its renewals end. ackPrefix,
+	// its rows' ack subject up to the delivery, and forgotten are that
+	// record's, under its lock.
+	waiting   *waitingRows
+	ackPrefix string
+	forgotten bool
 
 	mu sync.Mutex
 	// queue is fetched and not yet handed to the handler; held is fetched
@@ -173,8 +188,15 @@ func signal(ch chan struct{}) {
 	}
 }
 
-func (p *consumerPart) halt()        { p.haltOnce.Do(func() { close(p.halting) }) }
-func (p *consumerPart) endRenewals() { p.endOnce.Do(func() { close(p.end) }) }
+func (p *consumerPart) halt() { p.haltOnce.Do(func() { close(p.halting) }) }
+func (p *consumerPart) endRenewals() {
+	p.endOnce.Do(func() {
+		close(p.end)
+		if p.waiting != nil {
+			p.waiting.forget(p, true)
+		}
+	})
+}
 
 func (p *consumerPart) halted() bool {
 	select {
@@ -378,6 +400,7 @@ func (c *externalConsumer) pull(part *consumerPart) bool {
 		batch, err := part.h.Fetch(n, jetstream.FetchMaxWait(fetchExpiry), jetstream.FetchPriorityGroup(natsPriorityGroup))
 		if err == nil {
 			for m := range batch.Messages() {
+				c.forgetWaiting(part, m)
 				part.enqueue(m)
 			}
 			err = batch.Error()
@@ -389,6 +412,9 @@ func (c *externalConsumer) pull(part *consumerPart) bool {
 			// Another puller holds the pin, or the consumer's leader moved:
 			// the next pull tries again, and nothing is lost.
 			noAnswers = 0
+			if errors.Is(err, jetstream.ErrPinIDMismatch) {
+				part.waiting.forget(part, false)
+			}
 			slog.Debug("mq: shard delivery paused", "component", "nats", "unit", part.unit.id(), "reason", err)
 		case errors.Is(err, nats.ErrNoResponders):
 			if noAnswers++; noAnswers >= noAnswersBeforeCheck && c.gone(part) {
@@ -519,6 +545,7 @@ func (c *externalConsumer) renew(part *consumerPart, pin string) bool {
 		if cur := part.pin.Load(); cur != nil && *cur == pin {
 			part.pin.Store(nil)
 		}
+		part.waiting.forget(part, false)
 		slog.Debug("mq: a shard's pin was lost while it fetched nothing", "component", "nats", "unit", part.unit.id())
 	}
 	// 408 (nothing waiting), 409 over max_bytes (a row held back) or a
@@ -571,7 +598,9 @@ func (c *externalConsumer) end(part *consumerPart, reason error) {
 }
 
 // deliver hands part's fetched rows to handler, in order, each counted
-// against the unit's cap until it settles or its ack_wait passes.
+// against the unit's cap until it settles or its ack_wait passes. A row
+// handed back with a delay waits for its next delivery as redeliveryDelay
+// says.
 func (c *externalConsumer) deliver(part *consumerPart, handler func(*Message)) {
 	for {
 		f, ok := part.next()
@@ -581,11 +610,39 @@ func (c *externalConsumer) deliver(part *consumerPart, handler func(*Message)) {
 		m := f.m
 		msg := c.e.wrapMsg(observability.ExtractHeaders(c.ctx, m.Headers()), m)
 		msg.Timestamp = f.at // when it was fetched, not when its turn came
+		var deliveries, seq uint64
+		if meta, err := m.Metadata(); err == nil {
+			deliveries, seq = meta.NumDelivered, meta.Sequence.Stream
+		}
+		msg.nakDelayFn = func(d time.Duration) error {
+			wait := redeliveryDelay(d, deliveries, c.spread())
+			err := m.NakWithDelay(wait)
+			if err == nil && wait > 0 && seq > 0 {
+				part.waiting.handedBack(part, msg.topicKey, seq, m.Reply())
+			}
+			return err
+		}
 		letGo := sync.OnceFunc(part.settle)
 		expire := time.AfterFunc(part.ackWait, letGo)
 		msg.OnSettled(func() { expire.Stop(); letGo() })
 		handler(msg)
 	}
+}
+
+// forgetWaiting takes a row part has fetched again off the rows waiting out
+// a delay (RetryNow), as soon as it is fetched and not when its turn with the
+// handler comes: a nak sent for it from then on would have the server
+// deliver it once more while this process holds it.
+func (c *externalConsumer) forgetWaiting(part *consumerPart, m jetstream.Msg) {
+	meta, err := m.Metadata()
+	if err != nil || meta.NumDelivered <= 1 {
+		return
+	}
+	key, ok := natsTopicKey(c.e.topo.Prefix, m.Subject())
+	if !ok {
+		key = m.Subject()
+	}
+	part.waiting.delivered(part, key, meta.Sequence.Stream)
 }
 
 // takeOver resets every unit no one holds that has rows awaiting an ack,

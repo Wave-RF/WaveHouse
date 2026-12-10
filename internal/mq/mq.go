@@ -257,10 +257,13 @@ type ConsumerConfig struct {
 	// AckWait is the redelivery timeout: a message not acked within it is
 	// delivered again.
 	AckWait time.Duration
-	// MaxAckPending caps unacked messages broker-side, per delivery unit (a
-	// tenant's queue, or the partition that holds it): delivery from a unit
-	// pauses when its unacked messages hit it (backpressure), and no other
-	// unit's does.
+	// MaxAckPending caps unacked messages broker-side, per delivery unit,
+	// on a broker whose units each serve one tenant (the embedded one's
+	// queues): delivery from a unit pauses when its unacked messages hit it
+	// (backpressure), and no other unit's does. A Sharded broker's units
+	// serve many tenants and have no such cap, since one tenant's messages
+	// waiting to be retried would stop the others' at it; MaxHeld bounds
+	// what this process holds of them.
 	MaxAckPending int
 	// MaxHeld, when set, caps the messages each unit of a Sharded broker's
 	// queue has delivered to this process and not yet had settled: at the
@@ -301,10 +304,10 @@ type Sharded interface {
 type UnitState struct {
 	Unit string
 	// Pending is the rows stored and not yet delivered; AckPending the rows
-	// delivered and awaiting a settlement, which the broker caps at
-	// MaxAckPending, delivering nothing more from the unit while it is
-	// reached; Redelivered the rows among them delivered more than once.
-	Pending, AckPending, MaxAckPending, Redelivered int
+	// delivered and not yet acked, the ones handed back and waiting to be
+	// delivered again among them; Redelivered the rows among them delivered
+	// more than once.
+	Pending, AckPending, Redelivered int
 	// Held reports a consumer holding the unit, or one that received from
 	// it or settled a message of it recently enough to be judged live.
 	Held bool
@@ -337,6 +340,19 @@ type Halter interface {
 	Halt()
 }
 
+// Retrier is implemented by a broker that can deliver a row again ahead of
+// the delay its consumer handed it back with (Message.NakWithDelay), where
+// the broker makes that delay longer than the consumer asked: once whatever
+// refused the row takes rows again, there is nothing left to wait for.
+type Retrier interface {
+	// RetryNow asks for the rows this process handed back with a delay, on
+	// the topics match names, to be delivered again now, and reports how
+	// many. Best effort: a row the broker no longer remembers, or whose
+	// unit this process has given up, waits its delay out. It does not
+	// block on the broker.
+	RetryNow(match func(Topic) bool) int
+}
+
 // ErrUnitHeld is ResetOrphaned's answer while a consumer still holds the
 // unit, or has received from it or settled a message of it too recently to
 // be judged gone.
@@ -344,7 +360,7 @@ var ErrUnitHeld = errors.New("unit held by a consumer")
 
 // ErrConsumerMismatch is CreateConsumer's answer when a consumer the broker's
 // operator owns no longer fits the ConsumerConfig: its ack_wait is shorter,
-// or its max_ack_pending unset.
+// or it has a max_ack_pending, which a Sharded broker's units must not.
 var ErrConsumerMismatch = errors.New("consumer does not match its config")
 
 // ErrUnitsUnsupported is CreateConsumer's answer to a ConsumerConfig naming

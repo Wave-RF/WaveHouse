@@ -217,6 +217,20 @@ func TestSharedCache_IngestOnOneInstanceInvalidatesAnother(t *testing.T) {
 	}
 }
 
+// localHit queries table until the answer comes from the local cache, and
+// returns it. The local cache takes a fill in the background (ristretto
+// buffers its sets), so the query right after a fill can still miss.
+func localHit(t *testing.T, base, table, msg string) string {
+	t.Helper()
+	var body string
+	require.Eventually(t, func() bool {
+		status, xc, got, err := tryStructuredQuery(base, table)
+		body = got
+		return err == nil && status == http.StatusOK && xc == "HIT"
+	}, 5*time.Second, 10*time.Millisecond, msg)
+	return body
+}
+
 // The same lifecycle on the default backend, against the suite's own app
 // (cache.backend=local), which e2e no longer runs: a fill is a hit, and an
 // ingest invalidates it, so the first answer carrying the new row is a miss
@@ -231,9 +245,7 @@ func TestLocalCache_IngestInvalidates(t *testing.T) {
 		require.Equal(t, http.StatusOK, status, body)
 		require.Equal(t, "MISS", xc)
 		filled := time.Now()
-		status, xc, _ = structuredQuery(t, base, table)
-		require.Equal(t, http.StatusOK, status)
-		require.Equal(t, "HIT", xc)
+		localHit(t, base, table, "a fill is a hit")
 
 		ingestRow(t, base, table, "u1")
 		var seenAt time.Time
@@ -248,10 +260,7 @@ func TestLocalCache_IngestInvalidates(t *testing.T) {
 		}, 30*time.Second, 100*time.Millisecond, "the ingested row is never served")
 		if seenAt.Sub(filled) < minCacheTTL-time.Second {
 			assert.Equal(t, "MISS", xc, "the first answer carrying the new row is a refill")
-			status, xc, body = structuredQuery(t, base, table)
-			require.Equal(t, http.StatusOK, status)
-			assert.Equal(t, "HIT", xc, "the refill is cached again")
-			assert.Contains(t, body, "u1")
+			assert.Contains(t, localHit(t, base, table, "the refill is cached again"), "u1")
 			return
 		}
 		require.Less(t, round, 3, "the new row was served only once the stale entry could have expired, in every round: the ingest never invalidated it, or ingest is too slow here to tell")

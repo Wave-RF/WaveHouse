@@ -45,11 +45,12 @@ type MQ struct {
 	// that runs more INSERTs, or waited behind its table's previous one,
 	// stops that margin ahead of it (internal/ingest).
 	AckWait time.Duration `yaml:"ack_wait" env:"WH_MQ_ACK_WAIT"`
-	// MaxAckPending caps the rows delivered and not yet acked, per delivery
-	// unit — a tenant's embedded queue, or a shard of the operator's
-	// partitions, shared by the tenants in it: delivery from the unit pauses
-	// at it. The worker holds every delivered row until its batch is acked,
-	// so this bounds its memory per unit.
+	// MaxAckPending caps the rows delivered and not yet acked: per tenant
+	// queue on the embedded broker, where delivery from the queue pauses at
+	// it; under nats it is the rows an ingest process holds, shared out over
+	// its shards, whose durables have no cap of their own. The worker holds
+	// every delivered row until its batch is acked, so this bounds its
+	// memory.
 	MaxAckPending int `yaml:"max_ack_pending" env:"WH_MQ_MAX_ACK_PENDING"`
 	// Prefetch is how many rows the worker's consumer fetches ahead of the
 	// batches, split across the units it consumes; at most MaxAckPending.

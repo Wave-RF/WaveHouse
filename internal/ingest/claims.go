@@ -164,6 +164,14 @@ type claimingQueue struct {
 	cfg ClaimConfig
 }
 
+// RetryNow implements mq.Retrier where the queue does; 0 where it does not.
+func (q *claimingQueue) RetryNow(match func(mq.Topic) bool) int {
+	if r, ok := q.sq.(mq.Retrier); ok {
+		return r.RetryNow(match)
+	}
+	return 0
+}
+
 // CreateConsumer checks every configured unit's durable now, as a consumer
 // of all of them would, so a missing one still refuses boot; units are bound
 // one by one as they are claimed.
@@ -806,17 +814,12 @@ func registerClaimGauges(l *claimLoop) (metric.Registration, error) {
 		return nil, err
 	}
 	ackPending, err := meter.Int64ObservableGauge("wavehouse_ingest_shard_ack_pending",
-		metric.WithDescription("Rows delivered from the shard and awaiting an ack or a nak, as the lowest-ranked member last read it; at wavehouse_ingest_shard_max_ack_pending the broker delivers nothing more from the shard"))
-	if err != nil {
-		return nil, err
-	}
-	maxAckPending, err := meter.Int64ObservableGauge("wavehouse_ingest_shard_max_ack_pending",
-		metric.WithDescription("The shard durable's max_ack_pending, as the lowest-ranked member last read it"))
+		metric.WithDescription("Rows delivered from the shard and not yet acked, the ones handed back and waiting to be delivered again among them, as the lowest-ranked member last read it. A shard durable has no cap on them, so the rows one tenant's ClickHouse refuses wait here without stopping the shard's other tables"))
 	if err != nil {
 		return nil, err
 	}
 	redelivered, err := meter.Int64ObservableGauge("wavehouse_ingest_shard_redelivered",
-		metric.WithDescription("Rows delivered from the shard more than once that still await an ack or a nak, as the lowest-ranked member last read it"))
+		metric.WithDescription("Rows delivered from the shard more than once and not yet acked, as the lowest-ranked member last read it: rows being retried, or taken over from a process that died"))
 	if err != nil {
 		return nil, err
 	}
@@ -837,12 +840,11 @@ func registerClaimGauges(l *claimLoop) (metric.Registration, error) {
 			for _, s := range *states {
 				o.ObserveInt64(pending, int64(s.Pending), shardAttr(s.Unit))
 				o.ObserveInt64(ackPending, int64(s.AckPending), shardAttr(s.Unit))
-				o.ObserveInt64(maxAckPending, int64(s.MaxAckPending), shardAttr(s.Unit))
 				o.ObserveInt64(redelivered, int64(s.Redelivered), shardAttr(s.Unit))
 			}
 		}
 		return nil
-	}, owned, members, unowned, held, ownedShard, pending, ackPending, maxAckPending, redelivered)
+	}, owned, members, unowned, held, ownedShard, pending, ackPending, redelivered)
 }
 
 // shardAttr labels a per-shard series: bounded by the unit count, never by

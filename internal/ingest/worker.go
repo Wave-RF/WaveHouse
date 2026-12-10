@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wave-RF/WaveHouse/internal/cache"
@@ -62,6 +63,15 @@ type IngestWorker struct {
 		mq.DeadLetterer
 		mq.Recorder
 	}
+	// retrier, where the queue has one, delivers again the rows handed back
+	// to wait once their ClickHouse or table takes rows again (retryNow).
+	retrier mq.Retrier
+	// unconfigured is the tenants whose rows were handed back for having no
+	// ingest limits, until a row of theirs is seen with some (nowConfigured);
+	// unconfiguredN counts them, so the per-batch check costs one atomic
+	// load while there is none.
+	unconfigured  sync.Map
+	unconfiguredN atomic.Int32
 	// failed carries the one error that ends the worker on its own — the
 	// consumer could not start, or delivery ended underneath it. Buffered so
 	// the dispatch loop never blocks on a caller that has already gone.
@@ -182,8 +192,10 @@ type Limits struct {
 	// delay doubles from a second up to it. The backoff is per pool, which
 	// the tenants on one ClickHouse tuple share: a window opens under the
 	// cap of the tenant whose flush met the failure, and any tenant whose
-	// rows meet it cuts it to its own, so none waits longer than its own
-	// cap (backoff.adopt).
+	// rows meet it cuts it to its own, so none is asked to wait longer than
+	// its own cap (backoff.adopt). The external NATS broker makes a row
+	// handed back again and again wait longer than it was asked to
+	// (internal/mq/redelivery.go).
 	RetryBackoffMax time.Duration
 }
 
@@ -202,10 +214,12 @@ type Limits struct {
 type ConsumerSettings struct {
 	// AckWait is the redelivery timeout.
 	AckWait time.Duration
-	// MaxAckPending is the server-side cap on a delivery unit's unacked
-	// messages — a tenant's embedded queue, or a shard of the operator's
-	// partitions; it suspends that unit's delivery when hit (backpressure),
-	// and no other unit's. The worker holds every delivered row until its
+	// MaxAckPending is the cap on a delivery unit's unacked messages: on
+	// the embedded queue the server's, per tenant queue, which suspends that
+	// unit's delivery when hit (backpressure), and no other unit's; over a
+	// shard of the operator's partitions, which has no server-side cap, the
+	// budget of unsettled rows the process shares out over its shards
+	// (ClaimConfig.MaxHeld). The worker holds every delivered row until its
 	// batch is acked, so while ClickHouse stalls it can hold up to this many
 	// rows per unit: the in-memory bound grows with the units served.
 	MaxAckPending int
@@ -275,6 +289,7 @@ func StartIngestWorker(
 		consumer:   consumer,
 		dlqEnabled: dlqEnabled,
 	}
+	worker.retrier, _ = queue.(mq.Retrier)
 
 	zeroWorkerCounters()
 
@@ -679,9 +694,12 @@ func (b *tableBatcher) add(ctx context.Context, pm parsedMsg) {
 				// wait — settled, so it holds no shard's share — to be written
 				// once a reload adopts valid limits. The reload's error and the
 				// retry counter say so; nothing is parked.
+				b.w.markUnconfigured(pm.tenant)
 				b.w.retryLater(withMetricTenant(ctx, pm.tenant, t), b.table, []parsedMsg{pm}, b.w.consumer.AckWait, "unconfigured")
 				return
 			}
+		} else {
+			b.w.nowConfigured(ctx, pm.tenant)
 		}
 		// A tenant with no limits and no pool — no longer served, or served
 		// with both refused — has its rows flushed at once, zero limits, to
@@ -982,14 +1000,19 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 		}
 		class := chconn.Classify(err)
 		failed, scope := pool, "ClickHouse"
-		if chconn.TableScoped(err) {
-			// The server answered for the table alone: the pool is up.
+		tableScoped := chconn.TableScoped(err)
+		if tableScoped {
 			failed, scope = table, "the table"
-			w.closeBackoff(ctx, pool, id, tableName, t.URL, "ClickHouse")
 		} else {
 			table.releaseProbe(tableProbe)
 		}
 		wait, first, log := failed.fail(w.clock(), lim.RetryBackoffMax)
+		if tableScoped {
+			// The server answered for the table alone: the pool is up. After
+			// the table's own backoff has opened, so that the rows the pool
+			// kept waiting are asked for again without this table's.
+			w.closeBackoff(ctx, pool, id, tableName, t, "ClickHouse")
+		}
 		if log {
 			msg := scope + " cannot take inserts, retrying with backoff; no row goes to the DLQ"
 			if !first {
@@ -1001,17 +1024,81 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 		w.retryLater(ctx, tableName, unsettled, wait, class.String())
 		return
 	}
-	w.closeBackoff(ctx, pool, id, tableName, t.URL, "ClickHouse")
-	w.closeBackoff(ctx, table, id, tableName, t.URL, "the table")
+	w.closeBackoff(ctx, pool, id, tableName, t, "ClickHouse")
+	w.closeBackoff(ctx, table, id, tableName, t, "the table")
 }
 
-// closeBackoff closes bo after an answer that was not an outage, logging the
-// recovery when it was open.
-func (w *IngestWorker) closeBackoff(ctx context.Context, bo *backoff, id tenant.ID, tableName, url, scope string) {
-	if recovered, lasted := bo.succeed(w.clock()); recovered {
-		slog.InfoContext(ctx, scope+" is taking inserts again", "tenant", id, "table", tableName,
-			"clickhouse", url, "outage", lasted)
+// closeBackoff closes bo, t's pool's or (scope "the table") tableName's on
+// it, after an answer that was not an outage. When it was open it logs the
+// recovery and asks the queue for the rows that were handed back to wait.
+func (w *IngestWorker) closeBackoff(ctx context.Context, bo *backoff, id tenant.ID, tableName string, t chconn.Target, scope string) {
+	recovered, lasted := bo.succeed(w.clock())
+	if !recovered {
+		return
 	}
+	only := ""
+	if scope == "the table" {
+		only = tableName
+	}
+	rows := w.retryNow(t, only)
+	slog.InfoContext(ctx, scope+" is taking inserts again", "tenant", id, "table", tableName,
+		"clickhouse", t.URL, "outage", lasted, "rows_retried_now", rows)
+}
+
+// retryNow asks the queue, where it can (mq.Retrier), to deliver again now
+// the rows handed back to wait for t's pool — every tenant's on it, or with
+// table only that table's — and reports how many. A table is left out while
+// the pool's backoff or its own is open, which a flush beside this one may
+// have opened since this one's answer: its rows would only be handed back
+// again, and the backoff asks for them when it closes. A queue that keeps to the
+// delay the worker asks for has no need: its rows are back within the
+// backoff that just closed. One that lengthens it (external NATS) would have
+// them wait on after there is nothing to wait for.
+func (w *IngestWorker) retryNow(t chconn.Target, table string) int {
+	if w.retrier == nil {
+		return 0
+	}
+	pool := keyOf(t, "")
+	return w.retrier.RetryNow(func(topic mq.Topic) bool {
+		if table != "" && topic.Table != table {
+			return false
+		}
+		on := w.target(topic.Tenant)
+		return keyOf(on, "") == pool && !w.backoffs.isOpen(on, "") && !w.backoffs.isOpen(on, topic.Table)
+	})
+}
+
+// markUnconfigured notes that id's rows are being handed back to wait for
+// ingest limits, where the queue can deliver them again early.
+func (w *IngestWorker) markUnconfigured(id tenant.ID) {
+	if w.retrier == nil {
+		return
+	}
+	if _, was := w.unconfigured.LoadOrStore(id, struct{}{}); !was {
+		w.unconfiguredN.Add(1)
+	}
+}
+
+// nowConfigured is called with a tenant a batch has just found limits for.
+// If its rows were handed back for having none, a reload has given it some
+// since, and the first row to arrive after it — a new one, or a waiting one
+// whose delay ran out — asks the queue for the rest (mq.Retrier), less the
+// tables a backoff still keeps waiting, which that backoff asks for when it
+// closes. The reload itself does not ask: it adopts every tenant whose
+// folder is valid, changed or not.
+func (w *IngestWorker) nowConfigured(ctx context.Context, id tenant.ID) {
+	if w.unconfiguredN.Load() == 0 {
+		return
+	}
+	if _, was := w.unconfigured.LoadAndDelete(id); !was {
+		return
+	}
+	w.unconfiguredN.Add(-1)
+	on := w.target(id)
+	rows := w.retrier.RetryNow(func(topic mq.Topic) bool {
+		return topic.Tenant == id && !w.backoffs.isOpen(on, "") && !w.backoffs.isOpen(on, topic.Table)
+	})
+	slog.InfoContext(ctx, "tenant has ingest limits again; its waiting rows are asked for", "tenant", id, "rows_retried_now", rows)
 }
 
 // groupByColumns splits a table's batch by column list. Arrival order is

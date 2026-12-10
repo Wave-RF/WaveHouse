@@ -101,6 +101,8 @@ type ExternalNATS struct {
 	hist historyWriter
 	// apiPrefix is the JetStream API's subject prefix, the domain's if set.
 	apiPrefix string
+	// waiting is the rows its consumers handed back with a delay (RetryNow).
+	waiting waitingRows
 	// activeWithin overrides each durable's pinned_ttl as the window
 	// recentlyActive reads (tests).
 	activeWithin time.Duration
@@ -833,10 +835,10 @@ func (e *ExternalNATS) ResetOrphaned(ctx context.Context, name string) (bool, er
 }
 
 // UnitStates implements Sharded: each durable's pending, ack-pending and
-// redelivered counts, its max_ack_pending, and whether a client holds its
-// pin or was active on it within its pinned_ttl. A live owner keeps its pin
-// by pulling, even with nothing more to fetch, so a unit with rows and no
-// holder has nobody writing it.
+// redelivered counts, and whether a client holds its pin or was active on it
+// within its pinned_ttl. A live owner keeps its pin by pulling, even with
+// nothing more to fetch, so a unit with rows and no holder has nobody
+// writing it.
 func (e *ExternalNATS) UnitStates(ctx context.Context) ([]UnitState, error) {
 	units := slices.Clone(e.units)
 	if xs := e.extras.Load(); xs != nil {
@@ -853,12 +855,11 @@ func (e *ExternalNATS) UnitStates(ctx context.Context) ([]UnitState, error) {
 		}
 		info := c.CachedInfo()
 		states = append(states, UnitState{
-			Unit:          u.id(),
-			Pending:       int(min(info.NumPending, uint64(math.MaxInt))), //nolint:gosec // G115: clamped
-			AckPending:    info.NumAckPending,
-			MaxAckPending: info.Config.MaxAckPending,
-			Redelivered:   info.NumRedelivered,
-			Held:          pinnedClient(info) != "" || e.recentlyActive(info),
+			Unit:        u.id(),
+			Pending:     int(min(info.NumPending, uint64(math.MaxInt))), //nolint:gosec // G115: clamped
+			AckPending:  info.NumAckPending,
+			Redelivered: info.NumRedelivered,
+			Held:        pinnedClient(info) != "" || e.recentlyActive(info),
 		})
 	}
 	return states, nil
