@@ -469,3 +469,29 @@ func TestDedupeWorker_StopHandsBackWhatItHolds(t *testing.T) {
 	assert.Empty(t, h.stage.ackedRecords())
 	assert.Empty(t, h.out.records())
 }
+
+// A worker stopped while its window holds claims it could not publish under
+// (the ingest queue cannot be reached) releases them: the ids can be claimed
+// at once by the next owner, which does not have to wait their lease out.
+func TestDedupeWorker_StopReleasesTheClaimsItHeld(t *testing.T) {
+	h := startDedupe(t, 1, nil)
+	h.out.fail = func(int) error { return mq.ErrUnavailable }
+	h.stage.deliver(events, "a", "1", 0)
+	h.stage.deliver(events, "b", "2", 0)
+	keys := []dedupe.Key{{Table: "events", ID: "1"}, {Table: "events", ID: "2"}}
+	require.Eventually(t, func() bool {
+		h.out.mu.Lock()
+		defer h.out.mu.Unlock()
+		return h.out.calls > 0
+	}, 10*time.Second, 2*time.Millisecond, "the window never reached its publish")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, h.stop(ctx))
+	claims, err := h.stores["acme"].Reserve(t.Context(), keys, time.Minute)
+	require.NoError(t, err)
+	for _, c := range claims {
+		assert.Equal(t, dedupe.Claimed, c.Status, "id %s was left in flight", c.Key.ID)
+	}
+	assert.Empty(t, h.stage.ackedRecords())
+}

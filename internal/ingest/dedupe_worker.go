@@ -295,18 +295,47 @@ func (w *dedupeWorker) drain(lane <-chan *mq.Message) {
 // so that the next owner need not wait their lease out. A record published
 // and not yet committed keeps its claim, which lapses: published again, the
 // ingest queue drops it by its idempotency key.
+//
+// The records go back first, which costs the broker nothing it would not
+// answer at once, and the claims after, a call to a tenant: a store that
+// cannot answer, which is what a held window is held for, must not keep the
+// records here past the stop's deadline.
 func (w *dedupeWorker) abandon(recs []dedupeRecord) {
+	var unpublished []*dedupeRecord
 	for i := range recs {
 		rec := &recs[i]
 		if rec.handedBack {
 			continue
 		}
-		if rec.claim.Status == dedupe.Claimed && !rec.published {
-			if err := w.stores(rec.topic.Tenant).Release(context.WithoutCancel(w.ctx), []dedupe.Claim{rec.claim}); err != nil {
-				slog.DebugContext(w.ctx, "dedupe: release failed while stopping; the id stays in flight until its lease ends", "tenant", rec.topic.Tenant, "error", err)
-			}
-		}
 		w.nak(rec.msg)
+		if rec.claim.Status == dedupe.Claimed && !rec.published {
+			unpublished = append(unpublished, rec)
+		}
+	}
+	w.release(unpublished)
+}
+
+// release gives up recs' claims, one call to each tenant's store, and
+// forgets them. A release that fails leaves its ids in flight until their
+// lease ends.
+func (w *dedupeWorker) release(recs []*dedupeRecord) {
+	byTenant := map[tenant.ID][]dedupe.Claim{}
+	var order []tenant.ID
+	for _, rec := range recs {
+		if rec.claim.Status != dedupe.Claimed {
+			continue
+		}
+		id := rec.topic.Tenant
+		if _, ok := byTenant[id]; !ok {
+			order = append(order, id)
+		}
+		byTenant[id] = append(byTenant[id], rec.claim)
+		rec.claim = dedupe.Claim{}
+	}
+	for _, id := range order {
+		if err := w.stores(id).Release(context.WithoutCancel(w.ctx), byTenant[id]); err != nil {
+			slog.WarnContext(w.ctx, "dedupe: release failed; the ids stay in flight until their lease ends", "tenant", id, "claims", len(byTenant[id]), "error", err)
+		}
 	}
 }
 
@@ -429,20 +458,11 @@ func (w *dedupeWorker) reserve(recs []dedupeRecord, again bool) (string, error) 
 		byTenant[id] = append(byTenant[id], i)
 	}
 	release := func() {
-		for _, id := range order {
-			var claims []dedupe.Claim
-			for _, i := range byTenant[id] {
-				if recs[i].claim.Status == dedupe.Claimed {
-					claims = append(claims, recs[i].claim)
-				}
-			}
-			if len(claims) == 0 {
-				continue
-			}
-			if err := w.stores(id).Release(context.WithoutCancel(w.ctx), claims); err != nil {
-				slog.WarnContext(w.ctx, "dedupe: release failed; the ids stay in flight until their lease ends", "tenant", id, "claims", len(claims), "error", err)
-			}
+		claimed := make([]*dedupeRecord, 0, len(recs))
+		for i := range recs {
+			claimed = append(claimed, &recs[i])
 		}
+		w.release(claimed)
 	}
 	for _, id := range order {
 		idx := byTenant[id]
@@ -515,10 +535,15 @@ func (w *dedupeWorker) publish(recs []dedupeRecord, held map[string]*tableHold) 
 				slog.WarnContext(rec.msg.Ctx, "dedupe: the ingest queue is full for a table; its records go back to the dedupe stage for now, and the shard's other tables go on",
 					"tenant", rec.topic.Tenant, "table", rec.topic.Table, "refused", h.refused, "retry_in", wait, "error", err)
 			}
+			var back []*dedupeRecord
 			for j := i; j < len(recs); j++ {
 				if other := &recs[j]; !other.handedBack && !other.published && tableKey(other.topic) == key {
-					w.handBack(other, wait)
+					back = append(back, other)
 				}
+			}
+			w.release(back)
+			for _, other := range back {
+				w.handBack(other, wait)
 			}
 			continue
 		}
@@ -531,16 +556,11 @@ func (w *dedupeWorker) publish(recs []dedupeRecord, held map[string]*tableHold) 
 	return nil
 }
 
-// handBack gives rec back to the stage to be delivered again after wait,
-// releasing its claim, if it holds one, so that delivery can claim the id.
+// handBack gives rec back to the stage to be delivered again after wait. Its
+// claim, if it held one, has been released (release), so that delivery can
+// claim the id.
 func (w *dedupeWorker) handBack(rec *dedupeRecord, wait time.Duration) {
 	rec.handedBack, rec.publish = true, false
-	if rec.claim.Status == dedupe.Claimed {
-		if err := w.stores(rec.topic.Tenant).Release(context.WithoutCancel(w.ctx), []dedupe.Claim{rec.claim}); err != nil {
-			slog.WarnContext(w.ctx, "dedupe: release failed; the id stays in flight until its lease ends", "tenant", rec.topic.Tenant, "table", rec.topic.Table, "error", err)
-		}
-		rec.claim = dedupe.Claim{}
-	}
 	if err := rec.msg.NakWithDelay(wait); err != nil {
 		slog.WarnContext(rec.msg.Ctx, "dedupe: could not hand a record back; it is delivered again after the ack wait", "tenant", rec.topic.Tenant, "table", rec.topic.Table, "error", err)
 	}

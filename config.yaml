@@ -113,7 +113,7 @@ dedupe:
 coord:
   backend: local # leases held in this process
   # backend: nats holds them in a KV bucket on mq.nats's connection instead,
-  # and mq.backend: nats requires it in a process running ingest.
+  # and mq.backend: nats requires it in a process running ingest or dedupe.
   # nats:
   #   bucket: wh_coord # empty = <mq.nats.subject_prefix>_coord
 
