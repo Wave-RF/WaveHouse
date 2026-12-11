@@ -813,10 +813,10 @@ func claimMetricsFor(stage string) *claimMetrics {
 	if stage == StageDedupe {
 		m.handover, _ = otel.Meter("wavehouse-ingest").Float64Histogram(
 			"wavehouse_dedupe_shard_handover_seconds",
-			metric.WithDescription("Time from giving a dedupe shard up to releasing it: the drain of what it had delivered"),
+			metric.WithDescription("Time from giving a dedupe shard up to releasing it: the drain of what it had delivered, which a window held on a dedupe store that cannot answer draws out"),
 			metric.WithUnit("s"),
-			// One 50 ms poll up to twice the one-minute handover bound.
-			metric.WithExplicitBucketBoundaries(.05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120),
+			// One 50 ms poll up to DedupeHandover, a day.
+			metric.WithExplicitBucketBoundaries(.05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120, 600, 3600, 21600, 86400),
 		)
 	} else {
 		m.handover, _ = otel.Meter("wavehouse-ingest").Float64Histogram(

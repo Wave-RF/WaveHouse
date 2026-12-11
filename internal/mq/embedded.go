@@ -103,9 +103,9 @@ type openFailure struct {
 
 // tenantQueue is what the broker knows of one tenant's queue.
 type tenantQueue struct {
-	// ingest, history and dlq report whether each of the tenant's streams
-	// exists.
-	ingest, history, dlq bool
+	// ingest, stage, history and dlq report whether each of the tenant's
+	// streams exists.
+	ingest, stage, history, dlq bool
 	// maxBytes is the budget last applied in full (MaxBytes), every
 	// registered consumer joined; asked is the budget last asked for, which a
 	// publish or park that finds the queue not open opens it at. Boot reads
@@ -116,8 +116,9 @@ type tenantQueue struct {
 	// ingestCap is the cap the ingest stream has — what a failed resize
 	// restores it to. Not maxBytes: a queue boot found split has a cap but no
 	// budget applied in full, and a cap of 0 would be none at all. historyCap
-	// is the history stream's, which a change of window keeps.
-	ingestCap, historyCap int64
+	// is the history stream's, which a change of window keeps, and stageCap
+	// the stage stream's.
+	ingestCap, historyCap, stageCap int64
 	// window is the replay window last asked for the tenant, which its
 	// history stream is opened with and e.windows mirrors.
 	window time.Duration
@@ -129,9 +130,13 @@ var _ Broker = (*EmbeddedNATS)(nil)
 const (
 	// dlqShare is a tenant's dead-letter stream's slice of its byte budget: a
 	// tenth of the ingest stream's cap. historyShare is its history stream's,
-	// the same: both come on top of the budget.
+	// and stageShare its dedupe stage's, the same: all three come on top of
+	// the budget. The stage has a stream of its own so that the records
+	// waiting on it never take the room they need on the ingest stream to
+	// leave it.
 	dlqShare     = 10
 	historyShare = 10
+	stageShare   = 10
 	// noHistoryAge is the max_age of the history stream of a tenant whose
 	// replay window is 0: a stream has none of 0, which would be no limit, so
 	// it keeps what it holds for a second, and nothing is recorded on it. A
@@ -289,6 +294,9 @@ func (e *EmbeddedNATS) takeStock(ctx context.Context) error {
 				q.window = age
 			}
 			e.windows.Store(id, q.window)
+		} else if id, ok := streamTenant(stageStreamPrefix, name); ok {
+			q := e.queue(id)
+			q.stage, q.stageCap = true, info.Config.MaxBytes
 		} else if id, ok := streamTenant(dlqStreamPrefix, name); ok {
 			e.queue(id).dlq = true
 			dlqs[id] = dlqState{limit: info.Config.MaxBytes, held: info.State.Bytes}
@@ -304,7 +312,7 @@ func (e *EmbeddedNATS) takeStock(ctx context.Context) error {
 	}
 	// A queue is at its budget when its dead-letter stream is at a tenth of
 	// the ingest cap, or above it holding more than that: the shrink guard's
-	// doing, its history stream at a tenth too, AND its ingest stream is
+	// doing, its history and stage streams at a tenth too, AND its ingest stream is
 	// configured as this build configures one. Anything else is a queue a
 	// stop or a failed update left split, one missing a stream, or one whose
 	// configuration is stale, so its budget stays unapplied and the boot's
@@ -314,7 +322,8 @@ func (e *EmbeddedNATS) takeStock(ctx context.Context) error {
 		d, ok := dlqs[id]
 		tenth := q.asked / dlqShare
 		guarded := d.limit > tenth && d.held <= math.MaxInt64 && int64(d.held) > tenth
-		if q.ingest && ok && (d.limit == tenth || guarded) && q.history && q.historyCap == q.asked/historyShare && current[id] {
+		if q.ingest && ok && (d.limit == tenth || guarded) && q.history && q.historyCap == q.asked/historyShare &&
+			q.stage && q.stageCap == q.asked/stageShare && current[id] {
 			q.maxBytes = q.asked
 		}
 		e.note(id, q)
@@ -403,7 +412,7 @@ func (e *EmbeddedNATS) ingestTenants() []tenant.ID {
 // tenant's publishes are refused until a publish or a reload joins it. Under
 // e.mu (or before e is shared).
 func (e *EmbeddedNATS) note(id tenant.ID, q *tenantQueue) {
-	if q.ingest && q.history && q.dlq && e.joined(id) {
+	if q.ingest && q.stage && q.history && q.dlq && e.joined(id) {
 		e.opened.Store(id, struct{}{})
 		e.failedOpen.Delete(id)
 	} else {
@@ -426,22 +435,36 @@ const EmbeddedDuplicateWindow = 2 * time.Minute
 // around it, so one left unacked holds back only itself (#653). MaxBytes caps
 // the tenant's unwritten rows on the disk. DiscardNew rejects new messages
 // when full, propagating backpressure to the upstream API — for this tenant
-// alone. Every row it stores under an ingest subject is republished to the
-// tenant's live subject, and a replay reads the ones still waiting by direct
-// get, a work queue taking no second consumer of the same subjects. It holds
-// the tenant's dedupe stage as well (Stage): the records waiting for the
-// dedupe worker, under dedupe subjects, which are not republished and which a
-// consumer of their own delivers.
+// alone. Every row it stores is republished to the tenant's live subject, and
+// a replay reads the ones still waiting by direct get, a work queue taking no
+// second consumer.
 func ingestStreamConfig(id tenant.ID, maxBytes int64) jetstream.StreamConfig {
 	return jetstream.StreamConfig{
 		Name:        ingestStreamName(id),
-		Subjects:    []string{tenantSubjects(ingestPrefix, id), tenantSubjects(dedupePrefix, id)},
+		Subjects:    []string{tenantSubjects(ingestPrefix, id)},
 		Retention:   jetstream.WorkQueuePolicy,
 		MaxBytes:    maxBytes,
 		Discard:     jetstream.DiscardNew,
 		Duplicates:  EmbeddedDuplicateWindow,
 		AllowDirect: true,
 		RePublish:   &jetstream.RePublish{Source: tenantSubjects(ingestPrefix, id), Destination: tenantSubjects(livePrefix, id)},
+	}
+}
+
+// stageStreamConfig is tenant id's stage stream, the dedupe stage (Stage):
+// the records of a tenant with dedupe on, from the request that accepted
+// them until the dedupe worker has passed them on to the ingest stream or
+// dropped them. A work queue like the ingest stream, refusing when full, and
+// republishing nothing: a record is not an event until the ingest stream
+// stores it.
+func stageStreamConfig(id tenant.ID, maxBytes int64) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:       stageStreamName(id),
+		Subjects:   []string{tenantSubjects(dedupePrefix, id)},
+		Retention:  jetstream.WorkQueuePolicy,
+		MaxBytes:   maxBytes,
+		Discard:    jetstream.DiscardNew,
+		Duplicates: EmbeddedDuplicateWindow,
 	}
 }
 
@@ -542,7 +565,7 @@ func (e *EmbeddedNATS) SetMaxBytes(ctx context.Context, id tenant.ID, maxBytes i
 	defer e.mu.Unlock()
 	q := e.queue(id)
 	q.asked = maxBytes
-	if q.ingest && q.history && q.dlq && maxBytes == q.maxBytes && e.joined(id) {
+	if q.ingest && q.stage && q.history && q.dlq && maxBytes == q.maxBytes && e.joined(id) {
 		return nil
 	}
 	return e.apply(ctx, id, q, maxBytes)
@@ -596,6 +619,9 @@ func (e *EmbeddedNATS) apply(ctx context.Context, id tenant.ID, q *tenantQueue, 
 		if err := e.applyHistory(resizeCtx, id, q, maxBytes); err != nil {
 			return err
 		}
+		if err := e.applyStage(resizeCtx, id, q, maxBytes); err != nil {
+			return err
+		}
 		if _, err := e.js.CreateOrUpdateStream(resizeCtx, ingestStreamConfig(id, maxBytes)); err != nil {
 			return fmt.Errorf("open ingest stream: %w", err)
 		}
@@ -633,7 +659,36 @@ func (e *EmbeddedNATS) apply(ctx context.Context, id tenant.ID, q *tenantQueue, 
 		q.maxBytes = 0
 		return err
 	}
+	if err := e.applyStage(resizeCtx, id, q, maxBytes); err != nil {
+		q.maxBytes = 0 // as for the history: no budget is applied in full
+		return err
+	}
 	return e.applied(ctx, id, q, maxBytes)
+}
+
+// applyStage gives tenant id's stage stream a tenth of maxBytes, creating it
+// when it is missing: the stage's consumer then joins it afresh, the durable
+// it held having gone with the stream. Shrinking it drops nothing: it
+// refuses new records until the dedupe worker has brought it under the cap.
+// Under e.mu.
+func (e *EmbeddedNATS) applyStage(ctx context.Context, id tenant.ID, q *tenantQueue, maxBytes int64) error {
+	limit := maxBytes / stageShare
+	verb := "resize"
+	if !q.stage {
+		verb = "open"
+	}
+	if _, err := e.js.CreateOrUpdateStream(ctx, stageStreamConfig(id, limit)); err != nil {
+		return fmt.Errorf("%s stage stream: %w", verb, err)
+	}
+	if !q.stage {
+		for _, f := range e.consumers {
+			if f.prefix == dedupePrefix {
+				f.leave(id)
+			}
+		}
+	}
+	q.stage, q.stageCap = true, limit
+	return nil
 }
 
 // applyHistory gives tenant id's history stream a tenth of maxBytes, at the
@@ -743,7 +798,7 @@ func (e *EmbeddedNATS) reopen(ctx context.Context, id tenant.ID) error {
 	// What is missing is asked of JetStream rather than read off the flags,
 	// which may still say the stream the publish just missed exists — or it
 	// may be back already, opened by a caller that held mu first.
-	for name, there := range map[string]*bool{ingestStreamName(id): &q.ingest, historyStreamName(id): &q.history, dlqStreamName(id): &q.dlq} {
+	for name, there := range map[string]*bool{ingestStreamName(id): &q.ingest, stageStreamName(id): &q.stage, historyStreamName(id): &q.history, dlqStreamName(id): &q.dlq} {
 		_, err := e.js.Stream(ctx, name)
 		switch {
 		case errors.Is(err, jetstream.ErrStreamNotFound):
@@ -752,7 +807,7 @@ func (e *EmbeddedNATS) reopen(ctx context.Context, id tenant.ID) error {
 			return fmt.Errorf("stream info: %w", err)
 		}
 	}
-	if q.ingest && q.history && q.dlq && e.joined(id) {
+	if q.ingest && q.stage && q.history && q.dlq && e.joined(id) {
 		return nil
 	}
 	return e.apply(ctx, id, q, q.asked)
@@ -772,8 +827,8 @@ func (e *EmbeddedNATS) Publish(ctx context.Context, topic Topic, data []byte, op
 	return e.publishTo(ctx, ingestPrefix, publishKindIngest, topic, data, opts)
 }
 
-// publishTo is Publish for the ingest queue or the dedupe stage, which one
-// stream holds: prefix says which.
+// publishTo is Publish for the ingest queue or the dedupe stage: prefix says
+// which of the tenant's streams the subject leads to.
 func (e *EmbeddedNATS) publishTo(ctx context.Context, prefix, kind string, topic Topic, data []byte, opts []PublishOpt) (err error) {
 	subj, err := subject(prefix, topic)
 	if err != nil {
@@ -922,7 +977,7 @@ func (e *EmbeddedNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 }
 
 // createConsumer is CreateConsumer over the ingest queue or the dedupe
-// stage: prefix says which of a tenant's subjects the durable is filtered to.
+// stage: prefix says which of a tenant's streams the durable is held on.
 func (e *EmbeddedNATS) createConsumer(ctx context.Context, prefix string, cfg ConsumerConfig) (Consumer, error) {
 	if cfg.Units != nil {
 		return nil, fmt.Errorf("create consumer: %w: the embedded queue is one per tenant", ErrUnitsUnsupported)
@@ -993,9 +1048,8 @@ func (e *EmbeddedNATS) unregister(f *fanIn) {
 type fanIn struct {
 	e   *EmbeddedNATS
 	ctx context.Context // each delivered Message.Ctx
-	// prefix is the subjects the durable is filtered to on each tenant's
-	// stream: the ingest queue's or the dedupe stage's, each of which takes
-	// one consumer.
+	// prefix is the subjects of the stream the durable is held on, a
+	// tenant's ingest stream or its stage stream: each takes one consumer.
 	prefix string
 	cfg    jetstream.ConsumerConfig
 
@@ -1013,17 +1067,24 @@ type fanIn struct {
 	stopped  atomic.Bool
 }
 
+// stream is the stream of tenant id's that f consumes: the ingest stream, or
+// the stage stream for the dedupe stage's consumer.
+func (f *fanIn) stream(id tenant.ID) string {
+	if f.prefix == dedupePrefix {
+		return stageStreamName(id)
+	}
+	return ingestStreamName(id)
+}
+
 // join holds f's durable on tenant id's ingest stream — looked up first, and
 // created or updated only when missing or configured otherwise, so a boot
 // over thousands of queues writes nothing it need not — and starts delivery
 // on it when f is delivering. Under e.mu.
 func (f *fanIn) join(ctx context.Context, id tenant.ID) error {
-	stream := ingestStreamName(id)
-	cfg := f.cfg
-	cfg.FilterSubject = tenantSubjects(f.prefix, id)
-	c, err := f.e.js.Consumer(ctx, stream, cfg.Durable)
-	if err != nil || !sameConsumer(c.CachedInfo().Config, cfg) {
-		if c, err = f.e.js.CreateOrUpdateConsumer(ctx, stream, cfg); err != nil {
+	stream := f.stream(id)
+	c, err := f.e.js.Consumer(ctx, stream, f.cfg.Durable)
+	if err != nil || !sameConsumer(c.CachedInfo().Config, f.cfg) {
+		if c, err = f.e.js.CreateOrUpdateConsumer(ctx, stream, f.cfg); err != nil {
 			return err
 		}
 	}
@@ -1278,12 +1339,11 @@ func (e *EmbeddedNATS) Close() error {
 	return nil
 }
 
-// Dedupe implements Broker: the dedupe stage, which each tenant's ingest
-// stream holds beside its ingest queue, under the tenant's dedupe subjects.
-// One shard per tenant, whatever dedupe.shards says: a tenant's records are
-// delivered in the order the stream stored them, and different tenants'
-// concurrently. The stage shares the tenant's byte budget with its ingest
-// queue, and is opened with it (SetMaxBytes).
+// Dedupe implements Broker: the dedupe stage, a stream of each tenant's own
+// beside its ingest stream. A tenant's records are delivered in the order its
+// stage stream stored them, and different tenants' concurrently. The stage
+// takes a tenth of the tenant's byte budget, on top of it, and is opened with
+// the tenant's queue (SetMaxBytes).
 func (e *EmbeddedNATS) Dedupe() Stage { return embeddedDedupe{e} }
 
 type embeddedDedupe struct{ e *EmbeddedNATS }

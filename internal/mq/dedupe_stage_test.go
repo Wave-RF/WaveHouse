@@ -5,12 +5,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// The embedded dedupe stage is apart from the ingest queue it shares a
-// stream with: a record published to it reaches the stage's consumer with
+// The embedded dedupe stage is a stream of the tenant's own, apart from its
+// ingest queue: a record published to it reaches the stage's consumer with
 // its headers, and neither the ingest worker's consumer nor the live feed;
 // a row published to the ingest queue reaches those two and not the stage's
 // consumer.
@@ -61,6 +62,35 @@ func TestEmbeddedNATS_DedupeStage(t *testing.T) {
 	_, err := e.Dedupe().CreateConsumer(ctx, ConsumerConfig{Durable: "units", Units: []string{"x"}})
 	require.ErrorIs(t, err, ErrUnitsUnsupported)
 	assert.ErrorContains(t, e.Dedupe().Publish(ctx, Topic{Table: "events"}, []byte("x")), "tenant")
+}
+
+// The stage has a tenth of the tenant's budget, on top of it, as a work queue
+// that refuses when full and republishes nothing. Full, it refuses its own
+// records and leaves the ingest queue the room the dedupe worker needs to
+// move them on: the two never share a cap.
+func TestEmbeddedNATS_DedupeStage_HasItsOwnBudget(t *testing.T) {
+	t.Parallel()
+	e := newTestEmbedded(t, "acme")
+	stage := streamConfig(t, e, "STAGE_acme")
+	assert.Equal(t, []string{"dedupe.acme.>"}, stage.Subjects)
+	assert.Equal(t, jetstream.WorkQueuePolicy, stage.Retention)
+	assert.Equal(t, jetstream.DiscardNew, stage.Discard)
+	assert.Equal(t, int64(testBudget/10), stage.MaxBytes)
+	assert.Nil(t, stage.RePublish)
+
+	topic := Topic{Tenant: "acme", Table: "events"}
+	big := make([]byte, 64<<10)
+	var err error
+	for range 2 * testBudget / 10 / len(big) {
+		if err = e.Dedupe().Publish(t.Context(), topic, big); err != nil {
+			break
+		}
+	}
+	require.ErrorIs(t, err, ErrQueueFull, "the stage fills at its own cap")
+	require.NoError(t, e.Publish(t.Context(), topic, big), "and the ingest queue still takes what the worker passes on")
+
+	require.NoError(t, e.SetMaxBytes(t.Context(), "acme", 2*testBudget))
+	assert.Equal(t, int64(2*testBudget/10), streamConfig(t, e, "STAGE_acme").MaxBytes, "resized with the tenant's budget")
 }
 
 // The stage is one of the tenant's queue: a tenant with none open is

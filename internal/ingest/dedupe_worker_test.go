@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,7 +24,9 @@ type dedupeStage struct {
 	mu      sync.Mutex
 	handler func(*mq.Message)
 	acked   []string
-	cfg     mq.ConsumerConfig
+	// handedBack is the records handed back with a delay, in order.
+	handedBack []string
+	cfg        mq.ConsumerConfig
 }
 
 func (s *dedupeStage) CreateConsumer(_ context.Context, cfg mq.ConsumerConfig) (mq.Consumer, error) {
@@ -45,7 +48,12 @@ func (s *dedupeStage) deliver(topic mq.Topic, data, id string, retention time.Du
 		defer s.mu.Unlock()
 		s.acked = append(s.acked, data)
 		return nil
-	}, nil)
+	}, nil, mq.WithNakDelay(func(time.Duration) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.handedBack = append(s.handedBack, data)
+		return nil
+	}))
 	if id != "" {
 		msg.Headers = mq.Headers{}
 		for _, opt := range DedupeOpts(dedupe.Key{Table: topic.Table, ID: id}, retention) {
@@ -56,6 +64,12 @@ func (s *dedupeStage) deliver(topic mq.Topic, data, id string, retention time.Du
 	handler := s.handler
 	s.mu.Unlock()
 	handler(msg)
+}
+
+func (s *dedupeStage) handedBackRecords() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.handedBack...)
 }
 
 func (s *dedupeStage) ackedRecords() []string {
@@ -69,6 +83,7 @@ type ingestQueue struct {
 	mu        sync.Mutex
 	published []publishedRecord
 	fail      func(n int) error // the nth publish's error, counted from 1
+	refuse    func(mq.Topic) error
 	calls     int
 }
 
@@ -84,6 +99,11 @@ func (q *ingestQueue) Publish(_ context.Context, topic mq.Topic, data []byte, op
 	q.calls++
 	if q.fail != nil {
 		if err := q.fail(q.calls); err != nil {
+			return err
+		}
+	}
+	if q.refuse != nil {
+		if err := q.refuse(topic); err != nil {
 			return err
 		}
 	}
@@ -265,13 +285,54 @@ func TestDedupeWorker_WaitsOutAnIDInFlight(t *testing.T) {
 	assert.Equal(t, []string{"one"}, h.out.records(), "the released id is this record's; the committed one makes its record a duplicate")
 }
 
-// A publish the ingest queue refuses is tried again from where it stopped:
-// the records before it are not published twice.
+// An ingest queue that is full for one table has that table's records, the
+// refused one and the ones behind it, handed back to the stage with their
+// claims released, while another table's in the same window go on. Until its
+// backoff is out the table's records are handed back as they arrive; after
+// it they are delivered again, claimed and published.
+func TestDedupeWorker_AFullIngestQueueHandsItsTableBack(t *testing.T) {
+	orders := mq.Topic{Tenant: "acme", Table: "orders"}
+	var full atomic.Bool
+	full.Store(true)
+	h := startDedupe(t, 1, nil)
+	h.out.refuse = func(topic mq.Topic) error {
+		if topic.Table == "events" && full.Load() {
+			return mq.ErrQueueFull
+		}
+		return nil
+	}
+	h.stage.deliver(events, "e1", "1", 0)
+	h.stage.deliver(orders, "o1", "1", 0)
+	h.stage.deliver(events, "e2", "2", 0)
+	require.Eventually(t, func() bool { return len(h.stage.handedBackRecords()) == 2 && len(h.out.records()) == 1 }, 10*time.Second, 2*time.Millisecond)
+	assert.Equal(t, []string{"e1", "e2"}, h.stage.handedBackRecords())
+	assert.Equal(t, []string{"o1"}, h.out.records(), "the other table's record went on")
+	h.wait(t, 1)
+	assert.Equal(t, []string{"o1"}, h.stage.ackedRecords(), "a record handed back is not acked")
+
+	// Still inside the backoff: handed back on arrival, the queue not asked.
+	h.stage.deliver(events, "e3", "3", 0)
+	require.Eventually(t, func() bool { return len(h.stage.handedBackRecords()) == 3 }, 10*time.Second, 2*time.Millisecond)
+
+	// The backoff out and the queue with room: delivered again, each is
+	// claimed afresh (its claim was released) and published.
+	full.Store(false)
+	time.Sleep(1100 * time.Millisecond)
+	for _, r := range []struct{ data, id string }{{"e1", "1"}, {"e2", "2"}, {"e3", "3"}} {
+		h.stage.deliver(events, r.data, r.id, 0)
+	}
+	require.Eventually(t, func() bool { return len(h.out.records()) == 4 }, 10*time.Second, 2*time.Millisecond, "published %v", h.out.records())
+	assert.Equal(t, []string{"o1", "e1", "e2", "e3"}, h.out.records(), "in the order they came back")
+}
+
+// A publish the ingest queue could not take for another reason holds the
+// window and is tried again from where it stopped: the records before it are
+// not published twice.
 func TestDedupeWorker_PicksAPublishUpWhereItFailed(t *testing.T) {
 	h := startDedupe(t, 1, nil)
 	h.out.fail = func(n int) error {
 		if n == 2 || n == 3 {
-			return mq.ErrQueueFull
+			return mq.ErrUnavailable
 		}
 		return nil
 	}

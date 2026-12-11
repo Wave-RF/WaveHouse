@@ -120,13 +120,22 @@ func (m *Managed) Open() bool {
 	return m.db != nil
 }
 
+type retriedKey struct{}
+
+// Retried marks ctx as a Reserve of keys that an earlier Reserve already
+// asked for and did not get through: what is counted once per record (an id
+// too long to store verbatim) is not counted again.
+func Retried(ctx context.Context) context.Context {
+	return context.WithValue(ctx, retriedKey{}, true)
+}
+
 // Reserve collapses a key repeated inside keys to one backend claim — later
 // occurrences answer Duplicate — reads a lease <= 0 as DefaultLease, and
 // delegates the rest to the open store; ErrDisabled while switched off,
 // ErrUnavailable while switched on but not open.
 func (m *Managed) Reserve(ctx context.Context, keys []Key, lease time.Duration) ([]Claim, error) {
 	for _, k := range keys {
-		if k.Hashed() {
+		if k.Hashed() && ctx.Value(retriedKey{}) == nil {
 			hashedIDCounter.Add(ctx, 1, observability.MetricAttrs(ctx, attribute.String("table", k.Table)))
 		}
 	}

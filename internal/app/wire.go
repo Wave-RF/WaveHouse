@@ -830,7 +830,9 @@ func (a *App) wireIngestWorker() error {
 // wireDedupeWorker registers the dedupe worker: the dedupe stage to the
 // dedupe store to the ingest queue. Under a sharded broker its processes
 // share the dedupe shards out as the ingest workers do the ingest shards,
-// through the same coordinator and under leases of their own.
+// through the same coordinator and under leases of their own, except that a
+// shard given up is not released before its worker has settled what it
+// holds (ingest.DedupeHandover).
 func (a *App) wireDedupeWorker() {
 	consumer := ingest.ConsumerSettings{AckWait: a.cfg.MQ.AckWait, MaxAckPending: a.cfg.MQ.MaxAckPending, Prefetch: a.cfg.MQ.Prefetch}
 	a.add(component{name: "dedupe worker", run: func(ctx context.Context) error {
@@ -838,14 +840,17 @@ func (a *App) wireDedupeWorker() {
 		if _, ok := stage.(mq.Sharded); ok {
 			var err error
 			if stage, err = ingest.ClaimUnits(stage, a.coord, ingest.ClaimConfig{
-				Stage: ingest.StageDedupe, Handover: consumer.AckWait, MaxHeld: consumer.MaxAckPending, SlotExpiry: consumer.AckWait,
+				Stage: ingest.StageDedupe, Handover: ingest.DedupeHandover, MaxHeld: consumer.MaxAckPending, SlotExpiry: consumer.AckWait,
 			}); err != nil {
 				return err
 			}
 		}
 		stop, failed, err := ingest.StartDedupeWorker(ctx, stage, a.mq,
 			func(id tenant.ID) dedupe.Deduplicator { return a.dedup.For(id) },
-			ingest.DedupeWorkerConfig{Shards: a.cfg.Dedupe.Shards, Lease: a.dedupeLease(), Consumer: consumer})
+			ingest.DedupeWorkerConfig{Shards: a.cfg.Dedupe.Shards, Lease: a.dedupeLease(), Consumer: consumer, Served: func(id tenant.ID) bool {
+				_, ok := a.tenants.For(id)
+				return ok
+			}})
 		if err != nil {
 			return err
 		}
