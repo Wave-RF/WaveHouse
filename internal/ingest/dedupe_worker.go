@@ -2,7 +2,6 @@ package ingest
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -52,9 +51,11 @@ const (
 	// DedupeIDHeader carries a record's dedupe id on the dedupe stage, and
 	// DedupeRetentionHeader how long the id stays a duplicate once
 	// committed, as a duration ("0s" is forever): the tenant's settings as
-	// the request that accepted the record read them. The id is carried
-	// base64url-encoded, unpadded: a broker may trim a header's value (the
-	// NATS client does), and " x " and "x" are two ids.
+	// the request that accepted the record read them. The id is carried in
+	// its wire form (dedupe.Key.WireID): a broker may trim a header's value
+	// (the NATS client does), and " x " and "x" are two ids; and an id too
+	// long to store verbatim rides as the hash the store keeps, so that the
+	// header stays small beside a record the queue's message limit bounds.
 	DedupeIDHeader        = "Wh-Dedupe-Id"
 	DedupeRetentionHeader = "Wh-Dedupe-Retention"
 
@@ -95,19 +96,22 @@ const (
 // dedupe stage with.
 func DedupeOpts(k dedupe.Key, retention time.Duration) []mq.PublishOpt {
 	return []mq.PublishOpt{
-		mq.WithHeader(DedupeIDHeader, base64.RawURLEncoding.EncodeToString([]byte(k.ID))),
+		mq.WithHeader(DedupeIDHeader, k.WireID()),
 		mq.WithHeader(DedupeRetentionHeader, retention.String()),
 	}
 }
 
-// DedupeID is the dedupe id h carries, "" for none. A value DedupeOpts could
-// not have written is taken as the id it is.
-func DedupeID(h mq.Headers) string {
+// DedupeKey is the dedupe key of table that h carries, false for none. A
+// value DedupeOpts could not have written is taken as the id it is.
+func DedupeKey(table string, h mq.Headers) (dedupe.Key, bool) {
 	v := h.Get(DedupeIDHeader)
-	if id, err := base64.RawURLEncoding.DecodeString(v); err == nil {
-		return string(id)
+	if v == "" {
+		return dedupe.Key{}, false
 	}
-	return v
+	if k, ok := dedupe.KeyFromWire(table, v); ok {
+		return k, true
+	}
+	return dedupe.Key{Table: table, ID: v}, true
 }
 
 var (
@@ -374,8 +378,8 @@ func (w *dedupeWorker) handle(window []*mq.Message) bool {
 	recs := make([]dedupeRecord, len(window))
 	for i, msg := range window {
 		recs[i] = dedupeRecord{msg: msg, topic: msg.Topic(), publish: true}
-		if id := DedupeID(msg.Headers); id != "" {
-			recs[i].key = &dedupe.Key{Table: recs[i].topic.Table, ID: id}
+		if key, ok := DedupeKey(recs[i].topic.Table, msg.Headers); ok {
+			recs[i].key = &key
 			// A retention that does not parse is none: forever, the seed's.
 			recs[i].retention, _ = time.ParseDuration(msg.Headers.Get(DedupeRetentionHeader))
 		}

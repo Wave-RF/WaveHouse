@@ -780,7 +780,7 @@ func TestIngest_DedupIsTheTenants(t *testing.T) {
 	staged := stage.Published()
 	require.Len(t, staged, 1)
 	assert.Equal(t, mq.Topic{Tenant: "acme", Table: "clicks"}, staged[0].Topic)
-	assert.Equal(t, "e1", ingest.DedupeID(staged[0].Headers))
+	assert.Equal(t, "e1", stagedID(staged[0].Headers))
 	assert.Equal(t, "720h0m0s", staged[0].Headers.Get(ingest.DedupeRetentionHeader))
 	queued := pub.Published()
 	require.Len(t, queued, 1)
@@ -2853,7 +2853,7 @@ func stagedIDs(stage *testutil.MockPublisher) []string {
 	msgs := stage.Published()
 	ids := make([]string, len(msgs))
 	for i, msg := range msgs {
-		ids[i] = ingest.DedupeID(msg.Headers)
+		ids[i] = stagedID(msg.Headers)
 	}
 	return ids
 }
@@ -3261,6 +3261,12 @@ func TestIngest_LogLevels(t *testing.T) {
 			assert.True(t, found, "no %q record in:\n%s", tt.wantMsg, buf.String())
 		})
 	}
+}
+
+// stagedID is the dedupe id a staged record's headers carry.
+func stagedID(h mq.Headers) string {
+	k, _ := ingest.DedupeKey("", h)
+	return k.ID
 }
 
 // stageHeaders is the headers a record with dedupe id goes onto the dedupe

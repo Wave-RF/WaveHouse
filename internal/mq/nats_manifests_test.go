@@ -63,6 +63,15 @@ func TestWriteNATSManifests_RefusesAHistoryStreamNamedAsAnother(t *testing.T) {
 	}
 	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Prefix: "wh", Partitions: 8, HistoryStream: "WH_INGEST_8"}, PartitionMaxBytes: 1 << 30}))
 	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Prefix: "acme", HistoryStream: "WH_DEDUPE"}}))
+
+	// The lease bucket is a stream as well, KV_<bucket>.
+	for _, bucket := range []string{"DEDUPE", "DLQ", "INGEST_0"} {
+		err := WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Prefix: "kv", CoordBucket: bucket}})
+		require.ErrorContains(t, err, "coord bucket \""+bucket+"\" is kept in the stream KV_"+bucket, bucket)
+	}
+	err := WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Prefix: "wh", CoordBucket: "leases", HistoryStream: "KV_leases"}})
+	require.ErrorContains(t, err, "coord bucket \"leases\"")
+	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Prefix: "kv"}}))
 }
 
 // The fixture's server reserves streams against the file store the chart

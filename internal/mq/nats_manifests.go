@@ -424,6 +424,10 @@ func WriteNATSManifests(w io.Writer, o NATSManifestOptions) error {
 	if slices.Contains(taken, t.HistoryStream) {
 		return fmt.Errorf("history stream %q is the name these manifests give another stream of prefix %s: choose another", t.HistoryStream, t.Prefix)
 	}
+	// A KV bucket is a stream too, KV_<bucket>.
+	if kv := "KV_" + t.coordBucket(); kv == t.HistoryStream || slices.Contains(taken, kv) {
+		return fmt.Errorf("coord bucket %q is kept in the stream %s, the name these manifests give another stream: choose another", t.coordBucket(), kv)
+	}
 	if err := o.fits(); err != nil {
 		return err
 	}

@@ -373,9 +373,27 @@ func TestDedupeWorker_AnIDCrossesTheStageUnchanged(t *testing.T) {
 		wire := h.Get(DedupeIDHeader)
 		assert.Equal(t, strings.TrimSpace(wire), wire, "id %q: nothing for a broker to trim", id)
 		assert.NotEmpty(t, wire)
-		assert.Equal(t, id, DedupeID(h), "id %q", id)
+		got, ok := DedupeKey("events", h)
+		require.True(t, ok)
+		assert.Equal(t, dedupe.Key{Table: "events", ID: id}, got, "id %q", id)
 	}
-	assert.Empty(t, DedupeID(mq.Headers{}), "no header is no id")
+	_, ok := DedupeKey("events", mq.Headers{})
+	assert.False(t, ok, "no header is no id")
+
+	// An id too long to store verbatim rides as the hash the store keeps:
+	// the header is small however long the id, and the key read back is the
+	// key the id makes, so the two are one id to the store and the queue.
+	long := dedupe.Key{Table: "events", ID: strings.Repeat("x", 600_000)}
+	hdr := mq.Headers{}
+	for _, opt := range DedupeOpts(long, 0) {
+		opt(hdr)
+	}
+	assert.Less(t, len(hdr.Get(DedupeIDHeader)), 100)
+	back, ok := DedupeKey("events", hdr)
+	require.True(t, ok)
+	assert.True(t, back.Hashed())
+	assert.Equal(t, dedupe.IdempotencyKey("acme", long), dedupe.IdempotencyKey("acme", back))
+	assert.Equal(t, dedupe.AppendKey(nil, dedupe.KeyPrefix("acme"), long), dedupe.AppendKey(nil, dedupe.KeyPrefix("acme"), back))
 
 	h := startDedupe(t, 1, nil)
 	h.window(t, h.stage.message(events, "plain", "x", 0), h.stage.message(events, "padded", " x ", 0), h.stage.message(events, "blank", " ", 0),
