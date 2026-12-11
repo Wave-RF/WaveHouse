@@ -24,9 +24,10 @@ type dedupeStage struct {
 	mu      sync.Mutex
 	handler func(*mq.Message)
 	acked   []string
-	// handedBack is the records handed back with a delay, in order.
-	handedBack []string
-	cfg        mq.ConsumerConfig
+	// handedBack is the records handed back with a delay, in order; naked
+	// the ones handed back at once.
+	handedBack, naked []string
+	cfg               mq.ConsumerConfig
 }
 
 func (s *dedupeStage) CreateConsumer(_ context.Context, cfg mq.ConsumerConfig) (mq.Consumer, error) {
@@ -48,7 +49,12 @@ func (s *dedupeStage) deliver(topic mq.Topic, data, id string, retention time.Du
 		defer s.mu.Unlock()
 		s.acked = append(s.acked, data)
 		return nil
-	}, nil, mq.WithNakDelay(func(time.Duration) error {
+	}, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.naked = append(s.naked, data)
+		return nil
+	}, mq.WithNakDelay(func(time.Duration) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.handedBack = append(s.handedBack, data)
@@ -428,4 +434,38 @@ func TestDedupeWorker_CommitsForTheRecordsRetention(t *testing.T) {
 func TestStartDedupeWorker_RequiresItsParts(t *testing.T) {
 	_, _, err := StartDedupeWorker(t.Context(), nil, &ingestQueue{}, func(tenant.ID) dedupe.Deduplicator { return nil }, DedupeWorkerConfig{})
 	require.Error(t, err)
+}
+
+// A worker stopped while it holds a window hands the window back, and what
+// is queued behind it, and what still arrives, at once and unacked: the next
+// owner is delivered them ahead of anything newer. The claims of the records
+// not published are released, so that owner need not wait a lease out.
+func TestDedupeWorker_StopHandsBackWhatItHolds(t *testing.T) {
+	release := make(chan struct{})
+	h := startDedupe(t, 1, func(id tenant.ID, d dedupe.Deduplicator) dedupe.Deduplicator {
+		if id != "acme" {
+			return d
+		}
+		return blockingStore{Deduplicator: d, until: release}
+	})
+	h.stage.deliver(events, "a", "1", 0)
+	require.Eventually(t, func() bool {
+		h.stage.mu.Lock()
+		defer h.stage.mu.Unlock()
+		return h.stage.handler != nil
+	}, time.Second, time.Millisecond)
+	time.Sleep(20 * time.Millisecond) // the lane has taken "a" and is retrying it
+	h.stage.deliver(events, "b", "2", 0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, h.stop(ctx))
+	h.stage.deliver(events, "c", "3", 0) // delivered after the stop began
+
+	h.stage.mu.Lock()
+	naked := append([]string(nil), h.stage.naked...)
+	h.stage.mu.Unlock()
+	assert.ElementsMatch(t, []string{"a", "b", "c"}, naked)
+	assert.Empty(t, h.stage.ackedRecords())
+	assert.Empty(t, h.out.records())
 }

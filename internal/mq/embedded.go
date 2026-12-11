@@ -721,7 +721,8 @@ func (e *EmbeddedNATS) applied(ctx context.Context, id tenant.ID, q *tenantQueue
 // joined reports whether every registered consumer holds tenant id's queue.
 // Under e.mu (or before e is shared).
 func (e *EmbeddedNATS) joined(id tenant.ID) bool {
-	return !slices.ContainsFunc(e.consumers, func(f *fanIn) bool { return !f.holds(id) })
+	q := e.queues[id]
+	return !slices.ContainsFunc(e.consumers, func(f *fanIn) bool { return f.wants(q) && !f.holds(id) })
 }
 
 // joinConsumers joins to tenant id's queue every registered consumer that
@@ -735,7 +736,7 @@ func (e *EmbeddedNATS) joinConsumers(ctx context.Context, id tenant.ID) error {
 	defer cancel()
 	var errs []error
 	for _, f := range e.consumers {
-		if f.holds(id) {
+		if f.holds(id) || !f.wants(e.queues[id]) {
 			continue
 		}
 		if err := f.join(ctx, id); err != nil {
@@ -1025,6 +1026,9 @@ func (e *EmbeddedNATS) register(ctx context.Context, f *fanIn) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, id := range e.ingestTenants() {
+		if !f.wants(e.queues[id]) {
+			continue
+		}
 		if err := f.join(ctx, id); err != nil {
 			return fmt.Errorf("tenant %s: %w", id, err)
 		}
@@ -1065,6 +1069,20 @@ type fanIn struct {
 	// leaves each tenant the client default.
 	prefetch int
 	stopped  atomic.Bool
+}
+
+// wants reports whether the stream f consumes exists for the tenant whose
+// queue q is. The stage's consumer has nothing to join on a tenant with an
+// ingest stream and no stage stream: one no longer served, whose queue an
+// earlier build opened, and which only its ingest worker still drains.
+func (f *fanIn) wants(q *tenantQueue) bool {
+	if q == nil {
+		return false
+	}
+	if f.prefix == dedupePrefix {
+		return q.stage
+	}
+	return q.ingest
 }
 
 // stream is the stream of tenant id's that f consumes: the ingest stream, or

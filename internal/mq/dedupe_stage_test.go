@@ -8,6 +8,9 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Wave-RF/WaveHouse/internal/testutil/storedir"
+	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
 
 // The embedded dedupe stage is a stream of the tenant's own, apart from its
@@ -123,4 +126,50 @@ func TestNATSDedupeSubject(t *testing.T) {
 	}
 	_, err = natsDedupeSubject("wh", 4, Topic{Table: "clicks"})
 	require.Error(t, err, "no tenant")
+}
+
+// A tenant on disk with an ingest stream and no stage stream, one no longer
+// served whose queue an earlier build opened, does not keep the stage's
+// consumer from starting: it joins the tenants that have a stage, and that
+// one too once a budget gives it one.
+func TestEmbeddedNATS_DedupeStage_ATenantWithNoStageStream(t *testing.T) {
+	t.Parallel()
+	dir := storedir.New(t)
+	first := openEmbedded(t, dir)
+	for _, id := range []tenant.ID{"acme", "old"} {
+		require.NoError(t, first.SetReplayWindow(t.Context(), id, testWindow))
+		require.NoError(t, first.SetMaxBytes(t.Context(), id, testBudget))
+	}
+	require.NoError(t, first.js.DeleteStream(t.Context(), "STAGE_old"))
+	require.NoError(t, first.Close())
+
+	e := openEmbedded(t, dir)
+	require.NoError(t, e.SetReplayWindow(t.Context(), "acme", testWindow))
+	require.NoError(t, e.SetMaxBytes(t.Context(), "acme", testBudget)) // old is not served: no budget
+	staged := make(chan string, 4)
+	c, err := e.Dedupe().CreateConsumer(t.Context(), ConsumerConfig{Durable: "dedupe", AckWait: time.Minute, MaxAckPending: 100})
+	require.NoError(t, err, "the tenant without a stage stream is passed over")
+	stop, _, err := c.Consume(func(msg *Message) {
+		assert.NoError(t, msg.Ack())
+		staged <- string(msg.Topic().Tenant) + "/" + string(msg.Data)
+	}, 16)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	w, err := e.CreateConsumer(t.Context(), ConsumerConfig{Durable: "worker", AckWait: time.Minute, MaxAckPending: 100})
+	require.NoError(t, err, "its ingest stream is still the ingest worker's to drain")
+	_ = w
+
+	require.NoError(t, e.Dedupe().Publish(t.Context(), Topic{Tenant: "acme", Table: "events"}, []byte("a")))
+	assert.Equal(t, "acme/a", <-staged)
+
+	// Served again: its budget opens the stage stream, and the consumer joins it.
+	require.NoError(t, e.SetReplayWindow(t.Context(), "old", testWindow))
+	require.NoError(t, e.SetMaxBytes(t.Context(), "old", testBudget))
+	require.NoError(t, e.Dedupe().Publish(t.Context(), Topic{Tenant: "old", Table: "events"}, []byte("b")))
+	select {
+	case got := <-staged:
+		assert.Equal(t, "old/b", got)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the consumer never joined the stage stream opened later")
+	}
 }

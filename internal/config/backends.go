@@ -297,7 +297,7 @@ func (c *Config) validateBackends() error {
 	// must still fall inside the embedded duplicate window, with room: lease
 	// + ceil(lease) + 1s <= 2m.
 	if worst := c.Dedupe.Lease + ceilSecond(c.Dedupe.Lease) + time.Second; c.MQ.Backend == MQEmbedded && worst > embeddedDuplicateWindow {
-		return fmt.Errorf("dedupe.lease (WH_DEDUPE_LEASE) %s is over %s with the embedded mq: lease + ceil(lease) + 1s (%s) must fit its %s duplicate window, since a record whose claim lapsed is published again that late", c.Dedupe.Lease, maxEmbeddedLease, worst, embeddedDuplicateWindow)
+		return fmt.Errorf("dedupe.lease (WH_DEDUPE_LEASE) %s is over %s with the embedded mq: lease + ceil(lease) + 1s (%s) must fit its %s duplicate window, since a record whose claim lapsed is published again no earlier than that", c.Dedupe.Lease, maxEmbeddedLease, worst, embeddedDuplicateWindow)
 	}
 	return nil
 }

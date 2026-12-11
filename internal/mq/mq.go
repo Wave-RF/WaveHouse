@@ -270,6 +270,12 @@ type Subscriber interface {
 // the broker's defaults.
 type ConsumerConfig struct {
 	Durable string
+	// HoldUntilReleased keeps a Sharded broker's consumer on a unit it has
+	// been halted on until it is released or closed, however long that is,
+	// rather than only for the ack wait a halt otherwise allows: for a
+	// consumer whose handler may hold what it was delivered for longer than
+	// that, and must not see the unit served to another meanwhile.
+	HoldUntilReleased bool
 	// Units limits the consumer to these units of a Sharded broker's queue,
 	// by the names IngestUnits gives. Nil is every unit. A broker that does
 	// not implement Sharded refuses a non-nil Units.

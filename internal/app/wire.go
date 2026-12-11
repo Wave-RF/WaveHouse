@@ -840,7 +840,7 @@ func (a *App) wireDedupeWorker() {
 		if _, ok := stage.(mq.Sharded); ok {
 			var err error
 			if stage, err = ingest.ClaimUnits(stage, a.coord, ingest.ClaimConfig{
-				Stage: ingest.StageDedupe, Handover: ingest.DedupeHandover, MaxHeld: consumer.MaxAckPending, SlotExpiry: consumer.AckWait,
+				Stage: ingest.StageDedupe, Handover: ingest.DedupeHandover, MaxHeld: consumer.MaxAckPending, SlotExpiry: ingest.DedupeHandover,
 			}); err != nil {
 				return err
 			}

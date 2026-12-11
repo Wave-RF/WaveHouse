@@ -40,8 +40,9 @@ import (
 // other.
 //
 // The ingest queue refusing a record as full is not that: it is one tenant's
-// queue, or one table's cap in a partition, and the tables behind it in the
-// shard have room of their own. The table's records, the refused one and
+// queue, or a partition or one table's cap in it, and other tables of the
+// shard (other tenants', other partitions') can still be published; one
+// refused in turn is handed back in turn. The table's records, the refused one and
 // the ones after it, are handed back to the stage to be delivered again
 // after a backoff, their claims released, and the rest of the window goes
 // on. Until the backoff is out the table's records are handed back as they
@@ -70,7 +71,9 @@ const (
 	// enough that it does not, short of this process stopping. A shard is
 	// held exactly while its store cannot answer, and a second process
 	// working it then would pass the newer records on ahead of the ones
-	// held here.
+	// held here. It is the claims' slot expiry too, so that a record held
+	// past the ack wait still counts as held, and the consumer keeps its
+	// hold on a halted shard until it is released (HoldUntilReleased).
 	DedupeHandover = 24 * time.Hour
 	// dedupeInFlightPoll is the longest a window waits between tries while
 	// another claim holds one of its ids. Such a claim is one a worker that
@@ -138,6 +141,8 @@ func StartDedupeWorker(ctx context.Context, stage mq.ConsumerManager, out mq.Pub
 		Durable:       DedupeConsumerName,
 		AckWait:       cfg.Consumer.AckWait,
 		MaxAckPending: cfg.Consumer.MaxAckPending,
+		// A window is held for as long as its store cannot answer.
+		HoldUntilReleased: true,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -161,11 +166,16 @@ func StartDedupeWorker(ctx context.Context, stage mq.ConsumerManager, out mq.Pub
 		cancel()
 		return nil, nil, err
 	}
+	// Stopping hands back what the lanes hold: the cancel has every lane
+	// nak its window and what is queued behind it, and the handler nak what
+	// still arrives, so the halt, which waits for the handler, is not held
+	// up by a lane that is full. Handed back before the units are let go,
+	// the records come back to the next owner ahead of anything newer.
 	stop = func(shutdownCtx context.Context) error {
+		cancel()
 		if h, ok := cons.(mq.Halter); ok {
 			h.Halt()
 		}
-		cancel()
 		err := waitOrDeadline(shutdownCtx, &w.wg)
 		stopConsume()
 		return err
@@ -204,9 +214,26 @@ var dedupeSleep = func(ctx context.Context, d time.Duration) bool {
 func (w *dedupeWorker) route(msg *mq.Message) {
 	topic := msg.Topic()
 	lane := w.lanes[dedupe.ShardOf(topic.Tenant, topic.Table, len(w.lanes))]
+	if w.ctx.Err() != nil {
+		w.nak(msg)
+		return
+	}
 	select {
 	case lane <- msg:
+		// Queued as the worker stopped, perhaps after its lane had drained
+		// and gone: hand back what the lane still holds, this record too.
+		if w.ctx.Err() != nil {
+			w.drain(lane)
+		}
 	case <-w.ctx.Done():
+		w.nak(msg)
+	}
+}
+
+// nak hands a record back at once, for the worker is stopping.
+func (w *dedupeWorker) nak(msg *mq.Message) {
+	if err := msg.Nak(); err != nil {
+		slog.DebugContext(msg.Ctx, "dedupe: could not hand a record back while stopping; it is delivered again after the ack wait", "error", err)
 	}
 }
 
@@ -230,6 +257,7 @@ func (w *dedupeWorker) run(lane <-chan *mq.Message) {
 		var window []*mq.Message
 		select {
 		case <-w.ctx.Done():
+			w.drain(lane)
 			return
 		case msg := <-lane:
 			window = append(window, msg)
@@ -244,8 +272,41 @@ func (w *dedupeWorker) run(lane <-chan *mq.Message) {
 			}
 		}
 		if !w.handle(window, held) {
+			w.drain(lane)
 			return
 		}
+	}
+}
+
+// drain hands back what a stopping lane still has queued.
+func (w *dedupeWorker) drain(lane <-chan *mq.Message) {
+	for {
+		select {
+		case msg := <-lane:
+			w.nak(msg)
+		default:
+			return
+		}
+	}
+}
+
+// abandon hands back a window the worker stops in the middle of: every
+// record not handed back already, and the claims of the ones not published,
+// so that the next owner need not wait their lease out. A record published
+// and not yet committed keeps its claim, which lapses: published again, the
+// ingest queue drops it by its idempotency key.
+func (w *dedupeWorker) abandon(recs []dedupeRecord) {
+	for i := range recs {
+		rec := &recs[i]
+		if rec.handedBack {
+			continue
+		}
+		if rec.claim.Status == dedupe.Claimed && !rec.published {
+			if err := w.stores(rec.topic.Tenant).Release(context.WithoutCancel(w.ctx), []dedupe.Claim{rec.claim}); err != nil {
+				slog.DebugContext(w.ctx, "dedupe: release failed while stopping; the id stays in flight until its lease ends", "tenant", rec.topic.Tenant, "error", err)
+			}
+		}
+		w.nak(rec.msg)
 	}
 }
 
@@ -284,12 +345,15 @@ func (w *dedupeWorker) handle(window []*mq.Message, held map[string]*tableHold) 
 	}
 	tries := 0
 	if !w.retry("store", func() (string, error) { tries++; return w.reserve(recs, tries > 1) }) {
+		w.abandon(recs)
 		return false
 	}
 	if !w.retry("publish", func() (string, error) { return "publish", w.publish(recs, held) }) {
+		w.abandon(recs)
 		return false
 	}
 	if !w.retry("commit", func() (string, error) { return "commit", w.commit(recs) }) {
+		w.abandon(recs)
 		return false
 	}
 	counts := map[string]int64{}
