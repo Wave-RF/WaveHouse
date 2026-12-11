@@ -332,8 +332,9 @@ func (d *Dynamo) table(id tenant.ID, table string) *dynamoTable {
 // string. Every table is checked whatever another's answer, each under a
 // deadline of its own and ReserveConcurrency of them at once: tables that
 // answer are all read however many there are, and tables that do not answer
-// keep the check about as long as one of them would; the errors are joined. TTL not enabled on ex is logged, not refused: expiry never
-// depends on it, only storage does.
+// keep the check for one deadline per ReserveConcurrency of them, not one
+// each. The errors are joined. TTL not enabled on ex is logged, not refused:
+// expiry never depends on it, only storage does.
 func (d *Dynamo) Check(ctx context.Context) error {
 	return forEach(len(d.tables), d.cfg.ReserveConcurrency, func(i int) error { return d.check(ctx, d.tables[i]) })
 }

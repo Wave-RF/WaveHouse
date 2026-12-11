@@ -745,8 +745,10 @@ func TestDynamo_CheckGivesEachTableItsOwnDeadline(t *testing.T) {
 	f := &slowDescribe{wait: 60 * time.Millisecond, fakeDynamo: fakeDynamo{ttl: func() (*dynamodb.DescribeTimeToLiveOutput, error) {
 		return &dynamodb.DescribeTimeToLiveOutput{}, nil
 	}}}
-	// A table's deadline is 200ms, and the four tables take 240ms together.
-	d := newDynamo(f, DynamoConfig{Table: "dedupe", Shards: 4, Timeout: 20 * time.Millisecond})
+	// A table's deadline is 200ms, and the four tables, read one at a time
+	// here, take 240ms together: read at once they would pass under a
+	// deadline they shared, too.
+	d := newDynamo(f, DynamoConfig{Table: "dedupe", Shards: 4, Timeout: 20 * time.Millisecond, ReserveConcurrency: 1})
 	require.NoError(t, d.Check(t.Context()))
 	assert.NoError(t, d.Tenant("acme").Apply(true))
 }
