@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -44,6 +45,16 @@ func (s *dedupeStage) Consume(handler func(*mq.Message), _ int) (func(), <-chan 
 
 // deliver hands the worker a record on topic with dedupe id (none for "").
 func (s *dedupeStage) deliver(topic mq.Topic, data, id string, retention time.Duration) {
+	msg := s.message(topic, data, id, retention)
+	s.mu.Lock()
+	handler := s.handler
+	s.mu.Unlock()
+	handler(msg)
+}
+
+// message is a record as the stage would deliver it, its acks and naks
+// recorded.
+func (s *dedupeStage) message(topic mq.Topic, data, id string, retention time.Duration) *mq.Message {
 	msg := mq.NewMessage(context.Background(), topic, []byte(data), time.Now(), nil, func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -66,10 +77,7 @@ func (s *dedupeStage) deliver(topic mq.Topic, data, id string, retention time.Du
 			opt(msg.Headers)
 		}
 	}
-	s.mu.Lock()
-	handler := s.handler
-	s.mu.Unlock()
-	handler(msg)
+	return msg
 }
 
 func (s *dedupeStage) handedBackRecords() []string {
@@ -117,11 +125,18 @@ func (q *ingestQueue) Publish(_ context.Context, topic mq.Topic, data []byte, op
 	for _, opt := range opts {
 		opt(h)
 	}
-	q.published = append(q.published, publishedRecord{topic: topic, data: string(data), key: h.Get("Nats-Msg-Id")})
+	q.published = append(q.published, publishedRecord{topic: topic, data: string(data), key: h.IdempotencyKey()})
 	return nil
 }
 
 func (q *ingestQueue) Close() error { return nil }
+
+// attempts is how many publishes the queue was asked for, refused ones too.
+func (q *ingestQueue) attempts() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.calls
+}
 
 func (q *ingestQueue) records() []string {
 	q.mu.Lock()
@@ -173,6 +188,35 @@ type dedupeHarness struct {
 	out    *ingestQueue
 	stores map[tenant.ID]dedupe.Deduplicator
 	stop   func(context.Context) error
+}
+
+// window takes one window of records through a worker over the harness's
+// queues and stores, as a lane would: the test, not the timing of the
+// deliveries, says which records share it.
+func (h *dedupeHarness) window(t *testing.T, msgs ...*mq.Message) {
+	t.Helper()
+	w := &dedupeWorker{ctx: t.Context(), out: h.out, stores: func(id tenant.ID) dedupe.Deduplicator { return h.stores[id] }, cfg: DedupeWorkerConfig{Shards: 1, Lease: time.Minute}}
+	require.True(t, w.handle(msgs, map[string]*tableHold{}))
+}
+
+// setDedupeClock puts the worker's clock under the test, and returns how to
+// move it on.
+func setDedupeClock(t *testing.T) (advance func(time.Duration)) {
+	t.Helper()
+	var mu sync.Mutex
+	now := time.Now()
+	prev := dedupeNow
+	dedupeNow = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	t.Cleanup(func() { dedupeNow = prev })
+	return func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(d)
+	}
 }
 
 // startDedupe runs a dedupe worker over real stores for acme and globex,
@@ -300,6 +344,7 @@ func TestDedupeWorker_AFullIngestQueueHandsItsTableBack(t *testing.T) {
 	orders := mq.Topic{Tenant: "acme", Table: "orders"}
 	var full atomic.Bool
 	full.Store(true)
+	advance := setDedupeClock(t)
 	h := startDedupe(t, 1, nil)
 	h.out.refuse = func(topic mq.Topic) error {
 		if topic.Table == "events" && full.Load() {
@@ -316,14 +361,17 @@ func TestDedupeWorker_AFullIngestQueueHandsItsTableBack(t *testing.T) {
 	h.wait(t, 1)
 	assert.Equal(t, []string{"o1"}, h.stage.ackedRecords(), "a record handed back is not acked")
 
-	// Still inside the backoff: handed back on arrival, the queue not asked.
+	// Still inside the backoff, the clock not having moved: handed back on
+	// arrival, the queue not asked.
+	asked := h.out.attempts()
 	h.stage.deliver(events, "e3", "3", 0)
 	require.Eventually(t, func() bool { return len(h.stage.handedBackRecords()) == 3 }, 10*time.Second, 2*time.Millisecond)
+	assert.Equal(t, asked, h.out.attempts(), "a held table's record does not reach the queue")
 
 	// The backoff out and the queue with room: delivered again, each is
 	// claimed afresh (its claim was released) and published.
 	full.Store(false)
-	time.Sleep(1100 * time.Millisecond)
+	advance(time.Minute)
 	for _, r := range []struct{ data, id string }{{"e1", "1"}, {"e2", "2"}, {"e3", "3"}} {
 		h.stage.deliver(events, r.data, r.id, 0)
 	}
@@ -342,11 +390,68 @@ func TestDedupeWorker_PicksAPublishUpWhereItFailed(t *testing.T) {
 		}
 		return nil
 	}
-	h.stage.deliver(events, "a", "1", 0)
-	h.stage.deliver(events, "b", "2", 0)
-	h.stage.deliver(events, "c", "3", 0)
-	h.wait(t, 3)
+	h.window(t, h.stage.message(events, "a", "1", 0), h.stage.message(events, "b", "2", 0), h.stage.message(events, "c", "3", 0))
 	assert.Equal(t, []string{"a", "b", "c"}, h.out.records())
+	assert.Equal(t, 5, h.out.attempts(), "a once, b until it went through, c once")
+	assert.Equal(t, []string{"a", "b", "c"}, h.stage.ackedRecords())
+}
+
+// A dedupe id reaches the store as the client sent it: ids that differ only
+// by the whitespace around them are two ids, though a broker trims a header's
+// value, and one that is all whitespace is an id.
+func TestDedupeWorker_AnIDCrossesTheStageUnchanged(t *testing.T) {
+	for _, id := range []string{"x", " x ", " ", "x\t", "é/😀", "eA"} {
+		h := mq.Headers{}
+		for _, opt := range DedupeOpts(dedupe.Key{Table: "events", ID: id}, 0) {
+			opt(h)
+		}
+		wire := h.Get(DedupeIDHeader)
+		assert.Equal(t, strings.TrimSpace(wire), wire, "id %q: nothing for a broker to trim", id)
+		assert.NotEmpty(t, wire)
+		assert.Equal(t, id, DedupeID(h), "id %q", id)
+	}
+	assert.Empty(t, DedupeID(mq.Headers{}), "no header is no id")
+
+	h := startDedupe(t, 1, nil)
+	h.window(t, h.stage.message(events, "plain", "x", 0), h.stage.message(events, "padded", " x ", 0), h.stage.message(events, "blank", " ", 0),
+		h.stage.message(events, "plain-again", "x", 0), h.stage.message(events, "padded-again", " x ", 0))
+	assert.Equal(t, []string{"plain", "padded", "blank"}, h.out.records(), "three ids, each once")
+}
+
+// A window's retry marks as asked-before only the tenants an earlier try
+// reached: a try stops at the first tenant whose store fails, and the
+// tenants behind it are asked for the first time on a later one, which is
+// when the store counts what it counts once per record.
+func TestDedupeWorker_ARetryMarksOnlyTheTenantsAlreadyAsked(t *testing.T) {
+	var mu sync.Mutex
+	marks := map[tenant.ID][]bool{}
+	h := startDedupe(t, 1, func(id tenant.ID, d dedupe.Deduplicator) dedupe.Deduplicator {
+		var errs []error
+		if id == "acme" {
+			errs = []error{dedupe.ErrUnavailable}
+		}
+		return &markingStore{flakyStore: flakyStore{Deduplicator: d, reserveErrs: errs}, mark: func(retried bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			marks[id] = append(marks[id], retried)
+		}}
+	})
+	h.window(t, h.stage.message(events, "a", "1", 0), h.stage.message(mq.Topic{Tenant: "globex", Table: "events"}, "g", "1", 0))
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []bool{false, true}, marks["acme"], "asked, failed, asked again")
+	assert.Equal(t, []bool{false}, marks["globex"], "first asked on the second try, and not as a retry")
+}
+
+// markingStore reports whether each Reserve came marked as a retry.
+type markingStore struct {
+	flakyStore
+	mark func(retried bool)
+}
+
+func (m *markingStore) Reserve(ctx context.Context, keys []dedupe.Key, lease time.Duration) ([]dedupe.Claim, error) {
+	m.mark(dedupe.IsRetried(ctx))
+	return m.flakyStore.Reserve(ctx, keys, lease)
 }
 
 // A commit that fails is tried again before the window is acked, and its

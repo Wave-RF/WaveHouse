@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -36,8 +37,11 @@ import (
 // It does not hand the window back to try the next, as the ingest worker
 // does with rows ClickHouse refuses: every record behind it is checked
 // against the same store (the same table, under DynamoDB), which would
-// refuse it the same way. So a slow table holds back its own shard and no
-// other.
+// refuse it the same way. So a slow table holds back its own shard, and no
+// other where the broker delivers each shard on its own (the external one).
+// The embedded broker delivers a tenant's stage as one queue, in order: a
+// held shard's lane full, the handler waits on it, and that tenant's records
+// for other shards wait behind it. Other tenants' do not.
 //
 // The ingest queue refusing a record as full is not that: it is one tenant's
 // queue, or a partition or one table's cap in it, and other tables of the
@@ -51,7 +55,9 @@ const (
 	// DedupeIDHeader carries a record's dedupe id on the dedupe stage, and
 	// DedupeRetentionHeader how long the id stays a duplicate once
 	// committed, as a duration ("0s" is forever): the tenant's settings as
-	// the request that accepted the record read them.
+	// the request that accepted the record read them. The id is carried
+	// base64url-encoded, unpadded: a broker may trim a header's value (the
+	// NATS client does), and " x " and "x" are two ids.
 	DedupeIDHeader        = "Wh-Dedupe-Id"
 	DedupeRetentionHeader = "Wh-Dedupe-Retention"
 
@@ -90,7 +96,20 @@ const (
 // DedupeOpts is the publish options a record with dedupe key k goes onto the
 // dedupe stage with.
 func DedupeOpts(k dedupe.Key, retention time.Duration) []mq.PublishOpt {
-	return []mq.PublishOpt{mq.WithHeader(DedupeIDHeader, k.ID), mq.WithHeader(DedupeRetentionHeader, retention.String())}
+	return []mq.PublishOpt{
+		mq.WithHeader(DedupeIDHeader, base64.RawURLEncoding.EncodeToString([]byte(k.ID))),
+		mq.WithHeader(DedupeRetentionHeader, retention.String()),
+	}
+}
+
+// DedupeID is the dedupe id h carries, "" for none. A value DedupeOpts could
+// not have written is taken as the id it is.
+func DedupeID(h mq.Headers) string {
+	v := h.Get(DedupeIDHeader)
+	if id, err := base64.RawURLEncoding.DecodeString(v); err == nil {
+		return string(id)
+	}
+	return v
 }
 
 var (
@@ -170,15 +189,28 @@ func StartDedupeWorker(ctx context.Context, stage mq.ConsumerManager, out mq.Pub
 	// nak its window and what is queued behind it, and the handler nak what
 	// still arrives, so the halt, which waits for the handler, is not held
 	// up by a lane that is full. Handed back before the units are let go,
-	// the records come back to the next owner ahead of anything newer.
+	// the records come back to the next owner ahead of anything newer. The
+	// deadline bounds all of it, the halt and the units' release as well: a
+	// broker that has stopped answering keeps the steps, in their order, on
+	// a goroutine the caller no longer waits for.
 	stop = func(shutdownCtx context.Context) error {
 		cancel()
-		if h, ok := cons.(mq.Halter); ok {
-			h.Halt()
+		done := make(chan struct{})
+		go func() {
+			defer observability.Crash("dedupe_worker")
+			if h, ok := cons.(mq.Halter); ok {
+				h.Halt()
+			}
+			w.wg.Wait()
+			stopConsume()
+			close(done)
+		}()
+		select {
+		case <-done:
+			return nil
+		case <-shutdownCtx.Done():
+			return shutdownCtx.Err()
 		}
-		err := waitOrDeadline(shutdownCtx, &w.wg)
-		stopConsume()
-		return err
 	}
 	return stop, deliveryEnded, nil
 }
@@ -194,6 +226,10 @@ type dedupeWorker struct {
 	lanes []chan *mq.Message
 	wg    sync.WaitGroup
 }
+
+// dedupeNow is the clock a full table's backoff is read against (tests set
+// it).
+var dedupeNow = time.Now
 
 // dedupeSleep waits d, and reports false if ctx is done first (tests cut it
 // short).
@@ -359,21 +395,22 @@ type dedupeRecord struct {
 // lane's tables whose ingest queue is full.
 func (w *dedupeWorker) handle(window []*mq.Message, held map[string]*tableHold) bool {
 	recs := make([]dedupeRecord, len(window))
-	now := time.Now()
+	now := dedupeNow()
 	for i, msg := range window {
 		recs[i] = dedupeRecord{msg: msg, topic: msg.Topic(), publish: true}
 		if h := held[tableKey(recs[i].topic)]; h != nil && now.Before(h.until) {
 			w.handBack(&recs[i], h.until.Sub(now))
 			continue
 		}
-		if id := msg.Headers.Get(DedupeIDHeader); id != "" {
+		if id := DedupeID(msg.Headers); id != "" {
 			recs[i].key = &dedupe.Key{Table: recs[i].topic.Table, ID: id}
 			// A retention that does not parse is none: forever, the seed's.
 			recs[i].retention, _ = time.ParseDuration(msg.Headers.Get(DedupeRetentionHeader))
 		}
 	}
-	tries := 0
-	if !w.retry("store", func() (string, error) { tries++; return w.reserve(recs, tries > 1) }) {
+	// The tenants an earlier try of this window already asked the store for.
+	asked := map[tenant.ID]bool{}
+	if !w.retry("store", func() (string, error) { return w.reserve(recs, asked) }) {
 		w.abandon(recs)
 		return false
 	}
@@ -442,8 +479,11 @@ var errDedupeInFlight = errors.New("another claim holds a dedupe id of the windo
 // reserve claims the window's ids, a tenant at a time, and marks the
 // duplicates. On any failure it releases what it claimed, so the next try
 // starts clean; a release that fails leaves its id in flight until the lease
-// ends, which the tries after it wait out.
-func (w *dedupeWorker) reserve(recs []dedupeRecord, again bool) (string, error) {
+// ends, which the tries after it wait out. asked is the tenants an earlier
+// try got as far as asking for: a try stops at the first tenant that fails,
+// so the ones behind it have not been asked yet, and what the store counts
+// once per record it counts on their first.
+func (w *dedupeWorker) reserve(recs []dedupeRecord, asked map[tenant.ID]bool) (string, error) {
 	byTenant := map[tenant.ID][]int{}
 	var order []tenant.ID
 	for i := range recs {
@@ -471,9 +511,10 @@ func (w *dedupeWorker) reserve(recs []dedupeRecord, again bool) (string, error) 
 			keys[j] = *recs[i].key
 		}
 		ctx := w.tenantCtx(w.ctx, id)
-		if again {
+		if asked[id] {
 			ctx = dedupe.Retried(ctx)
 		}
+		asked[id] = true
 		claims, err := w.stores(id).Reserve(ctx, keys, w.cfg.Lease)
 		if errors.Is(err, dedupe.ErrDisabled) {
 			// Dedupe went off for the tenant after the record was accepted:
@@ -530,7 +571,7 @@ func (w *dedupeWorker) publish(recs []dedupeRecord, held map[string]*tableHold) 
 			h.refused++
 			wait := min(time.Second<<min(h.refused-1, 10), dedupeRetryMax)
 			wait = wait/2 + mathrand.N(wait/2+1) //nolint:gosec // G404: backoff jitter, not a secret
-			h.until = time.Now().Add(wait)
+			h.until = dedupeNow().Add(wait)
 			if h.refused == 1 || h.refused%20 == 0 {
 				slog.WarnContext(rec.msg.Ctx, "dedupe: the ingest queue is full for a table; its records go back to the dedupe stage for now, and the shard's other tables go on",
 					"tenant", rec.topic.Tenant, "table", rec.topic.Table, "refused", h.refused, "retry_in", wait, "error", err)

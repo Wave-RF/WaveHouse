@@ -346,8 +346,9 @@ func TestRoles_SeparateProcesses(t *testing.T) {
 		"WH_DEDUPE_DYNAMODB_ENDPOINT":     e.dynamoEndpoint,
 		"WH_DEDUPE_DYNAMODB_TIMEOUT":      "5s",
 		"WH_DEDUPE_DYNAMODB_CREATE_TABLE": "true",
-		// The SDK's default chain, as in production; never the developer's files.
-		"AWS_ACCESS_KEY_ID": "local", "AWS_SECRET_ACCESS_KEY": "local",
+		// The SDK's default chain, as in production, with every source but the
+		// environment closed: never the developer's files, nor a metadata
+		// endpoint. childEnv drops the AWS settings the suite itself runs under.
 		"AWS_CONFIG_FILE": none, "AWS_SHARED_CREDENTIALS_FILE": none, "AWS_EC2_METADATA_DISABLED": "true",
 	}
 	with := func(roles string) map[string]string {
@@ -358,8 +359,12 @@ func TestRoles_SeparateProcesses(t *testing.T) {
 		return vars
 	}
 
-	// D creates the dedupe table, which it alone reads and writes.
-	startProcess(t, "dedupe-d", with("dedupe")).awaitLive(t)
+	// D creates the dedupe table, which it alone reads and writes: it alone
+	// is given credentials, so an API or ingest process that came to need
+	// the dedupe store would fail here.
+	dedupeVars := with("dedupe")
+	dedupeVars["AWS_ACCESS_KEY_ID"], dedupeVars["AWS_SECRET_ACCESS_KEY"] = "local", "local"
+	startProcess(t, "dedupe-d", dedupeVars).awaitLive(t)
 	a := startProcess(t, "api-a", with("api"))
 	a.awaitLive(t)
 	procs := []*whProcess{

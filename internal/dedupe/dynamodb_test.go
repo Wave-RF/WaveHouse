@@ -721,6 +721,52 @@ func TestDynamo_ThrottledCallEndsOnItsLastAttempt(t *testing.T) {
 	assert.Equal(t, int64(calls*d.cfg.MaxAttempts), h.puts.Load())
 }
 
+// Each shard's table has a client of its own, and so a retryer of its own:
+// the adaptive retryer slows the calls of a client it has seen throttled, and
+// one table's throttling must not slow another table's calls.
+func TestNewDynamo_EachTableHasItsOwnRetryer(t *testing.T) {
+	t.Parallel()
+	d, err := NewDynamo(t.Context(), DynamoConfig{Table: "dedupe", Region: "us-east-1", Shards: 3, RetryMode: "adaptive"})
+	require.NoError(t, err)
+	require.Len(t, d.tables, 3)
+	seen := map[aws.Retryer]bool{}
+	for _, tbl := range d.tables {
+		r := tbl.api.(*dynamodb.Client).Options().Retryer
+		require.NotNil(t, r)
+		assert.False(t, seen[r], "table %s shares a retryer", tbl.name)
+		seen[r] = true
+	}
+}
+
+// The check gives each table a deadline of its own: with many shards, tables
+// that each answer in time are all read, however long they take together.
+func TestDynamo_CheckGivesEachTableItsOwnDeadline(t *testing.T) {
+	t.Parallel()
+	f := &slowDescribe{wait: 60 * time.Millisecond, fakeDynamo: fakeDynamo{ttl: func() (*dynamodb.DescribeTimeToLiveOutput, error) {
+		return &dynamodb.DescribeTimeToLiveOutput{}, nil
+	}}}
+	// A table's deadline is 200ms, and the four tables take 240ms together.
+	d := newDynamo(f, DynamoConfig{Table: "dedupe", Shards: 4, Timeout: 20 * time.Millisecond})
+	require.NoError(t, d.Check(t.Context()))
+	assert.NoError(t, d.Tenant("acme").Apply(true))
+}
+
+// slowDescribe answers DescribeTable after wait, or with the context's error
+// if that ends first.
+type slowDescribe struct {
+	fakeDynamo
+	wait time.Duration
+}
+
+func (f *slowDescribe) DescribeTable(ctx context.Context, _ *dynamodb.DescribeTableInput, _ ...func(*dynamodb.Options)) (*dynamodb.DescribeTableOutput, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(f.wait):
+		return describeTable([]string{"pk:HASH", "sk:RANGE"}, "pk:S", "sk:S"), nil
+	}
+}
+
 // The idle pool holds a connection for every call one Reserve can have in
 // flight, so a wide Reserve reuses them rather than dial; an HTTP client in
 // extra (TestDynamo_ThrottledCallEndsOnItsLastAttempt's) replaces it.
@@ -729,7 +775,7 @@ func TestNewDynamo_SizesTheIdlePool(t *testing.T) {
 	for _, n := range []int{0, 4, 8, 200} {
 		d, err := NewDynamo(t.Context(), DynamoConfig{Table: "dedupe", Region: "us-east-1", ReserveConcurrency: n})
 		require.NoError(t, err)
-		client, ok := d.api.(*dynamodb.Client).Options().HTTPClient.(*awshttp.BuildableClient)
+		client, ok := d.tables[0].api.(*dynamodb.Client).Options().HTTPClient.(*awshttp.BuildableClient)
 		require.True(t, ok)
 		tr := client.GetTransport()
 		assert.GreaterOrEqual(t, tr.MaxIdleConnsPerHost, d.cfg.ReserveConcurrency, "ReserveConcurrency %d", n)

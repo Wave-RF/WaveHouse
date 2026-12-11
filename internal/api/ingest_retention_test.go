@@ -71,7 +71,9 @@ func TestIngest_Dedup_StagesWithTheAdoptedRetention(t *testing.T) {
 		return msg.Headers
 	}
 	headers := func(id, retention string) mq.Headers {
-		return mq.Headers{ingest.DedupeIDHeader: {id}, ingest.DedupeRetentionHeader: {retention}}
+		d, err := time.ParseDuration(retention)
+		require.NoError(t, err)
+		return stageHeaders(id, d)
 	}
 
 	assert.Equal(t, headers("e1", "720h0m0s"), staged("clicks", "e1"))

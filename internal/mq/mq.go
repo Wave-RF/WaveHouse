@@ -163,6 +163,9 @@ func (h Headers) Set(key, value string) {
 	h[key] = []string{value}
 }
 
+// IdempotencyKey is the key WithIdempotencyKey set, "" for none.
+func (h Headers) IdempotencyKey() string { return h.Get(idempotencyHeader) }
+
 // Get returns the first value associated with key, or "" if there is none.
 func (h Headers) Get(key string) string {
 	if v := h[key]; len(v) > 0 {

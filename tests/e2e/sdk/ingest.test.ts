@@ -146,10 +146,22 @@ describe("Ingest", () => {
     expect(result2.error).toBeNull();
     expect(result2.data).toMatchObject({ ok: true });
 
+    // A marker sent after the repeat, to the same table: one table's records
+    // are deduped in the order they were sent, so once the marker is in
+    // ClickHouse the repeat has been checked, not merely staged.
+    const marker = testId();
+    const result3 = await viewer.from(T.events).insert({
+      event_id: marker,
+      type: "page_view",
+      user_id: "dupe-test",
+      source: "web",
+    });
+    expect(result3.error).toBeNull();
+
     // Poll ClickHouse — on cold-start the pipeline may take longer than 4s
     await waitForCondition(async (signal) => {
       const r = await chQuery(
-        `SELECT event_id FROM default.${T.events} WHERE event_id = '${id}'`,
+        `SELECT event_id FROM default.${T.events} WHERE event_id = '${marker}'`,
         signal,
       );
       return r.length === 1;

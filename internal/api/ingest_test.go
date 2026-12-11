@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Wave-RF/WaveHouse/internal/auth"
+	"github.com/Wave-RF/WaveHouse/internal/dedupe"
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/ingest"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
@@ -215,10 +216,7 @@ func TestIngest_Dedup_FirstTime(t *testing.T) {
 	staged := stage.Published()
 	require.Len(t, staged, 1)
 	assert.Equal(t, mq.Topic{Tenant: testStore.Tenant(), Table: "clicks"}, staged[0].Topic)
-	assert.Equal(t, mq.Headers{
-		ingest.DedupeIDHeader:        {"evt-1"},
-		ingest.DedupeRetentionHeader: {"48h0m0s"},
-	}, staged[0].Headers)
+	assert.Equal(t, stageHeaders("evt-1", 48*time.Hour), staged[0].Headers)
 	assert.Equal(t, "/home", publishedRow(t, staged[0].Data)["page"])
 	assert.Empty(t, pub.Published(), "the ingest queue gets it from the dedupe worker, not the request")
 }
@@ -782,7 +780,7 @@ func TestIngest_DedupIsTheTenants(t *testing.T) {
 	staged := stage.Published()
 	require.Len(t, staged, 1)
 	assert.Equal(t, mq.Topic{Tenant: "acme", Table: "clicks"}, staged[0].Topic)
-	assert.Equal(t, "e1", staged[0].Headers.Get(ingest.DedupeIDHeader))
+	assert.Equal(t, "e1", ingest.DedupeID(staged[0].Headers))
 	assert.Equal(t, "720h0m0s", staged[0].Headers.Get(ingest.DedupeRetentionHeader))
 	queued := pub.Published()
 	require.Len(t, queued, 1)
@@ -2855,7 +2853,7 @@ func stagedIDs(stage *testutil.MockPublisher) []string {
 	msgs := stage.Published()
 	ids := make([]string, len(msgs))
 	for i, msg := range msgs {
-		ids[i] = msg.Headers.Get(ingest.DedupeIDHeader)
+		ids[i] = ingest.DedupeID(msg.Headers)
 	}
 	return ids
 }
@@ -2929,7 +2927,7 @@ func TestIngest_PublishFailure_ClientGone(t *testing.T) {
 			"single record, client gone", canceled,
 			func(t *testing.T) *http.Request { return ingestRequest(t, "clicks", map[string]any{"page": "/a"}) },
 			nil, statusClientClosedRequest,
-			`"level":"DEBUG","msg":"publish to the ingest queue failed: client closed the request"`,
+			`"level":"DEBUG","msg":"publish failed: client closed the request"`,
 			`"level":"ERROR"`,
 		},
 		{
@@ -2938,21 +2936,21 @@ func TestIngest_PublishFailure_ClientGone(t *testing.T) {
 				return ndjsonRequest(t, "clicks", jsonLine(t, map[string]any{"page": "/a"}), jsonLine(t, map[string]any{"page": "/b"}))
 			},
 			nil, statusClientClosedRequest,
-			`"level":"DEBUG","msg":"publish to the ingest queue failed: client closed the request"`,
+			`"level":"DEBUG","msg":"publish failed: client closed the request"`,
 			`"level":"ERROR"`,
 		},
 		{
 			"broker reports unavailable, client gone", canceled,
 			func(t *testing.T) *http.Request { return ingestRequest(t, "clicks", map[string]any{"page": "/a"}) },
 			fmt.Errorf("%w: context canceled", mq.ErrUnavailable), statusClientClosedRequest,
-			`"level":"DEBUG","msg":"publish to the ingest queue failed: client closed the request"`,
+			`"level":"DEBUG","msg":"publish failed: client closed the request"`,
 			`"level":"WARN"`,
 		},
 		{
 			"live context", func(*testing.T) context.Context { return context.Background() },
 			func(t *testing.T) *http.Request { return ingestRequest(t, "clicks", map[string]any{"page": "/a"}) },
 			nil, http.StatusInternalServerError,
-			`"level":"ERROR","msg":"failed to publish to the ingest queue"`,
+			`"level":"ERROR","msg":"publish failed"`,
 			`client closed the request`,
 		},
 		{
@@ -2964,7 +2962,7 @@ func TestIngest_PublishFailure_ClientGone(t *testing.T) {
 			},
 			func(t *testing.T) *http.Request { return ingestRequest(t, "clicks", map[string]any{"page": "/a"}) },
 			nil, http.StatusInternalServerError,
-			`"level":"ERROR","msg":"failed to publish to the ingest queue"`,
+			`"level":"ERROR","msg":"publish failed"`,
 			`client closed the request`,
 		},
 	}
@@ -2988,36 +2986,49 @@ func TestIngest_PublishFailure_ClientGone(t *testing.T) {
 	}
 }
 
-// #370: an explicit null id is a missing id — rejected under require_id,
-// published straight to the ingest queue otherwise — never the one id "<nil>"
-// that would make every null record after the first a duplicate.
-func TestIngest_Dedup_NullIDIsMissing(t *testing.T) {
+// #370: an explicit null id is a missing id, and so is an empty string —
+// rejected under require_id, published straight to the ingest queue otherwise
+// — never the one id ("<nil>", or "") that would make every such record after
+// the first a duplicate.
+func TestIngest_Dedup_NullOrEmptyIDIsMissing(t *testing.T) {
 	t.Parallel()
-	nullID := func() string { return jsonLine(t, map[string]any{"page": "/a", "event_id": nil}) }
-	t.Run("require_id rejects", func(t *testing.T) {
-		t.Parallel()
-		pub := &testutil.MockPublisher{}
-		stage := &testutil.MockPublisher{}
-		h := dedupHandler(t, pub, stage, true)
-		w := httptest.NewRecorder()
-		h.Handle(w, withTenant(ndjsonRequest(t, "clicks", nullID())))
-		require.Equal(t, http.StatusOK, w.Code)
-		assert.Contains(t, resultAt(t, decodeBatchResult(t, w), 1).Error, "missing dedupe id field")
-		assert.Empty(t, pub.Published())
-		assert.Empty(t, stage.Published())
-	})
-	t.Run("otherwise publishes every one", func(t *testing.T) {
-		t.Parallel()
-		pub := &testutil.MockPublisher{}
-		stage := &testutil.MockPublisher{}
-		h := dedupHandler(t, pub, stage, false)
-		w := httptest.NewRecorder()
-		h.Handle(w, withTenant(ndjsonRequest(t, "clicks", nullID(), nullID())))
-		require.Equal(t, http.StatusOK, w.Code)
-		assert.Equal(t, 2, decodeBatchResult(t, w).Succeeded)
-		assert.Len(t, pub.Published(), 2)
-		assert.Empty(t, stage.Published())
-	})
+	tests := []struct {
+		name string
+		id   any
+	}{
+		{"null", nil},
+		{"empty string", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			noID := func() string { return jsonLine(t, map[string]any{"page": "/a", "event_id": tt.id}) }
+			t.Run("require_id rejects", func(t *testing.T) {
+				t.Parallel()
+				pub := &testutil.MockPublisher{}
+				stage := &testutil.MockPublisher{}
+				h := dedupHandler(t, pub, stage, true)
+				w := httptest.NewRecorder()
+				h.Handle(w, withTenant(ndjsonRequest(t, "clicks", noID())))
+				require.Equal(t, http.StatusOK, w.Code)
+				assert.Contains(t, resultAt(t, decodeBatchResult(t, w), 1).Error, "missing dedupe id field")
+				assert.Zero(t, pub.Calls(), "nothing is published to the ingest queue")
+				assert.Zero(t, stage.Calls(), "nothing is published to the dedupe stage")
+			})
+			t.Run("otherwise publishes every one", func(t *testing.T) {
+				t.Parallel()
+				pub := &testutil.MockPublisher{}
+				stage := &testutil.MockPublisher{}
+				h := dedupHandler(t, pub, stage, false)
+				w := httptest.NewRecorder()
+				h.Handle(w, withTenant(ndjsonRequest(t, "clicks", noID(), noID())))
+				require.Equal(t, http.StatusOK, w.Code)
+				assert.Equal(t, 2, decodeBatchResult(t, w).Succeeded)
+				assert.Len(t, pub.Published(), 2)
+				assert.Zero(t, stage.Calls(), "a record without an id never goes to the dedupe stage")
+			})
+		})
+	}
 }
 
 // #222: a record's dedupe identity is its table and its id. The table rides
@@ -3052,8 +3063,8 @@ func TestIngest_Dedup_KeyedByTable(t *testing.T) {
 		got[msg.Topic.Table] = msg.Headers
 	}
 	assert.Equal(t, map[string]mq.Headers{
-		"clicks": {ingest.DedupeIDHeader: {"7"}, ingest.DedupeRetentionHeader: {"0s"}},
-		"views":  {ingest.DedupeIDHeader: {"7"}, ingest.DedupeRetentionHeader: {"24h0m0s"}},
+		"clicks": stageHeaders("7", 0),
+		"views":  stageHeaders("7", 24*time.Hour),
 	}, got)
 	assert.Empty(t, pub.Published())
 }
@@ -3250,4 +3261,14 @@ func TestIngest_LogLevels(t *testing.T) {
 			assert.True(t, found, "no %q record in:\n%s", tt.wantMsg, buf.String())
 		})
 	}
+}
+
+// stageHeaders is the headers a record with dedupe id goes onto the dedupe
+// stage with.
+func stageHeaders(id string, retention time.Duration) mq.Headers {
+	h := mq.Headers{}
+	for _, opt := range ingest.DedupeOpts(dedupe.Key{ID: id}, retention) {
+		opt(h)
+	}
+	return h
 }

@@ -115,6 +115,14 @@ func (m *MockPublisher) Published() []PublishedMessage {
 	return append([]PublishedMessage(nil), m.Messages...)
 }
 
+// Calls is how many Publish and DeadLetter calls were made, the ones Err
+// failed included: Published counts only those that went through.
+func (m *MockPublisher) Calls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls
+}
+
 // LastMessage returns the most recently published message, or nil.
 func (m *MockPublisher) LastMessage() *PublishedMessage {
 	m.mu.Lock()

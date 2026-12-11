@@ -851,12 +851,12 @@ func (h *IngestHandler) publishFailed(ctx context.Context, topic mq.Topic, queue
 
 // publishFailure classifies a failed publish by its error and by gone, the
 // client's state when it failed. queue names which of the two the record was
-// for, the ingest queue itself or the dedupe stage ahead of it, on the log
-// line.
+// for, the ingest queue itself or the dedupe stage ahead of it: the log
+// line's queue attribute, its message naming neither.
 func (h *IngestHandler) publishFailure(ctx context.Context, topic mq.Topic, queue string, err error, definite, gone bool) *requestAbort {
 	switch {
 	case definite:
-		slog.WarnContext(ctx, "ingest queue is full", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
+		slog.WarnContext(ctx, "queue is full", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
 		result := resultQueueFull
 		if gone {
 			result = resultRecordsCanceled
@@ -867,13 +867,13 @@ func (h *IngestHandler) publishFailure(ctx context.Context, topic mq.Topic, queu
 		// likely why it failed, however the broker reports it: nobody
 		// reads the answer, and the queue is not the one that failed
 		// (#947).
-		slog.DebugContext(ctx, "publish to the ingest queue failed: client closed the request", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
+		slog.DebugContext(ctx, "publish failed: client closed the request", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
 		return clientClosedAbort()
 	case errors.Is(err, mq.ErrUnavailable):
-		slog.WarnContext(ctx, "ingest queue unavailable", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
+		slog.WarnContext(ctx, "queue unavailable", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
 		return &requestAbort{Status: http.StatusServiceUnavailable, Message: "service unavailable", RetryAfter: "5", Result: resultQueueUnavailable}
 	}
-	slog.ErrorContext(ctx, "failed to publish to the ingest queue", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
+	slog.ErrorContext(ctx, "publish failed", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
 	return &requestAbort{Status: http.StatusInternalServerError, Message: "publish failed", Result: resultPublishFailed}
 }
 

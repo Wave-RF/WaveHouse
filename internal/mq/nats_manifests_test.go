@@ -51,6 +51,20 @@ func TestWriteNATSManifests_RefusesStreamsOverTheFileStore(t *testing.T) {
 	assert.Equal(t, one.PartitionMaxBytes, two.PartitionMaxBytes)
 }
 
+// A history stream named as the manifests name another stream would be two
+// streams of one name, with two retentions: refused, where the name alone
+// used to do.
+func TestWriteNATSManifests_RefusesAHistoryStreamNamedAsAnother(t *testing.T) {
+	t.Parallel()
+	var b bytes.Buffer
+	for _, name := range []string{"WH_DEDUPE", "WH_DLQ", "WH_INGEST_0", "WH_INGEST_7"} {
+		err := WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Prefix: "wh", Partitions: 8, HistoryStream: name}, PartitionMaxBytes: 1 << 30})
+		require.ErrorContains(t, err, "history stream \""+name+"\" is the name these manifests give another stream", name)
+	}
+	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Prefix: "wh", Partitions: 8, HistoryStream: "WH_INGEST_8"}, PartitionMaxBytes: 1 << 30}))
+	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Prefix: "acme", HistoryStream: "WH_DEDUPE"}}))
+}
+
 // The fixture's server reserves streams against the file store the chart
 // would give it, so a topology that does not fit the shipped volume does not
 // fit the tests either.

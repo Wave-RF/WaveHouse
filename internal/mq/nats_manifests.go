@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -413,6 +414,15 @@ func WriteNATSManifests(w io.Writer, o NATSManifestOptions) error {
 	}
 	if o.PinnedTTL < minPinnedTTL {
 		return fmt.Errorf("pinned ttl %s must be at least %s, twice the time between pulls", o.PinnedTTL, minPinnedTTL)
+	}
+	// The history stream's name is the operator's; the others are the
+	// prefix's, and two streams of one name are one stream.
+	taken := []string{t.streamName("DEDUPE"), t.streamName("DLQ")}
+	for p := range t.Partitions {
+		taken = append(taken, t.streamName("INGEST_"+strconv.Itoa(p)))
+	}
+	if slices.Contains(taken, t.HistoryStream) {
+		return fmt.Errorf("history stream %q is the name these manifests give another stream of prefix %s: choose another", t.HistoryStream, t.Prefix)
 	}
 	if err := o.fits(); err != nil {
 		return err

@@ -154,7 +154,7 @@ A REST call never throws for anything the server returns: every API error comes 
 | 502 | `clickhouse.misconfigured` | No | ClickHouse refused WaveHouse's own credentials or database, or the route to it is wrong: an operator fix |
 | 502 | `clickhouse.response_too_large` | No | A raw-SQL response over the 64 MiB cap |
 | 503 | `clickhouse.unavailable` | Yes | ClickHouse is down, unreachable or overloaded; `Retry-After: 5` |
-| 503 | `HTTP_503` | Yes | Service unavailable: a schema not discovered yet, no ClickHouse connection open, or a token sent while the server's JWKS has not been fetched yet (`Retry-After: 30`). Each `Retry-After` is honored between attempts |
+| 503 | `HTTP_503` | Yes | Service unavailable: a schema not discovered yet, no ClickHouse connection open, a token sent while the server's JWKS has not been fetched yet (`Retry-After: 30`), or queue backpressure on an insert: the ingest queue or, with deduplication on, the dedupe stage is full (`Retry-After: 30`; see the [ingest error table](/api#post-v1ingesttabletable--ingest-data)). Each `Retry-After` is honored between attempts |
 | 3xx (0 in a browser) | `REDIRECT` | No | A redirect not followed, because the request carries a credential ([Redirects](#redirects)) |
 | 2xx | `DECODE_ERROR` | No | A success whose body is not JSON, such as an intermediary's HTML page or a raw SQL `FORMAT` clause. Sent once, never resent |
 | 0 | `NETWORK_ERROR` | Yes | No answer arrived. Retried on reads and ingest; for raw SQL and pipes, see above |

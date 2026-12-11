@@ -26,8 +26,8 @@ func eventLines(t *testing.T, n int) []string {
 
 // A dedupe stage publish failing at record k stops the batch there, in
 // whichever window k falls: the records before k stay on the stage, in order,
-// nothing after k is published, and the answer follows the error's class (a
-// client that went away mid-publish is the 499, #947).
+// no publish is tried after the k-th, and the answer follows the error's class
+// (a client that went away mid-publish is the 499, #947).
 func TestIngest_Windows_PublishFailureAtK(t *testing.T) {
 	t.Parallel()
 	const n = 600
@@ -78,7 +78,8 @@ func TestIngest_Windows_PublishFailureAtK(t *testing.T) {
 				want[i] = fmt.Sprintf("e%d", i+1)
 			}
 			assert.Equal(t, want, stagedIDs(stage))
-			assert.Empty(t, pub.Published(), "a keyed record never goes to the ingest queue")
+			assert.Equal(t, tt.k, stage.Calls(), "the refused publish is the last one tried")
+			assert.Zero(t, pub.Calls(), "a keyed record never goes to the ingest queue")
 		})
 	}
 }
