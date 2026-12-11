@@ -187,9 +187,10 @@ func New(ctx context.Context, opts Options) (app *App, err error) {
 	}
 	slog.Info("process roles", "roles", a.cfg.Roles)
 	// What each role wires; config.Validate refused a set these cannot serve.
-	// The API's discovery, dedupe, auth verifiers, hub bridge and keepalive
-	// wheels are per process: every API process runs its own.
-	apiRole, ingestRole := a.cfg.Has(config.RoleAPI), a.cfg.Has(config.RoleIngest)
+	// The API's discovery, auth verifiers, hub bridge and keepalive wheels
+	// are per process: every API process runs its own. The dedupe stores are
+	// the dedupe role's.
+	apiRole, ingestRole, dedupeRole := a.cfg.Has(config.RoleAPI), a.cfg.Has(config.RoleIngest), a.cfg.Has(config.RoleDedupe)
 	if apiRole || ingestRole {
 		if err := a.wireClickHouse(); err != nil {
 			return nil, err
@@ -197,6 +198,8 @@ func New(ctx context.Context, opts Options) (app *App, err error) {
 	}
 	if apiRole {
 		a.wireDiscovery(ctx)
+	}
+	if dedupeRole {
 		if err := a.wireDedupe(ctx); err != nil {
 			return nil, err
 		}
@@ -219,6 +222,9 @@ func New(ctx context.Context, opts Options) (app *App, err error) {
 		if err := a.wireIngestWorker(); err != nil {
 			return nil, err
 		}
+	}
+	if dedupeRole {
+		a.wireDedupeWorker()
 	}
 	if apiRole {
 		authMW := a.wireAuth()

@@ -38,6 +38,9 @@ type MQNATSConfig struct {
 	Shards int `yaml:"shards" env:"WH_MQ_NATS_SHARDS"`
 	// IngestConsumer names the shard durables: <ingest_consumer>-<shard>.
 	IngestConsumer string `yaml:"ingest_consumer" env:"WH_MQ_NATS_INGEST_CONSUMER"`
+	// DedupeConsumer names the dedupe shards' durables on the dedupe stream:
+	// <dedupe_consumer>-<shard>, one for each of dedupe.shards.
+	DedupeConsumer string `yaml:"dedupe_consumer" env:"WH_MQ_NATS_DEDUPE_CONSUMER"`
 	// HistoryStream is looked up by name; empty is <SUBJECT_PREFIX>_HISTORY,
 	// the name the generated manifests give it.
 	HistoryStream  string        `yaml:"history_stream" env:"WH_MQ_NATS_HISTORY_STREAM"`
@@ -59,7 +62,7 @@ type MQNATSTLS struct {
 // (TestLoad_MQNATSDefaults pins what Load returns to it).
 func defaultMQNATS() MQNATSConfig {
 	return MQNATSConfig{
-		SubjectPrefix: "wh", Partitions: 1, Shards: 32, IngestConsumer: "wh-ingest",
+		SubjectPrefix: "wh", Partitions: 1, Shards: 32, IngestConsumer: "wh-ingest", DedupeConsumer: "wh-dedupe",
 		ConnectTimeout: 5 * time.Second, PublishTimeout: 5 * time.Second, TopologyWait: time.Minute,
 	}
 }
@@ -97,6 +100,12 @@ func (n MQNATSConfig) validate() error {
 	}
 	if n.IngestConsumer == "" {
 		return errors.New("mq.nats.ingest_consumer (WH_MQ_NATS_INGEST_CONSUMER) must not be empty")
+	}
+	if n.DedupeConsumer == "" {
+		return errors.New("mq.nats.dedupe_consumer (WH_MQ_NATS_DEDUPE_CONSUMER) must not be empty")
+	}
+	if n.DedupeConsumer == n.IngestConsumer {
+		return errors.New("mq.nats.dedupe_consumer (WH_MQ_NATS_DEDUPE_CONSUMER) must differ from mq.nats.ingest_consumer")
 	}
 	auth := 0
 	for _, set := range []string{n.CredsFile, n.NKeySeedFile, n.User} {
@@ -166,9 +175,13 @@ func (c *Config) validateNATSTopology() error {
 		return fmt.Errorf("coord.backend=nats with mq.backend=%s: the NATS leases ride mq.nats's connection — set mq.backend=nats, or coord.backend=local", c.MQ.Backend)
 	}
 	// Ingest processes on a shared queue share its shards through leases, so
-	// each needs the shared coordinator.
+	// each needs the shared coordinator; dedupe processes share the dedupe
+	// shards the same way.
 	if c.MQ.Backend == MQNATS && c.Coord.Backend == CoordLocal && c.Has(RoleIngest) {
 		return fmt.Errorf("coord.backend=local with mq.backend=nats in a process running ingest: ingest processes share the queue's shards through shared leases — set coord.backend=nats")
+	}
+	if c.MQ.Backend == MQNATS && c.Coord.Backend == CoordLocal && c.Has(RoleDedupe) {
+		return fmt.Errorf("coord.backend=local with mq.backend=nats in a process running dedupe: dedupe processes share the dedupe shards through shared leases — set coord.backend=nats")
 	}
 	return nil
 }

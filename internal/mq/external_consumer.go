@@ -61,9 +61,15 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 	if _, ok := e.durable(cfg.Durable); !ok {
 		return nil, fmt.Errorf("consumer %q: %w: the ingest durables are %s-<shard>", cfg.Durable, ErrConsumerNotFound, e.topo.IngestConsumer)
 	}
+	return e.createConsumer(ctx, cfg, e.IngestUnits)
+}
+
+// createConsumer is CreateConsumer over the units all lists, the ingest
+// queue's or the dedupe stage's.
+func (e *ExternalNATS) createConsumer(ctx context.Context, cfg ConsumerConfig, all func() (configured, extra []string)) (Consumer, error) {
 	names := cfg.Units
 	if names == nil {
-		configured, extra := e.IngestUnits()
+		configured, extra := all()
 		names = slices.Concat(configured, extra)
 	}
 	c := &externalConsumer{e: e, ctx: ctx, whole: cfg.Units == nil, maxHeld: cfg.MaxHeld, failed: make(chan error, 1), spread: rand.Float64}

@@ -414,12 +414,11 @@ func (e *EmbeddedNATS) note(id tenant.ID, q *tenantQueue) {
 // EmbeddedDuplicateWindow is how long an ingest queue remembers a
 // WithIdempotencyKey key. It must be at least lease + ceil(lease) + 1s
 // (2*lease + 1s for a whole-second lease), which config checks against
-// dedupe.lease at boot. A claim left to lapse after an uncertain publish is
-// republished once the lease ends, but the in-flight 503 tells a client to
-// retry only after the FULL lease, so an obedient client's retry can land up
-// to ~2*lease after the original Reserve; the +1s covers a backend (DynamoDB, for one) that rounds a
-// claim's expiry up by as much. Only a window at least that long guarantees
-// this queue still drops the retry's second copy.
+// dedupe.lease at boot. A record whose claim was left to lapse after a
+// publish of unknown outcome is published again once the lease ends; the +1s
+// covers a backend (DynamoDB, for one) that rounds a claim's expiry up by as
+// much, and the rest is room for the dedupe worker's poll. Only a window at
+// least that long guarantees this queue still drops the second copy.
 const EmbeddedDuplicateWindow = 2 * time.Minute
 
 // ingestStreamConfig is tenant id's ingest stream. WorkQueuePolicy: a row
@@ -427,13 +426,16 @@ const EmbeddedDuplicateWindow = 2 * time.Minute
 // around it, so one left unacked holds back only itself (#653). MaxBytes caps
 // the tenant's unwritten rows on the disk. DiscardNew rejects new messages
 // when full, propagating backpressure to the upstream API — for this tenant
-// alone. Every row it stores is republished to the tenant's live subject, and
-// a replay reads the ones still waiting by direct get, a work queue taking no
-// second consumer.
+// alone. Every row it stores under an ingest subject is republished to the
+// tenant's live subject, and a replay reads the ones still waiting by direct
+// get, a work queue taking no second consumer of the same subjects. It holds
+// the tenant's dedupe stage as well (Stage): the records waiting for the
+// dedupe worker, under dedupe subjects, which are not republished and which a
+// consumer of their own delivers.
 func ingestStreamConfig(id tenant.ID, maxBytes int64) jetstream.StreamConfig {
 	return jetstream.StreamConfig{
 		Name:        ingestStreamName(id),
-		Subjects:    []string{tenantSubjects(ingestPrefix, id)},
+		Subjects:    []string{tenantSubjects(ingestPrefix, id), tenantSubjects(dedupePrefix, id)},
 		Retention:   jetstream.WorkQueuePolicy,
 		MaxBytes:    maxBytes,
 		Discard:     jetstream.DiscardNew,
@@ -767,11 +769,17 @@ func (e *EmbeddedNATS) reopen(ctx context.Context, id tenant.ID) error {
 // reported as ErrQueueFull: either way the tenant's queue takes nothing now,
 // and a retry is the caller's answer.
 func (e *EmbeddedNATS) Publish(ctx context.Context, topic Topic, data []byte, opts ...PublishOpt) (err error) {
-	subj, err := subject(ingestPrefix, topic)
+	return e.publishTo(ctx, ingestPrefix, publishKindIngest, topic, data, opts)
+}
+
+// publishTo is Publish for the ingest queue or the dedupe stage, which one
+// stream holds: prefix says which.
+func (e *EmbeddedNATS) publishTo(ctx context.Context, prefix, kind string, topic Topic, data []byte, opts []PublishOpt) (err error) {
+	subj, err := subject(prefix, topic)
 	if err != nil {
 		return err
 	}
-	spanCtx, end := beginPublish(ctx, publishKindIngest)
+	spanCtx, end := beginPublish(ctx, kind)
 	attempts := 0
 	defer func() { end(attempts, err) }()
 	if _, ok := e.opened.Load(topic.Tenant); !ok {
@@ -863,11 +871,11 @@ func (e *EmbeddedNATS) publish(ctx context.Context, subj string, data []byte, op
 	return err
 }
 
-// wrapMsg adapts a message the ingest worker's durable delivered to the
-// mq-owned Message, accepted when its tenant's ingest stream stored it. ctx
-// becomes Message.Ctx as given.
-func wrapMsg(ctx context.Context, m jetstream.Msg) *Message {
-	msg := newMessage(ctx, topicKey(ingestPrefix, m.Subject()), m.Data(), time.Now(),
+// wrapMsg adapts a message a worker's durable delivered, from the subjects
+// under prefix, to the mq-owned Message, accepted when its tenant's ingest
+// stream stored it. ctx becomes Message.Ctx as given.
+func wrapMsg(ctx context.Context, prefix string, m jetstream.Msg) *Message {
+	msg := newMessage(ctx, topicKey(prefix, m.Subject()), m.Data(), time.Now(),
 		func(ctx context.Context) error {
 			return m.DoubleAck(ctx)
 		},
@@ -879,6 +887,7 @@ func wrapMsg(ctx context.Context, m jetstream.Msg) *Message {
 		},
 		WithNakDelay(m.NakWithDelay),
 	)
+	msg.Headers = Headers(m.Headers())
 	if meta, err := m.Metadata(); err == nil {
 		msg.accepted = meta.Timestamp
 	}
@@ -909,11 +918,17 @@ func (e *EmbeddedNATS) Subscribe(ctx context.Context, handler func(msg *Message)
 // stop delivery — Consumer.Consume's stop does. It has no units: a config
 // naming any is ErrUnitsUnsupported.
 func (e *EmbeddedNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (Consumer, error) {
+	return e.createConsumer(ctx, ingestPrefix, cfg)
+}
+
+// createConsumer is CreateConsumer over the ingest queue or the dedupe
+// stage: prefix says which of a tenant's subjects the durable is filtered to.
+func (e *EmbeddedNATS) createConsumer(ctx context.Context, prefix string, cfg ConsumerConfig) (Consumer, error) {
 	if cfg.Units != nil {
 		return nil, fmt.Errorf("create consumer: %w: the embedded queue is one per tenant", ErrUnitsUnsupported)
 	}
 	c := &workerConsumer{
-		fanIn: e.newFanIn(ctx, jetstream.ConsumerConfig{
+		fanIn: e.newFanIn(ctx, prefix, jetstream.ConsumerConfig{
 			Durable:       cfg.Durable,
 			AckPolicy:     jetstream.AckExplicitPolicy,
 			AckWait:       cfg.AckWait,
@@ -938,10 +953,11 @@ func (e *EmbeddedNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 
 // newFanIn is a fanIn over cfg, not yet holding any durable; the caller sets
 // its fail and registers it.
-func (e *EmbeddedNATS) newFanIn(ctx context.Context, cfg jetstream.ConsumerConfig) *fanIn {
+func (e *EmbeddedNATS) newFanIn(ctx context.Context, prefix string, cfg jetstream.ConsumerConfig) *fanIn {
 	return &fanIn{
 		e:       e,
 		ctx:     ctx,
+		prefix:  prefix,
 		cfg:     cfg,
 		handles: map[tenant.ID]jetstream.Consumer{},
 		running: map[tenant.ID]jetstream.ConsumeContext{},
@@ -977,7 +993,11 @@ func (e *EmbeddedNATS) unregister(f *fanIn) {
 type fanIn struct {
 	e   *EmbeddedNATS
 	ctx context.Context // each delivered Message.Ctx
-	cfg jetstream.ConsumerConfig
+	// prefix is the subjects the durable is filtered to on each tenant's
+	// stream: the ingest queue's or the dedupe stage's, each of which takes
+	// one consumer.
+	prefix string
+	cfg    jetstream.ConsumerConfig
 
 	// fail reports a tenant's delivery that ended on its own.
 	fail func(error)
@@ -999,9 +1019,11 @@ type fanIn struct {
 // on it when f is delivering. Under e.mu.
 func (f *fanIn) join(ctx context.Context, id tenant.ID) error {
 	stream := ingestStreamName(id)
-	c, err := f.e.js.Consumer(ctx, stream, f.cfg.Durable)
-	if err != nil || !sameConsumer(c.CachedInfo().Config, f.cfg) {
-		if c, err = f.e.js.CreateOrUpdateConsumer(ctx, stream, f.cfg); err != nil {
+	cfg := f.cfg
+	cfg.FilterSubject = tenantSubjects(f.prefix, id)
+	c, err := f.e.js.Consumer(ctx, stream, cfg.Durable)
+	if err != nil || !sameConsumer(c.CachedInfo().Config, cfg) {
+		if c, err = f.e.js.CreateOrUpdateConsumer(ctx, stream, cfg); err != nil {
 			return err
 		}
 	}
@@ -1153,7 +1175,7 @@ type workerConsumer struct {
 
 func (c *workerConsumer) Consume(handler func(msg *Message), prefetch int) (func(), <-chan error, error) {
 	stop, err := c.start(func(m jetstream.Msg) {
-		handler(wrapMsg(observability.ExtractHeaders(c.ctx, m.Headers()), m))
+		handler(wrapMsg(observability.ExtractHeaders(c.ctx, m.Headers()), c.prefix, m))
 	}, prefetch)
 	if err != nil {
 		return nil, nil, fmt.Errorf("consume: %w", err)
@@ -1254,4 +1276,22 @@ func (e *EmbeddedNATS) Close() error {
 	// disk (#665).
 	e.server.WaitForShutdown()
 	return nil
+}
+
+// Dedupe implements Broker: the dedupe stage, which each tenant's ingest
+// stream holds beside its ingest queue, under the tenant's dedupe subjects.
+// One shard per tenant, whatever dedupe.shards says: a tenant's records are
+// delivered in the order the stream stored them, and different tenants'
+// concurrently. The stage shares the tenant's byte budget with its ingest
+// queue, and is opened with it (SetMaxBytes).
+func (e *EmbeddedNATS) Dedupe() Stage { return embeddedDedupe{e} }
+
+type embeddedDedupe struct{ e *EmbeddedNATS }
+
+func (d embeddedDedupe) Publish(ctx context.Context, topic Topic, data []byte, opts ...PublishOpt) error {
+	return d.e.publishTo(ctx, dedupePrefix, publishKindDedupe, topic, data, opts)
+}
+
+func (d embeddedDedupe) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (Consumer, error) {
+	return d.e.createConsumer(ctx, dedupePrefix, cfg)
 }

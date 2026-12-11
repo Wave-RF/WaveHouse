@@ -32,11 +32,16 @@ func TestNew_RolesChooseTheComponents(t *testing.T) {
 	}{
 		{"every role", config.AllRoles(), []string{
 			"clickhouse", "schema discovery", "dedupe", "mq", "cache", "coord",
-			"hub bridge", "keepalive", "ingest worker",
+			"hub bridge", "keepalive", "ingest worker", "dedupe worker",
 			"auth", "sighup", "settings watcher", "http server",
 		}},
+		{"dedupe", []config.Role{config.RoleDedupe}, []string{
+			"dedupe", "mq", "coord",
+			"dedupe worker",
+			"sighup", "settings watcher", "http server",
+		}},
 		{"api", []config.Role{config.RoleAPI}, []string{
-			"clickhouse", "schema discovery", "dedupe", "mq", "cache", "coord",
+			"clickhouse", "schema discovery", "mq", "cache", "coord",
 			"hub bridge", "keepalive",
 			"auth", "sighup", "settings watcher", "http server",
 		}},

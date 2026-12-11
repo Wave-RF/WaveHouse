@@ -1,0 +1,96 @@
+package mq
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The embedded dedupe stage is apart from the ingest queue it shares a
+// stream with: a record published to it reaches the stage's consumer with
+// its headers, and neither the ingest worker's consumer nor the live feed;
+// a row published to the ingest queue reaches those two and not the stage's
+// consumer.
+func TestEmbeddedNATS_DedupeStage(t *testing.T) {
+	t.Parallel()
+	e := newTestEmbedded(t, "acme")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	topic := Topic{Tenant: "acme", Table: "events", Scope: "s1"}
+
+	live := make(chan string, 4)
+	require.NoError(t, e.Subscribe(ctx, func(msg *Message) { live <- string(msg.Data) }, func() {}))
+
+	ingested, staged := make(chan *Message, 4), make(chan *Message, 4)
+	consume := func(cm ConsumerManager, durable string, out chan *Message) {
+		c, err := cm.CreateConsumer(ctx, ConsumerConfig{Durable: durable, AckWait: time.Minute, MaxAckPending: 100})
+		require.NoError(t, err)
+		stop, _, err := c.Consume(func(msg *Message) {
+			assert.NoError(t, msg.Ack())
+			out <- msg
+		}, 16)
+		require.NoError(t, err)
+		t.Cleanup(stop)
+	}
+	consume(e, "worker", ingested)
+	consume(e.Dedupe(), "dedupe", staged)
+
+	require.NoError(t, e.Dedupe().Publish(ctx, topic, []byte("staged"), WithHeader("Wh-Dedupe-Id", "42")))
+	require.NoError(t, e.Publish(ctx, topic, []byte("queued")))
+
+	got := <-staged
+	assert.Equal(t, "staged", string(got.Data))
+	assert.Equal(t, topic, got.Topic(), "the topic it was published on, the stage's subject prefix stripped")
+	assert.Equal(t, "42", got.Headers.Get("Wh-Dedupe-Id"))
+	assert.Equal(t, "queued", string((<-ingested).Data))
+	assert.Equal(t, "queued", <-live)
+
+	select {
+	case msg := <-staged:
+		t.Fatalf("the stage's consumer was handed an ingest row: %s", msg.Data)
+	case msg := <-ingested:
+		t.Fatalf("the ingest worker's consumer was handed a staged record: %s", msg.Data)
+	case data := <-live:
+		t.Fatalf("the live feed carried a staged record: %s", data)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	_, err := e.Dedupe().CreateConsumer(ctx, ConsumerConfig{Durable: "units", Units: []string{"x"}})
+	require.ErrorIs(t, err, ErrUnitsUnsupported)
+	assert.ErrorContains(t, e.Dedupe().Publish(ctx, Topic{Table: "events"}, []byte("x")), "tenant")
+}
+
+// The stage is one of the tenant's queue: a tenant with none open is
+// refused there as on the ingest queue.
+func TestEmbeddedNATS_DedupeStage_NoQueue(t *testing.T) {
+	t.Parallel()
+	e := openEmbedded(t, t.TempDir())
+	err := e.Dedupe().Publish(t.Context(), Topic{Tenant: "acme", Table: "events"}, []byte("x"))
+	require.ErrorIs(t, err, ErrQueueFull)
+}
+
+func TestNATSDedupeSubject(t *testing.T) {
+	t.Parallel()
+	topic := Topic{Tenant: "acme", Table: "clicks", Scope: "s"}
+	subj, err := natsDedupeSubject("wh", 32, topic)
+	require.NoError(t, err)
+	assert.Equal(t, "wh.dedupe.19.acme.clicks.s", subj, "the shard is dedupe.ShardOf's")
+	one, err := natsDedupeSubject("wh", 1, topic)
+	require.NoError(t, err)
+	assert.Equal(t, "wh.dedupe.0.acme.clicks.s", one)
+	assert.Equal(t, "wh.dedupe.19.>", natsDedupeShardFilter("wh", 19))
+	assert.Equal(t, "wh.dedupe.>", natsDedupeSubjects("wh"))
+
+	key, ok := natsTopicKey("wh", subj)
+	require.True(t, ok)
+	assert.Equal(t, topic, parseTopicKey(key))
+	for _, not := range []string{"wh.dedupe.x.acme.clicks", "wh.dedupe.19", "wh.dedupe.19."} {
+		_, ok := natsTopicKey("wh", not)
+		assert.False(t, ok, not)
+	}
+	_, err = natsDedupeSubject("wh", 4, Topic{Table: "clicks"})
+	require.Error(t, err, "no tenant")
+}

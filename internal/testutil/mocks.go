@@ -3,7 +3,6 @@ package testutil
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"sync"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/Wave-RF/WaveHouse/internal/cache"
-	"github.com/Wave-RF/WaveHouse/internal/dedupe"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
@@ -146,136 +144,6 @@ func (m *MockSubscriber) Subscribe(_ context.Context, handler func(msg *mq.Messa
 func (m *MockSubscriber) Close() error { return nil }
 
 // ── Mock Deduplicator ────────────────────────────────────────────
-
-// MockDeduplicator implements dedupe.Deduplicator in memory, with per-phase
-// error injection and a record of what was committed and released.
-type MockDeduplicator struct {
-	mu        sync.Mutex
-	committed map[dedupe.Key]bool
-	retention map[dedupe.Key]time.Duration // each commit's retention
-	pending   map[dedupe.Key]string
-	tokens    int
-	// Err, if set, fails Reserve — after ErrAfter calls have succeeded;
-	// CommitErr and ReleaseErr fail their phase.
-	Err        error
-	ErrAfter   int
-	CommitErr  error
-	ReleaseErr error
-	// BeforeErr, if set, runs as Err applies, before Reserve returns it,
-	// under the mock's lock: it must not call back into the mock.
-	BeforeErr func()
-	// OnCommit, if set, runs as each Commit starts, under the same lock: it
-	// must not call back into the mock either.
-	OnCommit func()
-	Released []dedupe.Claim // every claim Release was given
-	// Calls to each phase, for tests that count round trips.
-	Reserves, Commits int
-}
-
-var _ dedupe.Deduplicator = (*MockDeduplicator)(nil)
-
-func NewMockDeduplicator() *MockDeduplicator {
-	return &MockDeduplicator{committed: map[dedupe.Key]bool{}, retention: map[dedupe.Key]time.Duration{}, pending: map[dedupe.Key]string{}}
-}
-
-// Reserve answers Duplicate for a key repeated in one call, as Managed does.
-func (m *MockDeduplicator) Reserve(_ context.Context, keys []dedupe.Key, _ time.Duration) ([]dedupe.Claim, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.Reserves++
-	if m.Err != nil && m.Reserves > m.ErrAfter {
-		if m.BeforeErr != nil {
-			m.BeforeErr()
-		}
-		return nil, m.Err
-	}
-	claims := make([]dedupe.Claim, 0, len(keys))
-	seen := make(map[dedupe.Key]bool, len(keys))
-	for _, k := range keys {
-		repeat := seen[k]
-		seen[k] = true
-		switch {
-		case repeat, m.committed[k]:
-			claims = append(claims, dedupe.Claim{Key: k, Status: dedupe.Duplicate})
-		case m.pending[k] != "":
-			claims = append(claims, dedupe.Claim{Key: k, Status: dedupe.InFlight})
-		default:
-			m.tokens++
-			tok := fmt.Sprint(m.tokens)
-			m.pending[k] = tok
-			claims = append(claims, dedupe.Claim{Key: k, Status: dedupe.Claimed, Token: tok})
-		}
-	}
-	return claims, nil
-}
-
-func (m *MockDeduplicator) Commit(_ context.Context, claims []dedupe.Claim, retention time.Duration) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.Commits++
-	if m.OnCommit != nil {
-		m.OnCommit()
-	}
-	if m.CommitErr != nil {
-		return m.CommitErr
-	}
-	for _, c := range claims {
-		if c.Status == dedupe.Claimed {
-			m.committed[c.Key] = true
-			m.retention[c.Key] = retention
-			delete(m.pending, c.Key)
-		}
-	}
-	return nil
-}
-
-func (m *MockDeduplicator) Release(_ context.Context, claims []dedupe.Claim) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.Released = append(m.Released, claims...)
-	if m.ReleaseErr != nil {
-		return m.ReleaseErr
-	}
-	for _, c := range claims {
-		if c.Status == dedupe.Claimed && m.pending[c.Key] == c.Token {
-			delete(m.pending, c.Key)
-		}
-	}
-	return nil
-}
-
-// Hold claims k as another in-flight request would, so Reserve answers
-// InFlight for it.
-func (m *MockDeduplicator) Hold(k dedupe.Key) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.pending[k] = "held"
-}
-
-// Committed reports whether k was committed.
-func (m *MockDeduplicator) Committed(k dedupe.Key) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.committed[k]
-}
-
-// Retention is the retention k was last committed with.
-func (m *MockDeduplicator) Retention(k dedupe.Key) time.Duration {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.retention[k]
-}
-
-// Pending reports whether k is claimed and neither committed nor released.
-func (m *MockDeduplicator) Pending(k dedupe.Key) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.pending[k] != ""
-}
-
-func (m *MockDeduplicator) Close() error { return nil }
-
-// ── Mock Cache ───────────────────────────────────────────────────
 
 // MockCache implements cache.Cache and records invalidated namespaces for testing.
 type MockCache struct {

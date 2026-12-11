@@ -61,11 +61,11 @@ func bootNATSProcess(t *testing.T, natsURL, root string, roles ...config.Role) *
 		Auth:    config.Auth{OperatorKey: natsOperatorKey},
 		MQ: config.MQ{Backend: config.MQNATS, AckWait: mq.DefaultAckWait, MaxAckPending: mq.DefaultMaxAckPending, Prefetch: mq.DefaultPrefetch, NATS: config.MQNATSConfig{
 			URLs: []string{natsURL}, User: natstest.WaveHouseUser, PasswordFile: pw,
-			SubjectPrefix: "wh", Partitions: 4, Shards: 8, IngestConsumer: "wh-ingest",
+			SubjectPrefix: "wh", Partitions: 4, Shards: 8, IngestConsumer: "wh-ingest", DedupeConsumer: "wh-dedupe",
 			ConnectTimeout: 5 * time.Second, PublishTimeout: 5 * time.Second, TopologyWait: 30 * time.Second,
 		}},
 		Cache:      config.Cache{Backend: config.CacheLocal, L1MaxCost: 1 << 20},
-		Dedupe:     config.Dedupe{Backend: config.DedupePebble, Lease: 30 * time.Second, ReserveConcurrency: 64},
+		Dedupe:     config.Dedupe{Backend: config.DedupePebble, Lease: 30 * time.Second, ReserveConcurrency: 64, Shards: 1},
 		Coord:      config.Coord{Backend: config.CoordNATS},
 		Roles:      roles,
 		InstanceID: fmt.Sprintf("proc-%d", natsProcesses.Add(1)),
@@ -316,14 +316,15 @@ func TestNATSBackend_EndToEnd(t *testing.T) {
 	assert.Zero(t, total, "another tenant's parked rows are not counted for acme")
 	assert.Empty(t, tables)
 
-	// The operator deleting the durable ends every worker, and with it every
+	// The operator deleting the durables ends every worker, the ingest
+	// workers and the dedupe workers, and with the first to end, its
 	// process: nothing can write what the API would go on accepting.
 	require.NoError(t, op.DeleteIngestDurables(ctx))
 	for name, p := range map[string]*natsProcess{"A": a, "B": b} {
 		select {
 		case err := <-p.runDone:
 			require.ErrorIs(t, err, mq.ErrDeliveryEnded, "process %s", name)
-			assert.True(t, strings.HasPrefix(err.Error(), "ingest worker: "), "process %s: %v", name, err)
+			assert.True(t, strings.HasPrefix(err.Error(), "ingest worker: ") || strings.HasPrefix(err.Error(), "dedupe worker: "), "process %s: %v", name, err)
 		case <-time.After(30 * time.Second):
 			t.Fatalf("process %s kept running without its durable", name)
 		}

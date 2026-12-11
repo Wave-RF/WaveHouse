@@ -18,7 +18,7 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/mq/natstest"
 )
 
-// The shipped manifests reserve at most three quarters of the file store the
+// The shipped manifests reserve at most four fifths of the file store the
 // NATS chart gives each server from the shipped values, the rest being
 // headroom for what else the store holds.
 func TestShippedManifests_FitTheShippedFileStore(t *testing.T) {
@@ -31,7 +31,7 @@ func TestShippedManifests_FitTheShippedFileStore(t *testing.T) {
 		reserved += s.MaxBytes
 	}
 	store := shippedFileStore(t)
-	assert.LessOrEqual(t, reserved, store/4*3, "the shipped streams reserve %s of a %s file store", FormatStoreSize(reserved), FormatStoreSize(store))
+	assert.LessOrEqual(t, reserved, store/5*4, "the shipped streams reserve %s of a %s file store", FormatStoreSize(reserved), FormatStoreSize(store))
 }
 
 // Streams that together reserve more than the file store are refused, as
@@ -42,9 +42,9 @@ func TestWriteNATSManifests_RefusesStreamsOverTheFileStore(t *testing.T) {
 	var b bytes.Buffer
 	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 5}}))
 	err := WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 6}})
-	require.ErrorContains(t, err, "reserve 105Gi (6 partitions of 15Gi, history 10Gi, dlq 5Gi), more than the 100Gi file store")
+	require.ErrorContains(t, err, "reserve 110Gi (6 partitions of 15Gi, dedupe 5Gi, history 10Gi, dlq 5Gi), more than the 100Gi file store")
 	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 6}, PartitionMaxBytes: 10 << 30}))
-	err = WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1}, PartitionMaxBytes: 86 << 30})
+	err = WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1}, PartitionMaxBytes: 81 << 30})
 	require.ErrorContains(t, err, "more than the 100Gi file store")
 
 	one, two := NATSManifestOptions{Topology: NATSTopology{Partitions: 1}}.withDefaults(), NATSManifestOptions{Topology: NATSTopology{Partitions: 2}}.withDefaults()
@@ -71,8 +71,8 @@ func TestWriteNATSManifests_ConsumerSettings(t *testing.T) {
 	t.Parallel()
 	var b bytes.Buffer
 	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1, Shards: 2, AckWait: 90 * time.Second}}))
-	assert.Equal(t, 2, strings.Count(b.String(), "ackWait: 1m30s\n"))
-	assert.Equal(t, 2, strings.Count(b.String(), "maxAckPending: -1\n"), "a shard durable has no cap on unacked rows, whatever the worker's own budget")
+	assert.Equal(t, 3, strings.Count(b.String(), "ackWait: 1m30s\n"), "the two shard durables and the dedupe shard's")
+	assert.Equal(t, 3, strings.Count(b.String(), "maxAckPending: -1\n"), "a shard durable has no cap on unacked rows, whatever the worker's own budget")
 	assert.Contains(t, b.String(), "--ack-wait 1m30s\n")
 	b.Reset()
 	require.NoError(t, WriteNATSManifests(&b, NATSManifestOptions{Topology: NATSTopology{Partitions: 1, Shards: 1}}))

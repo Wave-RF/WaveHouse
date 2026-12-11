@@ -11,13 +11,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
 
 	"github.com/Wave-RF/WaveHouse/internal/auth"
-	"github.com/Wave-RF/WaveHouse/internal/dedupe"
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/ingest"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
@@ -195,51 +193,104 @@ func TestIngest_SchemaValidation_UnknownField(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "error")
 }
 
+// A record with a dedupe id is accepted onto the dedupe stage, carrying its id
+// and retention in headers, and is not published to the ingest queue: the
+// dedupe worker passes it on (#968).
 func TestIngest_Dedup_FirstTime(t *testing.T) {
 	t.Parallel()
 	pub := &testutil.MockPublisher{}
-	dedup := testutil.NewMockDeduplicator()
+	stage := &testutil.MockPublisher{}
 	h := NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
-	h.Dedup = staticDedup(dedup)
+	h.Dedupe = stage
 	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-		return settings.Dedupe{Enabled: true, IDField: "event_id"}
+		return settings.Dedupe{Enabled: true, IDField: "event_id", Retention: 48 * time.Hour}
 	}
 
 	req := ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "evt-1"})
 	w := httptest.NewRecorder()
 	h.Handle(w, withTenant(req))
 
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.NotNil(t, pub.LastMessage(), "should have published")
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.JSONEq(t, `{"ok":true}`, w.Body.String())
+	staged := stage.Published()
+	require.Len(t, staged, 1)
+	assert.Equal(t, mq.Topic{Tenant: testStore.Tenant(), Table: "clicks"}, staged[0].Topic)
+	assert.Equal(t, mq.Headers{
+		ingest.DedupeIDHeader:        {"evt-1"},
+		ingest.DedupeRetentionHeader: {"48h0m0s"},
+	}, staged[0].Headers)
+	assert.Equal(t, "/home", publishedRow(t, staged[0].Data)["page"])
+	assert.Empty(t, pub.Published(), "the ingest queue gets it from the dedupe worker, not the request")
 }
 
-func TestIngest_Dedup_Duplicate(t *testing.T) {
+// The handler does not dedupe: an id sent twice in one batch is accepted
+// twice and is on the stage twice, for the dedupe worker to drop the repeat.
+func TestIngest_Dedup_RepeatedIDIsAcceptedTwice(t *testing.T) {
 	t.Parallel()
 	pub := &testutil.MockPublisher{}
-	dedup := testutil.NewMockDeduplicator()
-	h := NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
-	h.Dedup = staticDedup(dedup)
-	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-		return settings.Dedupe{Enabled: true, IDField: "event_id"}
-	}
+	stage := &testutil.MockPublisher{}
+	h := dedupHandler(t, pub, stage, false)
 
-	// First call.
-	req := ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "dup-1"})
 	w := httptest.NewRecorder()
-	h.Handle(w, withTenant(req))
-	assert.Equal(t, http.StatusOK, w.Code)
+	h.Handle(w, withTenant(ndjsonRequest(t, "clicks",
+		jsonLine(t, map[string]any{"page": "/a", "event_id": "dup-1"}),
+		jsonLine(t, map[string]any{"page": "/b", "event_id": "dup-1"}),
+	)))
 
-	// Second call — duplicate.
-	req = ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "dup-1"})
-	w = httptest.NewRecorder()
-	h.Handle(w, withTenant(req))
+	require.Equal(t, http.StatusOK, w.Code)
+	resp := decodeBatchResult(t, w)
+	assert.Equal(t, 2, resp.Total)
+	assert.Equal(t, 2, resp.Succeeded)
+	assert.Equal(t, 0, resp.Failed)
+	assert.True(t, resultAt(t, resp, 1).Ok)
+	assert.True(t, resultAt(t, resp, 2).Ok)
+	assert.NotContains(t, w.Body.String(), "duplicate")
+	assert.Equal(t, []string{"dup-1", "dup-1"}, stagedIDs(stage))
+	assert.Equal(t, []string{"/a", "/b"}, publishedPages(t, stage))
+	assert.Empty(t, pub.Published())
+}
 
-	assert.Equal(t, http.StatusOK, w.Code)
-	var resp map[string]bool
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	assert.True(t, resp["duplicate"])
-	// Publisher should only have 1 message (first call).
-	assert.Len(t, pub.Messages, 1)
+// A keyed record goes to the dedupe stage only, and a failed stage publish
+// aborts the request by its error class as a failed ingest publish does: a
+// full queue is 503 with Retry-After 30, an unreachable broker 503 with
+// Retry-After 5, and anything else 500.
+func TestIngest_Dedup_StagePublishFailure(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		err        error
+		status     int
+		retryAfter string
+		message    string
+	}{
+		{"queue full", fmt.Errorf("%w: maximum bytes exceeded", mq.ErrQueueFull), http.StatusServiceUnavailable, "30", "service unavailable"},
+		{"broker unavailable", fmt.Errorf("%w: nats: timeout", mq.ErrUnavailable), http.StatusServiceUnavailable, "5", "service unavailable"},
+		{"another error", errors.New("nats: bad subject"), http.StatusInternalServerError, "", "publish failed"},
+	}
+	requests := map[string]func(*testing.T) *http.Request{
+		"single": func(t *testing.T) *http.Request {
+			return ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "e1"})
+		},
+		"batch": func(t *testing.T) *http.Request { return ndjsonRequest(t, "clicks", eventLines(t, 2)...) },
+	}
+	for _, tt := range tests {
+		for shape, req := range requests {
+			t.Run(tt.name+"/"+shape, func(t *testing.T) {
+				t.Parallel()
+				pub := &testutil.MockPublisher{}
+				stage := &testutil.MockPublisher{Err: tt.err}
+				h := dedupHandler(t, pub, stage, false)
+
+				w := httptest.NewRecorder()
+				h.Handle(w, withTenant(req(t)))
+
+				assert.Equal(t, tt.status, w.Code)
+				assert.Equal(t, tt.retryAfter, w.Header().Get("Retry-After"))
+				assert.Equal(t, tt.message, jsonErrorMessage(t, w))
+				assert.Empty(t, pub.Published(), "a record the stage refused is not sent to the ingest queue instead")
+			})
+		}
+	}
 }
 
 func TestIngest_PublishError_503(t *testing.T) {
@@ -705,95 +756,91 @@ func TestIngest_Policy_CheckIn_AbsentClaim_FailsClosed(t *testing.T) {
 	testutil.AssertJSONErrorResponse(t, w)
 }
 
-// Two tenants, one event id: each tenant's store is its own (#583 story 7)
-// though every tenant's seen ids share one Pebble instance (story 3), so the
-// id is first seen under both and a duplicate only within the tenant that
-// sent it before — through a handler holding nothing but the request's
-// store, the way internal/app wires it.
+// The dedupe settings are the request tenant's (#583 story 7), read through
+// a handler holding nothing but the request's store, the way internal/app
+// wires it: a tenant with dedupe on has its record on the stage under its own
+// topic, and one with dedupe off has the same record on the ingest queue.
 func TestIngest_DedupIsTheTenants(t *testing.T) {
 	t.Parallel()
-	tenants := nestedTenants(t, map[string]string{"acme": fullConfig(100), "globex": fullConfig(100)})
-	stores := dedupe.NewStores(dedupe.NewEmbedded(t.TempDir()).Tenant)
-	t.Cleanup(func() { _ = stores.Close() })
-	for id := range tenants.All() {
-		require.NoError(t, stores.For(id).Apply(true))
-	}
+	tenants := nestedTenants(t, map[string]string{"acme": dedupeConfig("720h", "{}"), "globex": fullConfig(100)})
 	pub := &testutil.MockPublisher{}
+	stage := &testutil.MockPublisher{}
 	h := NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
-	h.Dedup = func(s *settings.Store) dedupe.Deduplicator { return stores.For(s.Tenant()) }
-	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-		return settings.Dedupe{Enabled: true, IDField: "event_id"}
-	}
+	h.Dedupe = stage
+	h.DedupeSettings = (*settings.Store).DedupeFor
 
-	ingest := func(id tenant.ID) string {
+	for _, id := range []tenant.ID{"acme", "globex"} {
 		store, ok := tenants.For(id)
 		require.True(t, ok)
 		req := ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "e1"})
 		w := httptest.NewRecorder()
 		h.Handle(w, req.WithContext(WithStore(req.Context(), store)))
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		return w.Body.String()
+		assert.Contains(t, w.Body.String(), `"ok":true`)
 	}
-	assert.Contains(t, ingest("acme"), `"ok":true`)
-	assert.Contains(t, ingest("globex"), `"ok":true`, "the same id is first seen under the other tenant")
-	assert.Contains(t, ingest("acme"), `"duplicate":true`)
-	assert.Contains(t, ingest("globex"), `"duplicate":true`)
+
+	staged := stage.Published()
+	require.Len(t, staged, 1)
+	assert.Equal(t, mq.Topic{Tenant: "acme", Table: "clicks"}, staged[0].Topic)
+	assert.Equal(t, "e1", staged[0].Headers.Get(ingest.DedupeIDHeader))
+	assert.Equal(t, "720h0m0s", staged[0].Headers.Get(ingest.DedupeRetentionHeader))
+	queued := pub.Published()
+	require.Len(t, queued, 1)
+	assert.Equal(t, mq.Topic{Tenant: "globex", Table: "clicks"}, queued[0].Topic)
+	assert.Empty(t, queued[0].Headers)
 }
 
 func TestIngest_Dedup_MissingIDField(t *testing.T) {
 	t.Parallel()
 	pub := &testutil.MockPublisher{}
-	dedup := testutil.NewMockDeduplicator()
-	h := NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
-	h.Dedup = staticDedup(dedup)
-	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-		return settings.Dedupe{Enabled: true, IDField: "event_id"}
-	}
+	stage := &testutil.MockPublisher{}
+	h := dedupHandler(t, pub, stage, false)
 
-	// Payload omits event_id and require_id is off: the row skips
-	// dedup and is still published — the warn+counter path, not a rejection (#219).
+	// Payload omits event_id and require_id is off: the row skips the dedupe
+	// stage and goes straight to the ingest queue, with no dedupe headers —
+	// the warn+counter path, not a rejection (#219).
 	req := ingestRequest(t, "clicks", map[string]any{"page": "/home"})
 	w := httptest.NewRecorder()
 	h.Handle(w, withTenant(req))
 
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.NotNil(t, pub.LastMessage(), "should have published even without dedup ID")
+	queued := pub.Published()
+	require.Len(t, queued, 1, "should have published even without dedup ID")
+	assert.Empty(t, queued[0].Headers)
+	assert.Empty(t, stage.Published())
 }
 
 // TestIngest_Dedup_RequireID_Rejects covers strict mode: a single insert lacking
-// the id is a 400 that publishes nothing, while one carrying the id still passes.
+// the id is a 400 that publishes nothing, to the stage or the ingest queue,
+// while one carrying the id still passes, onto the stage.
 func TestIngest_Dedup_RequireID_Rejects(t *testing.T) {
 	t.Parallel()
 	pub := &testutil.MockPublisher{}
-	h := NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
-	h.Dedup = staticDedup(testutil.NewMockDeduplicator())
-	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-		return settings.Dedupe{Enabled: true, IDField: "event_id", RequireID: true}
-	}
+	stage := &testutil.MockPublisher{}
+	h := dedupHandler(t, pub, stage, true)
 
 	w := httptest.NewRecorder()
 	h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"page": "/home"})))
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Contains(t, w.Body.String(), "missing dedupe id field")
 	testutil.AssertJSONErrorResponse(t, w)
-	assert.Nil(t, pub.LastMessage(), "must not publish a row missing the dedupe id under require_id")
+	assert.Empty(t, pub.Published(), "must not publish a row missing the dedupe id under require_id")
+	assert.Empty(t, stage.Published())
 
 	w = httptest.NewRecorder()
 	h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "ok-1"})))
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.NotNil(t, pub.LastMessage(), "a record carrying the id is still accepted")
+	assert.Equal(t, []string{"ok-1"}, stagedIDs(stage), "a record carrying the id is still accepted")
+	assert.Empty(t, pub.Published())
 }
 
 // TestIngest_NDJSON_RequireID_Rejects confirms strict mode is per-record: the
-// missing-id line fails while the rest of the batch is published.
+// missing-id line fails while the rest of the batch is published to the stage.
 func TestIngest_NDJSON_RequireID_Rejects(t *testing.T) {
 	t.Parallel()
 	pub := &testutil.MockPublisher{}
-	h := NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
-	h.Dedup = staticDedup(testutil.NewMockDeduplicator())
-	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-		return settings.Dedupe{Enabled: true, IDField: "event_id", RequireID: true}
-	}
+	stage := &testutil.MockPublisher{}
+	h := dedupHandler(t, pub, stage, true)
 
 	req := ndjsonRequest(t, "clicks",
 		jsonLine(t, map[string]any{"page": "/a", "event_id": "e1"}),
@@ -808,11 +855,11 @@ func TestIngest_NDJSON_RequireID_Rejects(t *testing.T) {
 	assert.Equal(t, 3, resp.Total)
 	assert.Equal(t, 2, resp.Succeeded)
 	assert.Equal(t, 1, resp.Failed)
-	assert.Equal(t, 0, resp.Duplicates)
 	assert.True(t, resultAt(t, resp, 1).Ok)
 	assert.Contains(t, resultAt(t, resp, 2).Error, "missing dedupe id field")
 	assert.True(t, resultAt(t, resp, 3).Ok)
-	assert.Len(t, pub.Messages, 2)
+	assert.Equal(t, []string{"e1", "e2"}, stagedIDs(stage))
+	assert.Empty(t, pub.Published())
 }
 
 func TestIngest_Policy_DenyColumns(t *testing.T) {
@@ -920,7 +967,6 @@ func TestIngest_NDJSON_AllValid(t *testing.T) {
 	assert.Equal(t, 3, resp.Total)
 	assert.Equal(t, 3, resp.Succeeded)
 	assert.Equal(t, 0, resp.Failed)
-	assert.Equal(t, 0, resp.Duplicates)
 	require.Len(t, resp.Results, 3)
 	for i, rr := range resp.Results {
 		assert.Equal(t, i+1, rr.Index)
@@ -1035,20 +1081,19 @@ func TestIngest_NDJSON_EmptyBody(t *testing.T) {
 	}
 }
 
+// A batch with dedupe on puts every keyed record on the stage, in the order
+// sent, and reports each as accepted: nothing in the answer says which the
+// dedupe worker will find a duplicate.
 func TestIngest_NDJSON_Dedup(t *testing.T) {
 	t.Parallel()
 	pub := &testutil.MockPublisher{}
-	dedup := testutil.NewMockDeduplicator()
-	h := NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
-	h.Dedup = staticDedup(dedup)
-	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-		return settings.Dedupe{Enabled: true, IDField: "event_id"}
-	}
+	stage := &testutil.MockPublisher{}
+	h := dedupHandler(t, pub, stage, false)
 
 	req := ndjsonRequest(t, "clicks",
 		jsonLine(t, map[string]any{"page": "/a", "event_id": "e1"}),
-		jsonLine(t, map[string]any{"page": "/b", "event_id": "e1"}), // duplicate of e1
-		jsonLine(t, map[string]any{"page": "/c", "event_id": "e2"}),
+		jsonLine(t, map[string]any{"page": "/b", "event_id": "e2"}),
+		jsonLine(t, map[string]any{"page": "/c", "event_id": "e3"}),
 	)
 	w := httptest.NewRecorder()
 	h.Handle(w, withTenant(req))
@@ -1056,13 +1101,40 @@ func TestIngest_NDJSON_Dedup(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	resp := decodeBatchResult(t, w)
 	assert.Equal(t, 3, resp.Total)
-	assert.Equal(t, 2, resp.Succeeded)
-	assert.Equal(t, 1, resp.Duplicates)
+	assert.Equal(t, 3, resp.Succeeded)
 	assert.Equal(t, 0, resp.Failed)
-	assert.True(t, resultAt(t, resp, 1).Ok)
-	assert.True(t, resultAt(t, resp, 2).Duplicate)
-	assert.True(t, resultAt(t, resp, 3).Ok)
-	assert.Len(t, pub.Messages, 2)
+	assert.NotContains(t, w.Body.String(), "duplicate")
+	assert.Equal(t, []string{"e1", "e2", "e3"}, stagedIDs(stage))
+	assert.Equal(t, []string{"/a", "/b", "/c"}, publishedPages(t, stage))
+	assert.Empty(t, pub.Published())
+}
+
+// In one batch the keyed records go to the dedupe stage and the id-less ones
+// (require_id off) to the ingest queue, each in the order sent, and only the
+// staged ones carry dedupe headers.
+func TestIngest_NDJSON_Dedup_SplitsKeyedFromIDLess(t *testing.T) {
+	t.Parallel()
+	pub := &testutil.MockPublisher{}
+	stage := &testutil.MockPublisher{}
+	h := dedupHandler(t, pub, stage, false)
+
+	w := httptest.NewRecorder()
+	h.Handle(w, withTenant(ndjsonRequest(t, "clicks",
+		jsonLine(t, map[string]any{"page": "/a", "event_id": "e1"}),
+		jsonLine(t, map[string]any{"page": "/b"}),
+		jsonLine(t, map[string]any{"page": "/c", "event_id": "e2"}),
+		jsonLine(t, map[string]any{"page": "/d", "event_id": nil}),
+		jsonLine(t, map[string]any{"page": "/e", "event_id": "e3"}),
+	)))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, 5, decodeBatchResult(t, w).Succeeded)
+	assert.Equal(t, []string{"e1", "e2", "e3"}, stagedIDs(stage))
+	assert.Equal(t, []string{"/a", "/c", "/e"}, publishedPages(t, stage))
+	assert.Equal(t, []string{"/b", "/d"}, publishedPages(t, pub))
+	for _, msg := range pub.Published() {
+		assert.Empty(t, msg.Headers)
+	}
 }
 
 func TestIngest_NDJSON_Backpressure_503(t *testing.T) {
@@ -2328,26 +2400,25 @@ func TestIngest_Batch_MixedTimestampSpellings(t *testing.T) {
 }
 
 // TestIngest_Dedup_DisabledBySettings pins the hot-reloadable switch: with
-// dedupe.enabled false the deduplicator is never consulted (an Err that would
-// otherwise 500 is proof), the missing-id tripwire doesn't fire even in
-// strict mode, and the record publishes.
+// dedupe.enabled false the dedupe stage is never published to (an Err that
+// would otherwise 500 is proof), the missing-id tripwire doesn't fire even in
+// strict mode, and the record goes to the ingest queue.
 func TestIngest_Dedup_DisabledBySettings(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name string
 		body map[string]any
 	}{
-		{name: "with id: not consulted", body: map[string]any{"event_id": "e1", "page": "/home"}},
+		{name: "with id: not staged", body: map[string]any{"event_id": "e1", "page": "/home"}},
 		{name: "without id: strict mode does not reject", body: map[string]any{"page": "/home"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			pub := &testutil.MockPublisher{}
-			dedup := testutil.NewMockDeduplicator()
-			dedup.Err = errors.New("must not be called while disabled")
+			stage := &testutil.MockPublisher{Err: errors.New("must not be called while disabled")}
 			h := NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
-			h.Dedup = staticDedup(dedup)
+			h.Dedupe = stage
 			h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
 				return settings.Dedupe{IDField: "event_id", RequireID: true}
 			}
@@ -2355,29 +2426,11 @@ func TestIngest_Dedup_DisabledBySettings(t *testing.T) {
 			w := httptest.NewRecorder()
 			h.Handle(w, withTenant(ingestRequest(t, "clicks", tt.body)))
 			assert.Equal(t, http.StatusOK, w.Code)
-			assert.Len(t, pub.Messages, 1, "record publishes, neither deduped nor rejected")
+			queued := pub.Published()
+			require.Len(t, queued, 1, "record publishes, neither staged nor rejected")
+			assert.Empty(t, queued[0].Headers)
 		})
 	}
-}
-
-// TestIngest_Dedup_DisabledMidReload pins the reload window: the settings
-// snapshot still says enabled but the deduplicator has already been switched
-// off (or not yet on). The record publishes un-deduped instead of failing.
-func TestIngest_Dedup_DisabledMidReload(t *testing.T) {
-	t.Parallel()
-	pub := &testutil.MockPublisher{}
-	dedup := testutil.NewMockDeduplicator()
-	dedup.Err = dedupe.ErrDisabled
-	h := NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
-	h.Dedup = staticDedup(dedup)
-	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-		return settings.Dedupe{Enabled: true, IDField: "event_id", RequireID: true}
-	}
-
-	w := httptest.NewRecorder()
-	h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"event_id": "e1", "page": "/home"})))
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Len(t, pub.Messages, 1, "published without idempotency, not 500")
 }
 
 // TestProcessRecord_UnresolvedInsertSideAborts pins two things that are prose
@@ -2785,141 +2838,49 @@ func TestIngest_CheckOnEphemeralColumn_Rejected(t *testing.T) {
 }
 
 // dedupHandler is a handler over the clicks registry with dedupe on for
-// event_id and dedup as the store.
-func dedupHandler(t *testing.T, pub *testutil.MockPublisher, dedup dedupe.Deduplicator, requireID bool) *IngestHandler {
+// event_id, pub as the ingest queue and stage as the dedupe stage.
+func dedupHandler(t *testing.T, pub, stage *testutil.MockPublisher, requireID bool) *IngestHandler {
 	t.Helper()
 	h := NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
-	h.Dedup = staticDedup(dedup)
+	h.Dedupe = stage
 	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
 		return settings.Dedupe{Enabled: true, IDField: "event_id", RequireID: requireID}
 	}
 	return h
 }
 
-// #384: a publish the queue refused gives the id back, so the retry the 503
-// asks for is published rather than skipped as a duplicate of a record that
-// never reached the queue.
-func TestIngest_Dedup_FailedPublishReleasesTheID(t *testing.T) {
-	t.Parallel()
-	pub := &testutil.MockPublisher{Err: fmt.Errorf("%w: maximum bytes exceeded", mq.ErrQueueFull)}
-	dedup := testutil.NewMockDeduplicator()
-	h := dedupHandler(t, pub, dedup, false)
-	body := map[string]any{"page": "/home", "event_id": "e1"}
-
-	w := httptest.NewRecorder()
-	h.Handle(w, withTenant(ingestRequest(t, "clicks", body)))
-	require.Equal(t, http.StatusServiceUnavailable, w.Code)
-	assert.Equal(t, "30", w.Header().Get("Retry-After"))
-	assert.False(t, dedup.Pending(dedupe.Key{Table: "clicks", ID: "e1"}), "released, not left to lapse")
-
-	pub.Err = nil
-	w = httptest.NewRecorder()
-	h.Handle(w, withTenant(ingestRequest(t, "clicks", body)))
-	require.Equal(t, http.StatusOK, w.Code)
-	assert.Contains(t, w.Body.String(), `"ok":true`, "the retry is published, not a duplicate")
-	assert.Len(t, pub.Published(), 1)
-
-	w = httptest.NewRecorder()
-	h.Handle(w, withTenant(ingestRequest(t, "clicks", body)))
-	assert.Contains(t, w.Body.String(), `"duplicate":true`, "and committed once published")
+// stagedIDs is the dedupe id header of every message published to stage, in
+// order.
+func stagedIDs(stage *testutil.MockPublisher) []string {
+	msgs := stage.Published()
+	ids := make([]string, len(msgs))
+	for i, msg := range msgs {
+		ids[i] = msg.Headers.Get(ingest.DedupeIDHeader)
+	}
+	return ids
 }
 
-// A publish whose outcome is unknown may have stored the event, so its claim
-// is neither released nor committed: it lapses with the lease, a retry before
-// then answers in-flight, and the idempotency key covers one after.
-// mq.ErrUnavailable is such a failure too, and answers 503 immediately with
-// the lease itself as Retry-After (rounded up to whole seconds) rather than
-// the flat 5 seconds a request with no claim to lapse would get — the same
-// distinction TestIngest_Dedup_FailedPublishReleasesTheID draws for the one
-// failure (mq.ErrQueueFull) that releases instead.
-func TestIngest_Dedup_UncertainPublishLeavesTheClaim(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name       string
-		err        error
-		status     int
-		retryAfter string
-	}{
-		{"unrecognized error", context.DeadlineExceeded, http.StatusInternalServerError, ""},
-		{"unavailable broker", fmt.Errorf("%w: timeout", mq.ErrUnavailable), http.StatusServiceUnavailable, "30"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			pub := &testutil.MockPublisher{Err: tt.err}
-			dedup := testutil.NewMockDeduplicator()
-			h := dedupHandler(t, pub, dedup, false)
-			body := map[string]any{"page": "/home", "event_id": "e1"}
-
-			w := httptest.NewRecorder()
-			h.Handle(w, withTenant(ingestRequest(t, "clicks", body)))
-			require.Equal(t, tt.status, w.Code)
-			assert.Equal(t, tt.retryAfter, w.Header().Get("Retry-After"))
-			assert.True(t, dedup.Pending(dedupe.Key{Table: "clicks", ID: "e1"}), "left to lapse")
-			assert.Empty(t, dedup.Released)
-
-			pub.Err = nil
-			w = httptest.NewRecorder()
-			h.Handle(w, withTenant(ingestRequest(t, "clicks", body)))
-			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
-			assert.Equal(t, "30", w.Header().Get("Retry-After"))
-			assert.Empty(t, pub.Published())
-		})
-	}
-}
-
-// A claimed record is published under its idempotency key; an un-deduped one
-// carries none, so a producer's repeated ids are not dropped by the queue.
-func TestIngest_Dedup_PublishCarriesTheIdempotencyKey(t *testing.T) {
-	t.Parallel()
-	pub := &testutil.MockPublisher{}
-	h := dedupHandler(t, pub, testutil.NewMockDeduplicator(), false)
-	w := httptest.NewRecorder()
-	h.Handle(w, withTenant(ndjsonRequest(t, "clicks",
-		jsonLine(t, map[string]any{"page": "/a", "event_id": "e1"}),
-		jsonLine(t, map[string]any{"page": "/b"}),
-	)))
-	require.Equal(t, http.StatusOK, w.Code)
+// publishedPages is the page column of every clicks record published to pub,
+// in order.
+func publishedPages(t *testing.T, pub *testutil.MockPublisher) []string {
+	t.Helper()
 	msgs := pub.Published()
-	require.Len(t, msgs, 2)
-
-	want := mq.Headers{}
-	mq.WithIdempotencyKey(dedupe.IdempotencyKey(testStore.Tenant(), dedupe.Key{Table: "clicks", ID: "e1"}))(want)
-	for k, v := range want {
-		assert.Equal(t, v, msgs[0].Headers[k])
-		assert.NotContains(t, msgs[1].Headers, k)
+	pages := make([]string, len(msgs))
+	for i, msg := range msgs {
+		pages[i], _ = publishedRow(t, msg.Data)["page"].(string)
 	}
+	return pages
 }
 
-// A release that fails after a failed publish is only logged: the request
-// answers with the publish's own error, and the id is left to lapse with its
-// lease rather than being reported as a dedupe failure. The publish error must
-// be definite (mq.ErrQueueFull) for a single-record window: an uncertain
-// failure never releases its own record's claim (it is left to lapse
-// instead), so there would be nothing to release.
-func TestIngest_Dedup_FailedReleaseKeepsThePublishError(t *testing.T) {
-	t.Parallel()
-	pub := &testutil.MockPublisher{Err: fmt.Errorf("%w: maximum bytes exceeded", mq.ErrQueueFull)}
-	dedup := testutil.NewMockDeduplicator()
-	dedup.ReleaseErr = errors.New("store unavailable")
-	h := dedupHandler(t, pub, dedup, false)
-
-	w := httptest.NewRecorder()
-	h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "e1"})))
-	require.Equal(t, http.StatusServiceUnavailable, w.Code)
-	assert.NotContains(t, w.Body.String(), "dedupe", "the publish's error, not the release's")
-	assert.Len(t, dedup.Released, 1, "the release was attempted")
-	assert.True(t, dedup.Pending(dedupe.Key{Table: "clicks", ID: "e1"}), "left to lapse with its lease")
-}
-
-// A batch whose publish fails part-way keeps what it published: the records
-// before the failure are committed, the failing one is released, and a
-// whole-batch retry reports the first as duplicates and publishes the rest.
+// A batch whose stage publish fails part-way keeps what it published: the
+// record before the failure stays on the stage and the rest are not sent. A
+// whole-batch retry is accepted in full and stages the first record again,
+// the repeat the dedupe worker drops.
 func TestIngest_NDJSON_Dedup_PublishFailureMidBatch(t *testing.T) {
 	t.Parallel()
-	pub := &testutil.MockPublisher{Err: fmt.Errorf("%w: maximum bytes exceeded", mq.ErrQueueFull), ErrAfter: 1}
-	dedup := testutil.NewMockDeduplicator()
-	h := dedupHandler(t, pub, dedup, false)
+	pub := &testutil.MockPublisher{}
+	stage := &testutil.MockPublisher{Err: fmt.Errorf("%w: maximum bytes exceeded", mq.ErrQueueFull), ErrAfter: 1}
+	h := dedupHandler(t, pub, stage, false)
 	batch := func() *http.Request {
 		return ndjsonRequest(t, "clicks",
 			jsonLine(t, map[string]any{"page": "/a", "event_id": "e1"}),
@@ -2931,158 +2892,16 @@ func TestIngest_NDJSON_Dedup_PublishFailureMidBatch(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.Handle(w, withTenant(batch()))
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
-	require.Len(t, dedup.Released, 2, "the failing record and the rest of its window")
-	assert.Equal(t, dedupe.Key{Table: "clicks", ID: "e2"}, dedup.Released[0].Key)
-	assert.Equal(t, dedupe.Key{Table: "clicks", ID: "e3"}, dedup.Released[1].Key)
+	assert.Equal(t, "30", w.Header().Get("Retry-After"))
+	assert.Equal(t, []string{"e1"}, stagedIDs(stage))
 
-	pub.Err = nil
+	stage.Err = nil
 	w = httptest.NewRecorder()
 	h.Handle(w, withTenant(batch()))
 	require.Equal(t, http.StatusOK, w.Code)
-	resp := decodeBatchResult(t, w)
-	assert.Equal(t, 1, resp.Duplicates, "e1 was published by the first attempt")
-	assert.Equal(t, 2, resp.Succeeded)
-	assert.Len(t, pub.Published(), 3, "every record exactly once")
-}
-
-// An id another request holds answers 503 with the lease as Retry-After:
-// that request's publish decides whether this record is a duplicate.
-func TestIngest_Dedup_InFlight(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name       string
-		lease      time.Duration
-		retryAfter string
-	}{
-		{"default lease", 0, "30"},
-		{"configured lease rounds up", 4500 * time.Millisecond, "5"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			pub := &testutil.MockPublisher{}
-			dedup := testutil.NewMockDeduplicator()
-			dedup.Hold(dedupe.Key{Table: "clicks", ID: "e1"})
-			h := dedupHandler(t, pub, dedup, false)
-			h.DedupeLease = tt.lease
-
-			w := httptest.NewRecorder()
-			h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "e1"})))
-			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
-			assert.Equal(t, tt.retryAfter, w.Header().Get("Retry-After"))
-			assert.Contains(t, w.Body.String(), "in flight")
-			assert.Empty(t, pub.Published())
-		})
-	}
-}
-
-// A commit that fails after the publish does not fail the record: it is in
-// the queue, and answering an error would invite a second copy.
-func TestIngest_Dedup_CommitFailureStillSucceeds(t *testing.T) {
-	t.Parallel()
-	pub := &testutil.MockPublisher{}
-	dedup := testutil.NewMockDeduplicator()
-	dedup.CommitErr = errors.New("disk full")
-	h := dedupHandler(t, pub, dedup, false)
-
-	w := httptest.NewRecorder()
-	h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "e1"})))
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Len(t, pub.Published(), 1)
-}
-
-// A dedupe backend error before the publish publishes nothing and fails the
-// request, as before.
-func TestIngest_Dedup_ReserveError(t *testing.T) {
-	t.Parallel()
-	pub := &testutil.MockPublisher{}
-	dedup := testutil.NewMockDeduplicator()
-	dedup.Err = errors.New("backend down")
-	h := dedupHandler(t, pub, dedup, false)
-
-	w := httptest.NewRecorder()
-	h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "e1"})))
-	assert.Equal(t, http.StatusInternalServerError, w.Code)
-	assert.Contains(t, w.Body.String(), "dedupe failed")
+	assert.Equal(t, 3, decodeBatchResult(t, w).Succeeded)
+	assert.Equal(t, []string{"e1", "e1", "e2", "e3"}, stagedIDs(stage))
 	assert.Empty(t, pub.Published())
-}
-
-// A Reserve error's status and log level depend on why it failed. A real
-// backend failure (a live request context) is a 500 at ERROR, so an operator
-// is paged. One caused by the client going away (the request context
-// canceled) is the client's doing: 499 at DEBUG, so neither a 5xx alert nor
-// an ERROR page fires for clients that simply left (#947). A deadline on the
-// request is the server's, so it stays a 500, though at DEBUG since the
-// backend did not fail. Not t.Parallel: it captures the process-wide default
-// logger (logtest.Capture). Matched on the exact "level":"…","msg":"…" pair
-// slog's JSON handler emits adjacently, not on the level alone, so an
-// unrelated DEBUG line from the same request cannot satisfy the check whether
-// or not the Reserve line itself is DEBUG.
-func TestIngest_Dedup_ReserveError_LogLevel(t *testing.T) {
-	tests := []struct {
-		name       string
-		ctx        func(t *testing.T) context.Context
-		storeErr   error
-		wantStatus int
-		wantLine   string
-	}{
-		{
-			"live context: a real backend failure pages at ERROR",
-			func(*testing.T) context.Context { return context.Background() },
-			nil, http.StatusInternalServerError,
-			`"level":"ERROR","msg":"dedupe reserve failed"`,
-		},
-		{
-			"client gone: 499 at DEBUG",
-			func(*testing.T) context.Context {
-				ctx, cancel := context.WithCancel(context.Background())
-				cancel()
-				return ctx
-			},
-			nil, statusClientClosedRequest,
-			`"level":"DEBUG","msg":"dedupe reserve failed: client closed the request"`,
-		},
-		{
-			"store reports unavailable, client gone: 499 at DEBUG",
-			func(*testing.T) context.Context {
-				ctx, cancel := context.WithCancel(context.Background())
-				cancel()
-				return ctx
-			},
-			fmt.Errorf("%w: context canceled", dedupe.ErrUnavailable), statusClientClosedRequest,
-			`"level":"DEBUG","msg":"dedupe reserve failed: client closed the request"`,
-		},
-		{
-			"deadline passed: still the server's 500, at DEBUG",
-			func(t *testing.T) context.Context {
-				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-				t.Cleanup(cancel)
-				return ctx
-			},
-			nil, http.StatusInternalServerError,
-			`"level":"DEBUG","msg":"dedupe reserve failed: request context ended"`,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			buf := logtest.Capture(t, slog.LevelDebug)
-			pub := &testutil.MockPublisher{}
-			dedup := testutil.NewMockDeduplicator()
-			dedup.Err = tt.storeErr
-			if dedup.Err == nil {
-				dedup.Err = errors.New("backend down")
-			}
-			h := dedupHandler(t, pub, dedup, false)
-			req := ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "e1"}).WithContext(tt.ctx(t))
-
-			w := httptest.NewRecorder()
-			h.Handle(w, withTenant(req))
-
-			assert.Equal(t, tt.wantStatus, w.Code)
-			assert.Contains(t, buf.String(), tt.wantLine)
-			assert.Empty(t, pub.Published())
-		})
-	}
 }
 
 // A publish that fails because the client went away is answered and counted
@@ -3170,94 +2989,83 @@ func TestIngest_PublishFailure_ClientGone(t *testing.T) {
 }
 
 // #370: an explicit null id is a missing id — rejected under require_id,
-// published un-deduped otherwise — never the one id "<nil>" that made every
-// null record after the first a duplicate.
+// published straight to the ingest queue otherwise — never the one id "<nil>"
+// that would make every null record after the first a duplicate.
 func TestIngest_Dedup_NullIDIsMissing(t *testing.T) {
 	t.Parallel()
 	nullID := func() string { return jsonLine(t, map[string]any{"page": "/a", "event_id": nil}) }
 	t.Run("require_id rejects", func(t *testing.T) {
 		t.Parallel()
 		pub := &testutil.MockPublisher{}
-		h := dedupHandler(t, pub, testutil.NewMockDeduplicator(), true)
+		stage := &testutil.MockPublisher{}
+		h := dedupHandler(t, pub, stage, true)
 		w := httptest.NewRecorder()
 		h.Handle(w, withTenant(ndjsonRequest(t, "clicks", nullID())))
 		require.Equal(t, http.StatusOK, w.Code)
 		assert.Contains(t, resultAt(t, decodeBatchResult(t, w), 1).Error, "missing dedupe id field")
 		assert.Empty(t, pub.Published())
+		assert.Empty(t, stage.Published())
 	})
 	t.Run("otherwise publishes every one", func(t *testing.T) {
 		t.Parallel()
 		pub := &testutil.MockPublisher{}
-		h := dedupHandler(t, pub, testutil.NewMockDeduplicator(), false)
+		stage := &testutil.MockPublisher{}
+		h := dedupHandler(t, pub, stage, false)
 		w := httptest.NewRecorder()
 		h.Handle(w, withTenant(ndjsonRequest(t, "clicks", nullID(), nullID())))
 		require.Equal(t, http.StatusOK, w.Code)
-		resp := decodeBatchResult(t, w)
-		assert.Equal(t, 2, resp.Succeeded)
-		assert.Equal(t, 0, resp.Duplicates)
+		assert.Equal(t, 2, decodeBatchResult(t, w).Succeeded)
 		assert.Len(t, pub.Published(), 2)
+		assert.Empty(t, stage.Published())
 	})
 }
 
-// #222: the key carries the table, so one id value in two tables is two ids.
+// #222: a record's dedupe identity is its table and its id. The table rides
+// the stage topic and the id the header, read from the table's own id field
+// with the table's own retention, so one id value in two tables is two ids.
 func TestIngest_Dedup_KeyedByTable(t *testing.T) {
 	t.Parallel()
+	reg := testutil.NewTestSchemaRegistry(t, []*discovery.TableSchema{
+		{Name: "clicks", Columns: []discovery.Column{{Name: "event_id", Type: "String"}}},
+		{Name: "views", Columns: []discovery.Column{{Name: "view_id", Type: "UInt64"}}},
+	})
 	pub := &testutil.MockPublisher{}
-	dedup := testutil.NewMockDeduplicator()
-	h := dedupHandler(t, pub, dedup, false)
-
-	w := httptest.NewRecorder()
-	h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "e1"})))
-	require.Equal(t, http.StatusOK, w.Code)
-	claims, err := dedup.Reserve(t.Context(), []dedupe.Key{{Table: "clicks", ID: "e1"}, {Table: "views", ID: "e1"}}, time.Second)
-	require.NoError(t, err)
-	assert.Equal(t, dedupe.Duplicate, claims[0].Status)
-	assert.Equal(t, dedupe.Claimed, claims[1].Status)
-}
-
-// #390: concurrent requests carrying one id publish it once, over the real
-// embedded store — the rest answer duplicate, or 503 while the winner is
-// still publishing.
-func TestIngest_Dedup_ConcurrentSameIDPublishesOnce(t *testing.T) {
-	t.Parallel()
-	store := dedupe.NewEmbedded(t.TempDir()).Tenant("acme")
-	require.NoError(t, store.Apply(true))
-	t.Cleanup(func() { _ = store.Close() })
-	pub := &testutil.MockPublisher{}
-	h := dedupHandler(t, pub, store, false)
-
-	const n = 32
-	codes := make([]int, n)
-	var wg sync.WaitGroup
-	for i := range n {
-		wg.Go(func() {
-			w := httptest.NewRecorder()
-			h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "e1"})))
-			codes[i] = w.Code
-		})
+	stage := &testutil.MockPublisher{}
+	h := NewIngestHandler(fixedRegistry(reg), pub)
+	h.Dedupe = stage
+	h.DedupeSettings = func(_ *settings.Store, table string) settings.Dedupe {
+		if table == "views" {
+			return settings.Dedupe{Enabled: true, IDField: "view_id", Retention: 24 * time.Hour}
+		}
+		return settings.Dedupe{Enabled: true, IDField: "event_id"}
 	}
-	wg.Wait()
-	assert.Len(t, pub.Published(), 1)
-	for _, c := range codes {
-		assert.Contains(t, []int{http.StatusOK, http.StatusServiceUnavailable}, c)
+
+	for table, body := range map[string]map[string]any{"clicks": {"event_id": "7"}, "views": {"view_id": 7}} {
+		w := httptest.NewRecorder()
+		h.Handle(w, withTenant(ingestRequest(t, table, body)))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	}
+
+	got := map[string]mq.Headers{}
+	for _, msg := range stage.Published() {
+		assert.Equal(t, testStore.Tenant(), msg.Topic.Tenant)
+		got[msg.Topic.Table] = msg.Headers
+	}
+	assert.Equal(t, map[string]mq.Headers{
+		"clicks": {ingest.DedupeIDHeader: {"7"}, ingest.DedupeRetentionHeader: {"0s"}},
+		"views":  {ingest.DedupeIDHeader: {"7"}, ingest.DedupeRetentionHeader: {"24h0m0s"}},
+	}, got)
+	assert.Empty(t, pub.Published())
 }
 
 // TestIngest_LogLevels: ingest's log levels describe the engine's health, not
-// the request (#904). An accepted request or a duplicate record logs at DEBUG,
-// so the stream does not grow with traffic, and a client mistake is at most a
-// WARN, so an ERROR alert never fires on one producer's bad input.
+// the request (#904). An accepted request logs at DEBUG, so the stream does
+// not grow with traffic, and a client mistake is at most a WARN, so an ERROR
+// alert never fires on one producer's bad input.
 // Not parallel: it captures the default logger.
 func TestIngest_LogLevels(t *testing.T) {
-	dedupHandler := func(t *testing.T) *IngestHandler {
-		h := NewIngestHandler(fixedRegistry(testRegistry(t)), &testutil.MockPublisher{})
-		dd := testutil.NewMockDeduplicator()
-		dd.Hold(dedupe.Key{Table: "clicks", ID: "held-1"})
-		h.Dedup = staticDedup(dd)
-		h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-			return settings.Dedupe{Enabled: true, IDField: "event_id", RequireID: true}
-		}
-		return h
+	strictDedupe := func(t *testing.T) *IngestHandler {
+		return dedupHandler(t, &testutil.MockPublisher{}, &testutil.MockPublisher{}, true)
 	}
 	orgTemplate := "{{ jwt.org_id }}"
 	policyHandler := func(t *testing.T) *IngestHandler {
@@ -3303,27 +3111,16 @@ func TestIngest_LogLevels(t *testing.T) {
 			wantMsg: "batch ingested", wantLevel: "DEBUG",
 		},
 		{
-			name:    "duplicate record",
-			handler: dedupHandler,
+			name:    "record accepted onto the dedupe stage",
+			handler: strictDedupe,
 			requests: func(t *testing.T) []*http.Request {
-				return []*http.Request{
-					ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "dup-1"}),
-					ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "dup-1"}),
-				}
+				return []*http.Request{ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "e1"})}
 			},
-			wantMsg: "duplicate event skipped", wantLevel: "DEBUG",
-		},
-		{
-			name:    "record id in flight in another request",
-			handler: dedupHandler,
-			requests: func(t *testing.T) []*http.Request {
-				return []*http.Request{ingestRequest(t, "clicks", map[string]any{"page": "/home", "event_id": "held-1"})}
-			},
-			wantMsg: "event id in flight in another request", wantLevel: "DEBUG",
+			wantMsg: "event successfully ingested", wantLevel: "DEBUG",
 		},
 		{
 			name:    "dedupe id missing under require_id",
-			handler: dedupHandler,
+			handler: strictDedupe,
 			requests: func(t *testing.T) []*http.Request {
 				return []*http.Request{ingestRequest(t, "clicks", map[string]any{"page": "/home"})}
 			},

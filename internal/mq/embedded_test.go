@@ -228,7 +228,7 @@ func TestEmbeddedNATS_SetMaxBytes_OpensTheTenantsQueue(t *testing.T) {
 	assert.Equal(t, int64(testBudget), e.MaxBytes("acme"))
 
 	ingest := streamConfig(t, e, "INGEST_acme")
-	assert.Equal(t, []string{"ingest.acme.>"}, ingest.Subjects)
+	assert.Equal(t, []string{"ingest.acme.>", "dedupe.acme.>"}, ingest.Subjects, "the ingest queue and the dedupe stage")
 	assert.Equal(t, jetstream.WorkQueuePolicy, ingest.Retention, "a row leaves at its own ack")
 	assert.Equal(t, int64(testBudget), ingest.MaxBytes)
 	assert.Equal(t, jetstream.DiscardNew, ingest.Discard)
@@ -275,7 +275,7 @@ func TestEmbeddedNATS_CreateConsumer_Config(t *testing.T) {
 		require.NoError(t, err, stream)
 		cfg := cons.CachedInfo().Config
 		assert.Equal(t, "cfg", cfg.Durable)
-		assert.Empty(t, cfg.FilterSubject, "%s: the durable sees the whole of its tenant's stream", stream)
+		assert.Equal(t, "ingest."+stream[len("INGEST_"):]+".>", cfg.FilterSubject, "%s: the durable sees its tenant's ingest subjects, and leaves the dedupe stage's to that stage's consumer", stream)
 		assert.Equal(t, jetstream.AckExplicitPolicy, cfg.AckPolicy)
 		assert.Equal(t, 42*time.Second, cfg.AckWait)
 		assert.Equal(t, 123, cfg.MaxAckPending)
@@ -388,7 +388,7 @@ func TestEmbeddedNATS_SetMaxBytes(t *testing.T) {
 	ingest := streamConfig(t, e, "INGEST_acme")
 	assert.Equal(t, int64(128<<20), ingest.MaxBytes)
 	// Everything but the limit is preserved.
-	assert.Equal(t, []string{"ingest.acme.>"}, ingest.Subjects)
+	assert.Equal(t, []string{"ingest.acme.>", "dedupe.acme.>"}, ingest.Subjects)
 	assert.Equal(t, jetstream.DiscardNew, ingest.Discard)
 
 	// The dead-letter and history streams follow at a tenth of the budget.

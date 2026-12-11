@@ -38,15 +38,21 @@ type NATSTopology struct {
 	IngestConsumer string
 	// HistoryStream names the history stream, which holds <prefix>.hist.>.
 	HistoryStream string
+	// DedupeShards is D, the dedupe shards of the dedupe stream (boot
+	// config's dedupe.shards): a table's records wait in one, and each has
+	// a durable of its own, <DedupeConsumer>-<s>.
+	DedupeShards int
+	// DedupeConsumer names the dedupe shards' durables.
+	DedupeConsumer string
 	// PublishTimeout bounds one publish attempt; a partition's duplicate
 	// window must cover every attempt (minDuplicateWindow), so a retried
 	// publish is not stored twice.
 	PublishTimeout time.Duration
 	// DedupeLease is how long a dedupe claim stays pending (dedupe.lease); 0
-	// skips its rule. A publish whose outcome was unknown keeps its claim
-	// until the lease lapses, and the client's retry is published under the
-	// same idempotency key, so a partition's duplicate window must still hold
-	// the first copy then (dedupeDuplicateWindow).
+	// skips its rule. A record whose publish to a partition had an unknown
+	// outcome keeps its claim until the lease lapses, and is then published
+	// again under the same idempotency key, so the partition's duplicate
+	// window must still hold the first copy then (dedupeDuplicateWindow).
 	DedupeLease time.Duration
 	// CoordBucket is the KV bucket this process holds its leases in; empty
 	// when it holds none there, and then the bucket is not checked.
@@ -70,6 +76,8 @@ const (
 	// shard's durable, and each shard is a consumer (a Raft group at R3).
 	MaxNATSShards             = 256
 	DefaultNATSIngestConsumer = "wh-ingest"
+	DefaultNATSDedupeConsumer = "wh-dedupe"
+	DefaultNATSDedupeShards   = 1
 	DefaultNATSPublishTimeout = 5 * time.Second
 	// DefaultAckWait, DefaultMaxAckPending and DefaultPrefetch are the one
 	// definition of what boot config's mq.ack_wait, mq.max_ack_pending and
@@ -98,6 +106,12 @@ func (t NATSTopology) withDefaults() NATSTopology {
 	if t.HistoryStream == "" {
 		t.HistoryStream = t.streamName("HISTORY")
 	}
+	if t.DedupeShards == 0 {
+		t.DedupeShards = DefaultNATSDedupeShards
+	}
+	if t.DedupeConsumer == "" {
+		t.DedupeConsumer = DefaultNATSDedupeConsumer
+	}
 	if t.PublishTimeout == 0 {
 		t.PublishTimeout = DefaultNATSPublishTimeout
 	}
@@ -124,6 +138,15 @@ func (t NATSTopology) validate() error {
 	// Both are one token of a JetStream API subject.
 	if !natsBucketName.MatchString(t.IngestConsumer) {
 		return fmt.Errorf("ingest consumer %q must be a name of [a-zA-Z0-9_-]", t.IngestConsumer)
+	}
+	if t.DedupeShards < 1 || t.DedupeShards > MaxNATSShards {
+		return fmt.Errorf("dedupe shards must be from 1 to %d, got %d", MaxNATSShards, t.DedupeShards)
+	}
+	if !natsBucketName.MatchString(t.DedupeConsumer) {
+		return fmt.Errorf("dedupe consumer %q must be a name of [a-zA-Z0-9_-]", t.DedupeConsumer)
+	}
+	if t.DedupeConsumer == t.IngestConsumer {
+		return fmt.Errorf("dedupe consumer %q must differ from the ingest consumer: the wavehouse user's permissions name each by its durables", t.DedupeConsumer)
 	}
 	if !natsBucketName.MatchString(t.HistoryStream) {
 		return fmt.Errorf("history stream %q must be a name of [a-zA-Z0-9_-]", t.HistoryStream)
@@ -171,11 +194,14 @@ func (t NATSTopology) minDuplicateWindow() time.Duration {
 	return (publishRetries+1)*t.PublishTimeout + publishRetries*publishRetryWait
 }
 
-// dedupeDuplicateWindow is how long after a claim its record's retry can
-// still be published under the same idempotency key: the lease, the
-// Retry-After a client obeys (the lease rounded up to a second), and the
-// second a claim can outlive its lease — config's rule for the embedded
-// queue's window, applied here to the operator's.
+// dedupeDuplicateWindow is how long after a claim its record can still be
+// published again under the same idempotency key: a record whose publish to
+// the ingest queue had an unknown outcome, by a dedupe worker that then died,
+// is published again once the claim it left has lapsed, at the lease's end
+// and the second a claim can outlive it, and within the next worker's poll
+// of a second. The rule is the lease twice over (the second time rounded up
+// to a second) and a second, which covers that with room — config's rule
+// for the embedded queue's window, applied here to the operator's.
 func (t NATSTopology) dedupeDuplicateWindow() time.Duration {
 	ceil := t.DedupeLease
 	if r := ceil % time.Second; r != 0 {
@@ -286,6 +312,8 @@ type topologyVerifier struct {
 	probe              []natsUnit
 	partitions, direct []string
 	history            bool
+	// dedupe is the dedupe stream found, "" for none.
+	dedupe string
 }
 
 func (v *topologyVerifier) add(sev FindingSeverity, object, field, format string, args ...any) {
@@ -319,6 +347,9 @@ func verifyNATSTopology(ctx context.Context, js jetstream.JetStream, t NATSTopol
 		partitions[p] = name
 	}
 	if err := v.extras(ctx, partitions); err != nil {
+		return nil, err
+	}
+	if err := v.dedupeStream(ctx); err != nil {
 		return nil, err
 	}
 	if err := v.historyStream(ctx); err != nil {
@@ -485,7 +516,7 @@ func (v *topologyVerifier) partition(ctx context.Context, p int) (string, error)
 		req("duplicate_window", "is %s; must be at least %s (every attempt of a retried publish), so it is stored once", cfg.Duplicates, t.minDuplicateWindow())
 	}
 	if t.DedupeLease > 0 && cfg.Duplicates < t.dedupeDuplicateWindow() {
-		req("duplicate_window", "is %s; must be at least %s for dedupe.lease %s (the lease, a Retry-After of it rounded up, and a second), so the retry of a publish whose outcome was unknown is stored once", cfg.Duplicates, t.dedupeDuplicateWindow(), t.DedupeLease)
+		req("duplicate_window", "is %s; must be at least %s for dedupe.lease %s (the lease twice over and a second), so a record published again after its claim lapsed is stored once", cfg.Duplicates, t.dedupeDuplicateWindow(), t.DedupeLease)
 	}
 	if cfg.NoAck {
 		req("no_ack", "is set; publishes must be acknowledged")
@@ -532,6 +563,120 @@ func (v *topologyVerifier) partition(ctx context.Context, p int) (string, error)
 		}
 	}
 	return cfg.Name, nil
+}
+
+// dedupeStream checks the dedupe stream, which holds the dedupe stage, and
+// each dedupe shard's durable.
+func (v *topologyVerifier) dedupeStream(ctx context.Context) error {
+	t := v.t
+	subjects := natsDedupeSubjects(t.Prefix)
+	s, err := v.findBySubject(ctx, "dedupe stream", t.Prefix+".dedupe.0.x")
+	if s == nil || err != nil {
+		return err
+	}
+	cfg := s.CachedInfo().Config
+	obj := "stream " + cfg.Name
+	req := func(field, format string, args ...any) { v.add(FindingRequired, obj, field, format, args...) }
+	rec := func(field, format string, args ...any) { v.add(FindingRecommended, obj, field, format, args...) }
+
+	if !slices.Contains(cfg.Subjects, subjects) {
+		req("subjects", "are %q; must include %q", cfg.Subjects, subjects)
+	}
+	if cfg.Retention != jetstream.WorkQueuePolicy {
+		req("retention", "is %s; must be workqueue, so a record is kept until the dedupe worker acks it, even while no consumer covers it", cfg.Retention)
+	}
+	// A record is none of the live feed's until the ingest queue stores it.
+	if cfg.RePublish != nil {
+		req("republish", "is set; must be unset, or SSE subscribers are sent records not yet deduped")
+	}
+	if cfg.Discard != jetstream.DiscardNew {
+		req("discard", "is %s; must be new, so a full dedupe stream refuses rather than dropping records not yet deduped", cfg.Discard)
+	}
+	if cfg.MaxBytes <= 0 {
+		req("max_bytes", "is unlimited; must be set, to bound the disk and signal backpressure")
+	}
+	if cfg.MaxAge != 0 {
+		req("max_age", "is %s; must be unset, since an age limit drops records not yet deduped", cfg.MaxAge)
+	}
+	if cfg.Storage != jetstream.FileStorage {
+		req("storage", "is %s; must be file", cfg.Storage)
+	}
+	if cfg.Duplicates < t.minDuplicateWindow() {
+		req("duplicate_window", "is %s; must be at least %s (every attempt of a retried publish), so it is stored once", cfg.Duplicates, t.minDuplicateWindow())
+	}
+	if cfg.NoAck {
+		req("no_ack", "is set; publishes must be acknowledged")
+	}
+	if cfg.Sealed {
+		req("sealed", "is set; the dedupe stream must take publishes")
+	}
+	if cfg.Mirror != nil {
+		req("mirror", "is set; the dedupe stream must not be a mirror")
+	}
+	if cfg.MaxMsgsPerSubject > 0 && !cfg.DiscardNewPerSubject {
+		req("discard_new_per_subject", "is unset while max_msgs_per_subject is %d; must be set, or a topic at its cap loses its oldest records", cfg.MaxMsgsPerSubject)
+	}
+	if !cfg.DenyPurge || !cfg.DenyDelete {
+		rec("deny_purge", "set deny_purge and deny_delete; nothing should remove records not yet deduped")
+	}
+	if cfg.PersistMode == jetstream.AsyncPersistMode {
+		req("persist_mode", "is async; must be default, or an ack precedes the write and a crash of the server process loses records not yet deduped")
+	}
+	v.replicas(obj, cfg.Replicas)
+	shards, hasD := cfg.Metadata["wavehouse.dev/dedupe-shards"]
+	switch {
+	case !hasD:
+		rec("metadata", "set wavehouse.dev/dedupe-shards, so a dedupe shard count mismatch is caught by name")
+	case shards != strconv.Itoa(t.DedupeShards):
+		req("metadata", "says %s dedupe shards; WaveHouse is configured for %d (dedupe.shards must match the operator's)", shards, t.DedupeShards)
+	}
+	v.dedupe = cfg.Name
+	for sh := range t.DedupeShards {
+		if err := v.durable(ctx, s, natsShardDurable(t.DedupeConsumer, sh), natsDedupeShardFilter(t.Prefix, sh)); err != nil {
+			return err
+		}
+	}
+	extras, err := findDedupeExtras(ctx, s, t)
+	if err != nil {
+		return err
+	}
+	for _, u := range extras {
+		v.add(FindingRecommended, "consumer "+u.id(), "durable_name",
+			"is outside the %d dedupe shard(s) WaveHouse is configured for; the dedupe workers drain its %d records: delete it once it holds none and no process runs the old count", t.DedupeShards, u.rows)
+	}
+	return nil
+}
+
+// findDedupeExtras lists the dedupe shard durables on stream s past the
+// topology's D: what a lower dedupe.shards left behind, whose records the
+// dedupe workers still drain.
+func findDedupeExtras(ctx context.Context, s jetstream.Stream, t NATSTopology) ([]natsUnit, error) {
+	stream := s.CachedInfo().Config.Name
+	lister := s.ConsumerNames(ctx)
+	var shards []int
+	for c := range lister.Name() {
+		if sh, ok := parseShardDurable(t.DedupeConsumer, c); ok && sh >= t.DedupeShards {
+			shards = append(shards, sh)
+		}
+	}
+	if err := lister.Err(); err != nil {
+		return nil, fmt.Errorf("list consumers of %s: %w", stream, err)
+	}
+	slices.Sort(shards)
+	var out []natsUnit
+	for _, sh := range shards {
+		durable := natsShardDurable(t.DedupeConsumer, sh)
+		c, err := s.Consumer(ctx, durable)
+		if errors.Is(err, jetstream.ErrConsumerNotFound) || errors.Is(err, jetstream.ErrNotPullConsumer) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("consumer %s/%s: %w", stream, durable, err)
+		}
+		info := c.CachedInfo()
+		out = append(out, natsUnit{stream: stream, durable: durable, rows: info.NumPending + uint64(max(0, info.NumAckPending))})
+	}
+	return out, nil
 }
 
 // durable checks shard durable name on stream s, filtering on filter.

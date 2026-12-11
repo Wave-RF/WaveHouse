@@ -38,7 +38,12 @@ const (
 	// dead-letter queue, or recording it in the history, is a prefix swap.
 	// The live subjects are held by no stream: the tenant's ingest stream
 	// republishes every row it stores there (live.go).
+	// The dedupe subjects are held by the tenant's ingest stream too, beside
+	// its ingest subjects and never republished: the dedupe stage (Stage)
+	// shares the stream's byte budget, and each of the two has a consumer of
+	// its own, filtered to its subjects.
 	ingestPrefix = "ingest."
+	dedupePrefix = "dedupe."
 	livePrefix   = "live."
 	histPrefix   = "hist."
 	dlqPrefix    = "dlq."

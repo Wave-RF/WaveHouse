@@ -7,10 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -31,7 +29,7 @@ import (
 )
 
 // maxReportedResults caps how many per-record entries are echoed back in a batch
-// response. The four counts (total/succeeded/failed/duplicates) stay
+// response. The three counts (total/succeeded/failed) stay
 // authoritative; the results array is truncated so a very large batch can't
 // produce an unbounded response body. (The 16 MiB inbound body cap already
 // bounds input, but full per-record fidelity amplifies even a capped body, so
@@ -39,29 +37,29 @@ import (
 // with the admin query handler — see internal/api/query.go.
 const maxReportedResults = 10000
 
-// ingestWindow is how many records a batch prepares before reserving,
-// publishing and committing them together: one dedupe call per phase per
-// window rather than per record, and at most one window of encoded rows held.
+// ingestWindow is how many records a batch prepares before publishing them
+// together: one mq.publish span per window rather than per record, and at
+// most one window of encoded rows held.
 const ingestWindow = 256
 
 // IngestHandler handles POST /v1/ingest?table={table}
 type IngestHandler struct {
 	// Registry yields the request tenant's schema registry.
 	Registry RegistrySource
-	// Dedup resolves the request tenant's deduplicator — the tenant's own
-	// store, picked off the store the handler already holds (#583 story 7;
-	// dedupe.Stores in production). nil when no dedupe store is wired (tests).
-	Dedup func(store *settings.Store) dedupe.Deduplicator
+	// Dedupe is the dedupe stage (mq.Broker.Dedupe in production): where a
+	// record with a dedupe id is published, for the dedupe worker to check
+	// against the store and pass on to the ingest queue if it is new (#968).
+	// The handler never asks the store itself, so nothing in its answer says
+	// whether a record was a duplicate. nil when no stage is wired (tests):
+	// every record then goes to Publisher.
+	Dedupe DedupePublisher
 	// DedupeSettings resolves the effective dedupe settings for a table of the
 	// request's tenant ((*settings.Store).DedupeFor in production). Called
 	// once per record so a settings reload lands at a record boundary — one
-	// record never mixes two documents' values. Dedup is skipped when nil.
+	// record never mixes two documents' values. Dedupe is skipped when nil.
 	DedupeSettings func(store *settings.Store, table string) settings.Dedupe
-	// DedupeLease is how long a record's claimed id stays pending while it is
-	// published; 0 means dedupe.DefaultLease.
-	DedupeLease  time.Duration
-	Publisher    mq.Publisher
-	PolicySource PolicySource
+	Publisher      mq.Publisher
+	PolicySource   PolicySource
 
 	// Validator and Checker are the per-record seams a native type layer will
 	// take over (see ingest_seams.go). Both are optional: nil means the default
@@ -78,6 +76,11 @@ type IngestHandler struct {
 	window int
 }
 
+// DedupePublisher is the part of the dedupe stage the handler uses.
+type DedupePublisher interface {
+	Publish(ctx context.Context, topic mq.Topic, data []byte, opts ...mq.PublishOpt) error
+}
+
 func NewIngestHandler(registry RegistrySource, pub mq.Publisher) *IngestHandler {
 	zeroIngestCounters()
 	return &IngestHandler{Registry: registry, Publisher: pub}
@@ -90,33 +93,15 @@ func NewIngestHandler(registry RegistrySource, pub mq.Publisher) *IngestHandler 
 func zeroIngestCounters() {
 	const carries = observability.CarriesTable | observability.CarriesTenant
 	observability.ZeroCounter(ingestRecords, carries, observability.LabelSets(observability.Values("result",
-		resultQueued, resultDuplicate, resultInFlight, resultInvalidBody, resultSchema, resultForbidden,
-		resultMissingID, resultDedupeUnavailable, resultQueueFull, resultQueueUnavailable,
+		resultQueued, resultInvalidBody, resultSchema, resultForbidden,
+		resultMissingID, resultQueueFull, resultQueueUnavailable,
 		resultPublishFailed, resultRecordsCanceled))...)
 	observability.ZeroCounter(dedupeMissingIDCounter, carries)
-	observability.ZeroCounter(dedupeCommitFailedCounter, carries)
-	observability.ZeroCounter(dedupeDisabledCounter, carries)
 }
 
 var dedupeMissingIDCounter, _ = otel.Meter("wavehouse-ingest").Int64Counter(
 	"wavehouse_ingest_dedupe_missing_id_total",
 	metric.WithDescription("Ingested records missing the configured dedupe id_field (idempotency skipped)"),
-)
-
-// dedupeCommitFailedCounter counts records published whose id could not be
-// committed afterwards: a retry after the lease lapses publishes them again.
-var dedupeCommitFailedCounter, _ = otel.Meter("wavehouse-ingest").Int64Counter(
-	"wavehouse_ingest_dedupe_commit_failed_total",
-	metric.WithDescription("Published records whose dedupe id failed to commit afterwards (the claim lapses with its lease)"),
-)
-
-// dedupeDisabledCounter counts records published un-deduped because the
-// settings snapshot said dedupe was on while the store was switched off —
-// transient across a reload; a climbing rate means the store and the
-// settings have come apart.
-var dedupeDisabledCounter, _ = otel.Meter("wavehouse-ingest").Int64Counter(
-	"wavehouse_ingest_dedupe_disabled_total",
-	metric.WithDescription("Ingested records published without dedupe because the store was switched off while settings said enabled (reload window)"),
 )
 
 // batchResult is the response body for any multi-record ingest (a JSON array,
@@ -128,22 +113,22 @@ var dedupeDisabledCounter, _ = otel.Meter("wavehouse-ingest").Int64Counter(
 // see requestAbort for the list, which lives there and only there, because
 // stating it in three places is how two of them went stale.
 type batchResult struct {
-	Total      int            `json:"total"`      // records read from the body
-	Succeeded  int            `json:"succeeded"`  // records validated + published
-	Failed     int            `json:"failed"`     // records rejected (see Results)
-	Duplicates int            `json:"duplicates"` // records skipped by dedup
-	Results    []recordResult `json:"results"`    // per-record outcomes (may be truncated; counts stay authoritative)
+	Total     int            `json:"total"`     // records read from the body
+	Succeeded int            `json:"succeeded"` // records validated + published
+	Failed    int            `json:"failed"`    // records rejected (see Results)
+	Results   []recordResult `json:"results"`   // per-record outcomes (may be truncated; counts stay authoritative)
 }
 
 // recordResult is the outcome of a single record in a batch. It mirrors the
-// single-object response shape (ok / duplicate / error) plus a 1-based index
-// pinning it to its position in the submitted batch. Exactly one of Ok /
-// Duplicate / Error is meaningful per entry.
+// single-object response shape (ok / error) plus a 1-based index pinning it
+// to its position in the submitted batch. Exactly one of Ok / Error is
+// meaningful per entry. Ok is accepted: a record of a tenant with dedupe on
+// is checked against the dedupe store after the request has answered, and
+// one that turns out a duplicate is dropped then, unreported.
 type recordResult struct {
-	Index     int    `json:"index"`
-	Ok        bool   `json:"ok,omitempty"`
-	Duplicate bool   `json:"duplicate,omitempty"`
-	Error     string `json:"error,omitempty"`
+	Index int    `json:"index"`
+	Ok    bool   `json:"ok,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 // recordReject is a per-record rejection: this record is bad (failed schema
@@ -159,14 +144,12 @@ type recordReject struct {
 // requestAbort is a whole-request failure: this record and every one that
 // follows is refused. Both paths stop and return the status; the batch path
 // abandons the remaining records rather than silently losing the tail. What
-// earlier windows published stays published, and with dedupe on stays
-// committed, so a whole-batch retry reports those records as duplicates.
+// earlier windows published stays published, so a whole-batch retry sends
+// those records again: with dedupe on the dedupe worker drops the repeats.
 //
 // Most causes are TRANSIENT system conditions, where abandoning the tail is what
 // makes the batch safe to retry: publish backpressure (503), an unreachable
-// broker (503, mq.ErrUnavailable), a publish/marshal failure (500), a dedupe
-// store that cannot answer (503) or fails (500), an id another request holds
-// (503).
+// broker (503, mq.ErrUnavailable), a publish/marshal failure (500).
 //
 // One is not. An insert grant that resolved for the other operation is a 403 and
 // a caller/config bug — retrying cannot help. It aborts rather than rejecting
@@ -330,7 +313,7 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSingle ingests a lone flat JSON object and preserves the GA response
-// contract: 200 {"ok":true} (or {"duplicate":true} when dedup skips it), or the
+// contract: 200 {"ok":true}, or the
 // matching non-200 on validation / permission / whole-request failure.
 func (h *IngestHandler) handleSingle(
 	ctx context.Context,
@@ -374,19 +357,13 @@ func (h *IngestHandler) handleSingle(
 		writeJSONError(w, rec.reject.Status, rec.reject.Message)
 		return
 	}
-	if rec.duplicate {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"duplicate": true})
-		return
-	}
-
 	slog.DebugContext(ctx, "event successfully ingested", "table", table)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 }
 
 // handleBatch ingests a multi-record body (JSON array or NDJSON), running each
-// record through the same validate → authorize → dedup → publish pipeline as a
+// record through the same validate → authorize → publish pipeline as a
 // single insert. A record that fails validation or a PER-RECORD permission rule
 // (a denied column, a failed check clause) — or that the reader couldn't decode
 // — is recorded against its index and the batch continues; a whole-request
@@ -411,8 +388,7 @@ func (h *IngestHandler) handleBatch(
 		size = ingestWindow
 	}
 	window := make([]pendingRecord, 0, min(size, 16))
-	// flush runs the window's records through reserve → publish → commit and
-	// reports them in order; false when it aborted the request.
+	// flush publishes the window's records and reports them in order; false when it aborted the request.
 	flush := func() bool {
 		abort := h.ingestWindow(ctx, store, table, scope, window)
 		countRecords(ctx, table, window, abort)
@@ -485,7 +461,7 @@ func (h *IngestHandler) handleBatch(
 
 	slog.DebugContext(ctx, "batch ingested", "table", table,
 		"total", result.Total, "succeeded", result.Succeeded,
-		"failed", result.Failed, "duplicates", result.Duplicates)
+		"failed", result.Failed)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(result)
 }
@@ -499,9 +475,6 @@ func (r *batchResult) add(rec *pendingRecord) {
 	case rec.reject != nil:
 		r.Failed++
 		entry.Error = rec.reject.Message
-	case rec.duplicate:
-		r.Duplicates++
-		entry.Duplicate = true
 	default:
 		r.Succeeded++
 		entry.Ok = true
@@ -622,20 +595,18 @@ type pendingRecord struct {
 	reject  *recordReject // non-nil: the record is bad and is not published
 	payload []byte        // the encoded envelope to publish
 	// key is the record's dedupe identity, nil when it is published
-	// un-deduped; retention is how long its id stays a duplicate once
-	// committed; claim is Reserve's answer for it.
+	// straight to the ingest queue, un-deduped; retention is how long its id
+	// stays a duplicate once the dedupe worker has committed it.
 	key       *dedupe.Key
 	retention time.Duration
-	claim     dedupe.Claim
-	duplicate bool
 	queued    bool // published
 }
 
 // prepareRecord runs the per-record half of the pipeline shared by the
 // single-object and batch ingest paths: schema validation → column/check
 // permission enforcement (with claim-derived auto-injection) → timestamp
-// canonicalization → dedupe id resolution → encoding. Reserving, publishing
-// and committing happen per window, in ingestWindow. The table-level insert
+// canonicalization → dedupe id resolution → encoding. Publishing happens per
+// window, in ingestWindow. The table-level insert
 // grant is checked once by the caller before any record is processed, so perms
 // here drives only the per-column and per-row checks (it is nil when no policy
 // store is configured). data may be mutated to auto-inject check-clause values.
@@ -761,17 +732,22 @@ func (h *IngestHandler) prepareRecord(
 	// Optional deduplication. The dedupe settings resolve per record
 	// from one snapshot (table override → global; the settings directory
 	// states them all but dedupe.retention, whose absence means "0"), so a
-	// reload lands at a record boundary. A Deduplicator without a settings source is
-	// a wiring bug, not a mode — main wires both or neither. The id is claimed
-	// in ingestWindow, once every record of the window is encoded, so nothing
-	// but the publish can fail while the claim is held.
-	if h.Dedup != nil && h.DedupeSettings != nil {
+	// reload lands at a record boundary. A stage without a settings source is
+	// a wiring bug, not a mode — main wires both or neither. The id rides the
+	// record onto the dedupe stage, where the dedupe worker claims it.
+	if h.Dedupe != nil && h.DedupeSettings != nil {
 		if dd := h.DedupeSettings(store, table); dd.Enabled {
 			idField := dd.IDField
 			// An explicit null is as missing as an absent key (#370): fmt.Sprint
-			// would make every null "<nil>", one id for every such record.
+			// would make every null "<nil>", one id for every such record. An
+			// empty string is missing too: it names no record, and every
+			// record sent with one would be a duplicate of the first.
+			id := ""
 			if idVal, ok := data[idField]; ok && idVal != nil {
-				rec.key = &dedupe.Key{Table: table, ID: fmt.Sprint(idVal)}
+				id = fmt.Sprint(idVal)
+			}
+			if id != "" {
+				rec.key = &dedupe.Key{Table: table, ID: id}
 				rec.retention = dd.Retention
 			} else {
 				dedupeMissingIDCounter.Add(ctx, 1, observability.MetricAttrs(ctx, attribute.String("table", table)))
@@ -816,32 +792,16 @@ func (h *IngestHandler) prepareRecord(
 	return rec, nil
 }
 
-// ingestWindow reserves, publishes and commits one window of prepared
-// records, in three phases: one Reserve for every keyed record, the publishes
-// in record order, one Commit for every claim published. Rejected and
-// duplicate records are skipped. It sets each record's outcome and returns an
-// abort when the request must stop; what the window published before a failure
-// is committed first, so the retry reports it as duplicates (see publishFailed).
-// The window's publishes are one mq.publish span.
+// ingestWindow publishes one window of prepared records in record order: a
+// record with a dedupe id to the dedupe stage, carrying the id, and any
+// other to the ingest queue. Rejected records are skipped. It sets each
+// record's outcome and returns an abort when the request must stop. The
+// window's publishes are one mq.publish span.
 func (h *IngestHandler) ingestWindow(ctx context.Context, store *settings.Store, table, scope string, recs []pendingRecord) *requestAbort {
-	var dd dedupe.Deduplicator
-	var keyed []int
-	for i := range recs {
-		if recs[i].reject == nil && recs[i].key != nil {
-			keyed = append(keyed, i)
-		}
-	}
-	if len(keyed) > 0 {
-		dd = h.Dedup(store)
-		if abort := h.reserve(ctx, dd, table, recs, keyed); abort != nil {
-			return abort
-		}
-	}
-
 	topic := mq.Topic{Tenant: store.Tenant(), Table: table, Scope: scope}
 	publishing := 0
 	for i := range recs {
-		if recs[i].reject == nil && !recs[i].duplicate {
+		if recs[i].reject == nil {
 			publishing++
 		}
 	}
@@ -853,147 +813,50 @@ func (h *IngestHandler) ingestWindow(ctx context.Context, store *settings.Store,
 	sent := 0
 	for i := range recs {
 		rec := &recs[i]
-		if rec.reject != nil || rec.duplicate {
+		if rec.reject != nil {
 			continue
 		}
-		var opts []mq.PublishOpt
-		if rec.claim.Status == dedupe.Claimed {
-			// The retry of an uncertain publish carries the same id, so the
-			// queue drops its copy if the first one landed.
-			opts = append(opts, mq.WithIdempotencyKey(dedupe.IdempotencyKey(store.Tenant(), rec.claim.Key)))
-		}
 		sent++
-		if err := h.Publisher.Publish(pubCtx, topic, rec.payload, opts...); err != nil {
+		var err error
+		if rec.key != nil {
+			err = h.Dedupe.Publish(pubCtx, topic, rec.payload, ingest.DedupeOpts(*rec.key, rec.retention)...)
+		} else {
+			err = h.Publisher.Publish(pubCtx, topic, rec.payload)
+		}
+		if err != nil {
 			endPublish(sent, err)
-			return h.publishFailed(ctx, dd, topic, recs, i, err)
+			queue := "ingest queue"
+			if rec.key != nil {
+				queue = "dedupe stage"
+			}
+			return h.publishFailed(ctx, topic, queue, err)
 		}
 		rec.queued = true
 	}
 	endPublish(sent, nil)
-	commitClaims(ctx, dd, recs, table)
 	return nil
 }
 
-// lease is the dedupe lease in effect: h.DedupeLease when set, else
-// dedupe.DefaultLease. Shared by reserve (Reserve's argument) and
-// publishFailed (the Retry-After of a claim left to lapse), so both name the
-// same window a client is told to wait out.
-func (h *IngestHandler) lease() time.Duration {
-	if h.DedupeLease > 0 {
-		return h.DedupeLease
-	}
-	return dedupe.DefaultLease
-}
-
-// reserve claims the keys of recs[keyed] in one call and records each answer.
-// A duplicate is skipped. A key another request holds releases the window's
-// claims and aborts with 503 and the lease as Retry-After, since that
-// request's outcome decides this one's. A store that cannot answer now is a
-// 503 too; nothing in the window has been published. ErrDisabled — a reload
-// switched the store off after the settings snapshot was read — publishes the
-// window un-deduped, as records under the other setting would have been.
-func (h *IngestHandler) reserve(ctx context.Context, dd dedupe.Deduplicator, table string, recs []pendingRecord, keyed []int) *requestAbort {
-	lease := h.lease()
-	keys := make([]dedupe.Key, len(keyed))
-	for j, i := range keyed {
-		keys[j] = *recs[i].key
-	}
-	claims, err := dd.Reserve(ctx, keys, lease)
-	switch {
-	case errors.Is(err, dedupe.ErrDisabled):
-		// The counter carries the signal (a burst is a reload; a steady rate
-		// is the store and settings out of step), so the line is Debug rather
-		// than a WARN per record.
-		dedupeDisabledCounter.Add(ctx, int64(len(keys)), observability.MetricAttrs(ctx, attribute.String("table", table)))
-		slog.DebugContext(ctx, "dedupe switched off mid-reload; publishing without idempotency", "records", len(keys), "table", table)
-		return nil
-	case err != nil && clientGone(ctx):
-		// The client went away while Reserve was in flight, which is
-		// likely why it failed, however the store reports it (#947).
-		slog.DebugContext(ctx, "dedupe reserve failed: client closed the request", "error", err, "table", table)
-		return clientClosedAbort()
-	case errors.Is(err, dedupe.ErrUnavailable):
-		slog.WarnContext(ctx, "dedupe store unavailable", "error", err, "table", table)
-		return &requestAbort{Status: http.StatusServiceUnavailable, Message: "dedupe store unavailable", RetryAfter: "5", Result: resultDedupeUnavailable}
-	case err != nil:
-		if ctx.Err() != nil {
-			// The request's deadline passed while Reserve was in flight.
-			// Reserve wraps that as an ordinary error, but it is not a
-			// backend problem worth an operator's attention. The deadline
-			// is the server's, so the request still counts as its failure.
-			slog.DebugContext(ctx, "dedupe reserve failed: request context ended", "error", err, "table", table)
-		} else {
-			slog.ErrorContext(ctx, "dedupe reserve failed", "error", err, "table", table)
-		}
-		return &requestAbort{Status: http.StatusInternalServerError, Message: "dedupe failed", Result: resultDedupeUnavailable}
-	}
-	var held *dedupe.Key
-	for j, i := range keyed {
-		recs[i].claim = claims[j]
-		switch claims[j].Status {
-		case dedupe.Duplicate:
-			recs[i].duplicate = true
-			slog.DebugContext(ctx, "duplicate event skipped", "event_id", keys[j].ID, "table", table)
-		case dedupe.InFlight:
-			if held == nil {
-				held = &keys[j]
-			}
-		case dedupe.Claimed:
-		}
-	}
-	if held != nil {
-		releaseClaims(ctx, dd, claimedIn(recs))
-		slog.DebugContext(ctx, "event id in flight in another request", "event_id", held.ID, "table", table)
-		return &requestAbort{
-			Status:     http.StatusServiceUnavailable,
-			Message:    "a request with the same dedupe id is in flight",
-			RetryAfter: strconv.Itoa(int(math.Ceil(lease.Seconds()))),
-			Result:     resultInFlight,
-		}
-	}
-	return nil
-}
-
-// publishFailed settles a window whose publish failed at recs[k] and returns
-// the abort. The records before k are queued, so their ids are committed. A
-// definite failure — ErrQueueFull, the broker refused the event — releases k's
-// id and the rest, so the client's retry publishes them (#384). Any other
-// failure may have stored the event before failing, so k's claim is left to
-// lapse with its lease instead: a retry before then answers in-flight, and one
-// after republishes under the same idempotency key, which the queue drops if
-// the first copy landed. The records after k were never sent and are
-// released.
-//
-// mq.ErrUnavailable — a broker blip, not a refusal — is one such uncertain
-// failure, but still answers 503 rather than the plain 500 below: when k held
-// a Claimed claim (left to lapse, as above), Retry-After is that lease
-// rounded up to whole seconds, so an obedient client waits out the in-flight
-// window instead of retrying straight into it and getting the 503 reserve
-// already answers for that; when k was never keyed there is no lapse to wait
-// out, so Retry-After is the flat 5 seconds main's per-record path used.
-func (h *IngestHandler) publishFailed(ctx context.Context, dd dedupe.Deduplicator, topic mq.Topic, recs []pendingRecord, k int, err error) *requestAbort {
-	definite := errors.Is(err, mq.ErrQueueFull)
-	// Whether the client was gone when the publish failed, read before the
-	// claims are settled: a client that leaves during the commit or release
-	// does not turn a failure of the queue into its 499.
-	gone := clientGone(ctx)
-	commitClaims(ctx, dd, recs[:k], topic.Table)
-	after := k + 1
-	if definite {
-		after = k
-	}
-	releaseClaims(ctx, dd, claimedIn(recs[after:]))
-	abort := h.publishFailure(ctx, topic, recs[k], err, definite, gone)
+// publishFailed is the abort for a window whose publish failed. The records
+// before the failed one are queued and stay so; the failed one and the rest
+// are not answered for, and the client's retry sends them again. A record a
+// failure of unknown outcome did store is then on its queue twice: with a
+// dedupe id the dedupe worker drops the repeat, and without one both are
+// written, as before.
+func (h *IngestHandler) publishFailed(ctx context.Context, topic mq.Topic, queue string, err error) *requestAbort {
+	abort := h.publishFailure(ctx, topic, queue, err, errors.Is(err, mq.ErrQueueFull), clientGone(ctx))
 	abort.Final = true
 	return abort
 }
 
 // publishFailure classifies a failed publish by its error and by gone, the
-// client's state when it failed; publishFailed has settled the claims.
-func (h *IngestHandler) publishFailure(ctx context.Context, topic mq.Topic, rec pendingRecord, err error, definite, gone bool) *requestAbort {
+// client's state when it failed. queue names which of the two the record was
+// for, the ingest queue itself or the dedupe stage ahead of it, on the log
+// line.
+func (h *IngestHandler) publishFailure(ctx context.Context, topic mq.Topic, queue string, err error, definite, gone bool) *requestAbort {
 	switch {
 	case definite:
-		slog.WarnContext(ctx, "ingest queue is full", "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
+		slog.WarnContext(ctx, "ingest queue is full", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
 		result := resultQueueFull
 		if gone {
 			result = resultRecordsCanceled
@@ -1003,18 +866,14 @@ func (h *IngestHandler) publishFailure(ctx context.Context, topic mq.Topic, rec 
 		// The client went away while the publish was in flight, which is
 		// likely why it failed, however the broker reports it: nobody
 		// reads the answer, and the queue is not the one that failed
-		// (#947). k's claim is left to lapse, as for any uncertain failure.
-		slog.DebugContext(ctx, "publish to the ingest queue failed: client closed the request", "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
+		// (#947).
+		slog.DebugContext(ctx, "publish to the ingest queue failed: client closed the request", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
 		return clientClosedAbort()
 	case errors.Is(err, mq.ErrUnavailable):
-		retryAfter := "5"
-		if rec.claim.Status == dedupe.Claimed {
-			retryAfter = strconv.Itoa(int(math.Ceil(h.lease().Seconds())))
-		}
-		slog.WarnContext(ctx, "ingest queue unavailable", "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
-		return &requestAbort{Status: http.StatusServiceUnavailable, Message: "service unavailable", RetryAfter: retryAfter, Result: resultQueueUnavailable}
+		slog.WarnContext(ctx, "ingest queue unavailable", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
+		return &requestAbort{Status: http.StatusServiceUnavailable, Message: "service unavailable", RetryAfter: "5", Result: resultQueueUnavailable}
 	}
-	slog.ErrorContext(ctx, "failed to publish to the ingest queue", "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
+	slog.ErrorContext(ctx, "failed to publish to the ingest queue", "queue", queue, "tenant", topic.Tenant, "error", err, "table", topic.Table, "scope", topic.Scope)
 	return &requestAbort{Status: http.StatusInternalServerError, Message: "publish failed", Result: resultPublishFailed}
 }
 
@@ -1032,61 +891,9 @@ func clientGone(ctx context.Context) bool {
 }
 
 // clientClosedAbort is the abort for a request its client abandoned while a
-// dedupe reserve or a publish was in flight (#947).
+// publish was in flight (#947).
 func clientClosedAbort() *requestAbort {
 	return &requestAbort{Status: statusClientClosedRequest, Message: "client closed request", Result: resultRecordsCanceled}
-}
-
-// claimedIn is the Claimed claims among recs.
-func claimedIn(recs []pendingRecord) []dedupe.Claim {
-	var out []dedupe.Claim
-	for i := range recs {
-		if recs[i].claim.Status == dedupe.Claimed {
-			out = append(out, recs[i].claim)
-		}
-	}
-	return out
-}
-
-// commitClaims makes the ids of recs' Claimed claims duplicates, one Commit
-// per retention — one in practice, unless a reload changed it mid-window. A
-// failure does not fail the records — they are in the queue — so it is logged
-// and counted, and the claims lapse after their lease.
-func commitClaims(ctx context.Context, dd dedupe.Deduplicator, recs []pendingRecord, table string) {
-	var retentions []time.Duration
-	byRetention := map[time.Duration][]dedupe.Claim{}
-	for i := range recs {
-		if recs[i].claim.Status != dedupe.Claimed {
-			continue
-		}
-		r := recs[i].retention
-		if _, ok := byRetention[r]; !ok {
-			retentions = append(retentions, r)
-		}
-		byRetention[r] = append(byRetention[r], recs[i].claim)
-	}
-	for _, r := range retentions {
-		claims := byRetention[r]
-		// The records are queued whatever the request's context does next.
-		err := dd.Commit(context.WithoutCancel(ctx), claims, r)
-		switch {
-		case err == nil, errors.Is(err, dedupe.ErrDisabled):
-		default:
-			dedupeCommitFailedCounter.Add(ctx, int64(len(claims)), observability.MetricAttrs(ctx, attribute.String("table", table)))
-			slog.ErrorContext(ctx, "dedupe commit failed after publish; the ids lapse with their lease", "error", err, "table", table, "records", len(claims))
-		}
-	}
-}
-
-// releaseClaims gives back claims whose records were not published. A failure
-// is only logged: the claims lapse with their lease either way.
-func releaseClaims(ctx context.Context, dd dedupe.Deduplicator, claims []dedupe.Claim) {
-	if len(claims) == 0 {
-		return
-	}
-	if err := dd.Release(context.WithoutCancel(ctx), claims); err != nil && !errors.Is(err, dedupe.ErrDisabled) {
-		slog.WarnContext(ctx, "dedupe release failed; the ids lapse with their lease", "error", err)
-	}
 }
 
 // checkValueMatches decides insert-check equality: the payload value must

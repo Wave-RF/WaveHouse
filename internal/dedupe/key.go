@@ -44,6 +44,27 @@ const (
 	TableBuckets = 256
 )
 
+// ShardOf is the dedupe shard, of n, that tenant id's table belongs to:
+// shard.Jump of FNV-1a 64 over the tenant id, the key separator and the
+// table's escaped name. Every id of one tenant table lives in one shard, so
+// the queue's dedupe stage delivers a table's records through one unit, in
+// order, to the one worker holding it, and a store that keeps a table per
+// shard (DynamoDB) checks them all against the same table: a slow table
+// holds back its own shard and no other. Consistent: growing n by one moves
+// about 1/(n+1) of the tables, each into the new shard, and with them goes
+// what the store remembers of their ids. This is the one place a table is
+// given its dedupe shard.
+func ShardOf(id tenant.ID, table string, n int) int {
+	if n <= 1 {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(id))
+	_, _ = h.Write([]byte{keySep})
+	_, _ = h.Write([]byte(keyenc.Escape(table)))
+	return shard.Jump(h.Sum64(), n)
+}
+
 // KeyPrefix is the part of every key that names tenant id, so a backend
 // computes it once per tenant store.
 func KeyPrefix(id tenant.ID) []byte {

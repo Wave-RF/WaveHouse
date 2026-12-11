@@ -115,6 +115,12 @@ type ExternalNATS struct {
 	dlq        string
 	units      []natsUnit
 	extras     atomic.Pointer[[]natsUnit]
+	// dedupe is the dedupe stream's name, found by subject at boot;
+	// dedupeUnits its dedupe shards' durables, and dedupeExtras the ones a
+	// lower dedupe.shards left behind, still draining, as last read.
+	dedupe       string
+	dedupeUnits  []natsUnit
+	dedupeExtras atomic.Pointer[[]natsUnit]
 
 	budgets    sync.Map // tenant.ID → int64
 	budgetNote sync.Once
@@ -408,6 +414,13 @@ func (e *ExternalNATS) resolveStreams(ctx context.Context) error {
 		return fmt.Errorf("find dead-letter stream: %w", err)
 	}
 	e.dlq = name
+	if e.dedupe, err = e.js.StreamNameBySubject(ctx, e.topo.Prefix+".dedupe.0.x"); err != nil {
+		return fmt.Errorf("find dedupe stream: %w", err)
+	}
+	e.dedupeUnits = e.dedupeUnits[:0]
+	for s := range e.topo.DedupeShards {
+		e.dedupeUnits = append(e.dedupeUnits, natsUnit{stream: e.dedupe, durable: natsShardDurable(e.topo.DedupeConsumer, s)})
+	}
 	e.units = e.units[:0]
 	for _, stream := range e.partitions {
 		for s := range e.topo.Shards {
@@ -425,6 +438,15 @@ func (e *ExternalNATS) readExtras(ctx context.Context) error {
 	}
 	extras = slices.DeleteFunc(extras, func(u natsUnit) bool { return u.durable == "" })
 	e.extras.Store(&extras)
+	s, err := e.js.Stream(ctx, e.dedupe)
+	if err != nil {
+		return e.apiError(fmt.Errorf("stream %s: %w", e.dedupe, err))
+	}
+	dedupeExtras, err := findDedupeExtras(ctx, s, e.topo)
+	if err != nil {
+		return e.apiError(err)
+	}
+	e.dedupeExtras.Store(&dedupeExtras)
 	return nil
 }
 
@@ -573,6 +595,55 @@ func (e *ExternalNATS) Publish(ctx context.Context, topic Topic, data []byte, op
 	return e.publish(ctx, publishKindIngest, subj, e.partitions[p], false, data, opts)
 }
 
+// Dedupe implements Broker: the dedupe stage, held by the dedupe stream, a
+// durable to each dedupe shard. It is Sharded, its units the dedupe shards'
+// durables, which one dedupe worker at a time holds as an ingest worker
+// holds a shard of a partition.
+func (e *ExternalNATS) Dedupe() Stage { return natsDedupe{e} }
+
+type natsDedupe struct{ e *ExternalNATS }
+
+var _ Sharded = natsDedupe{}
+
+// Publish stores data on topic's subject in its table's dedupe shard, as
+// ExternalNATS.Publish does on a partition: a dedupe stream at max_bytes, or
+// a topic at its max_msgs_per_subject, is ErrQueueFull.
+func (d natsDedupe) Publish(ctx context.Context, topic Topic, data []byte, opts ...PublishOpt) error {
+	subj, err := natsDedupeSubject(d.e.topo.Prefix, d.e.topo.DedupeShards, topic)
+	if err != nil {
+		return err
+	}
+	return d.e.publish(ctx, publishKindDedupe, subj, d.e.dedupe, true, data, opts)
+}
+
+// CreateConsumer is ExternalNATS.CreateConsumer over the dedupe shards'
+// durables.
+func (d natsDedupe) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (Consumer, error) {
+	return d.e.createConsumer(ctx, cfg, d.IngestUnits)
+}
+
+// IngestUnits implements Sharded: the dedupe shards' durables, then the ones
+// a lower dedupe.shards left behind, still draining.
+func (d natsDedupe) IngestUnits() (configured, extra []string) {
+	for _, u := range d.e.dedupeUnits {
+		configured = append(configured, u.id())
+	}
+	if xs := d.e.dedupeExtras.Load(); xs != nil {
+		for _, u := range *xs {
+			extra = append(extra, u.id())
+		}
+	}
+	return configured, extra
+}
+
+func (d natsDedupe) ResetOrphaned(ctx context.Context, unit string) (bool, error) {
+	return d.e.ResetOrphaned(ctx, unit)
+}
+
+func (d natsDedupe) UnitStates(ctx context.Context) ([]UnitState, error) {
+	return d.e.unitStates(ctx, d.e.dedupeUnits, d.e.dedupeExtras.Load())
+}
+
 // DuplicateWindow is the shortest duplicate_window among the partitions: how
 // long an idempotency key is remembered everywhere a tenant may publish.
 func (e *ExternalNATS) DuplicateWindow(ctx context.Context) (time.Duration, error) {
@@ -705,6 +776,7 @@ func (e *ExternalNATS) wrapMsg(ctx context.Context, m jetstream.Msg) *Message {
 		key = m.Subject()
 	}
 	msg := newMessage(ctx, key, m.Data(), time.Now(), m.DoubleAck, m.Ack, m.Nak, WithNakDelay(m.NakWithDelay))
+	msg.Headers = Headers(m.Headers())
 	if meta, err := m.Metadata(); err == nil {
 		msg.accepted = meta.Timestamp
 	}
@@ -785,15 +857,21 @@ func (e *ExternalNATS) IngestUnits() (configured, extra []string) {
 	return configured, extra
 }
 
-// unit resolves a unit's name, and whether it is an extra.
+// unit resolves a unit's name, the ingest queue's or the dedupe stage's, and
+// whether it is an extra.
 func (e *ExternalNATS) unit(name string) (natsUnit, bool, bool) {
-	for _, u := range e.units {
-		if u.id() == name {
-			return u, false, true
+	for _, units := range [][]natsUnit{e.units, e.dedupeUnits} {
+		for _, u := range units {
+			if u.id() == name {
+				return u, false, true
+			}
 		}
 	}
-	if xs := e.extras.Load(); xs != nil {
-		for _, u := range *xs {
+	for _, extras := range []*[]natsUnit{e.extras.Load(), e.dedupeExtras.Load()} {
+		if extras == nil {
+			continue
+		}
+		for _, u := range *extras {
 			if u.id() == name {
 				return u, true, true
 			}
@@ -840,9 +918,13 @@ func (e *ExternalNATS) ResetOrphaned(ctx context.Context, name string) (bool, er
 // nothing more to fetch, so a unit with rows and no holder has nobody
 // writing it.
 func (e *ExternalNATS) UnitStates(ctx context.Context) ([]UnitState, error) {
-	units := slices.Clone(e.units)
-	if xs := e.extras.Load(); xs != nil {
-		units = append(units, *xs...)
+	return e.unitStates(ctx, e.units, e.extras.Load())
+}
+
+func (e *ExternalNATS) unitStates(ctx context.Context, configured []natsUnit, extras *[]natsUnit) ([]UnitState, error) {
+	units := slices.Clone(configured)
+	if extras != nil {
+		units = append(units, *extras...)
 	}
 	states := make([]UnitState, 0, len(units))
 	for _, u := range units {

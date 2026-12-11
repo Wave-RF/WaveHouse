@@ -284,8 +284,9 @@ func (l *lockedWriter) String() string {
 
 // TestRoles_SeparateProcesses runs the split #613's workstream C2 describes, as
 // separate OS processes of the real binary that share nothing but the
-// backends: A and E serve the API (roles=api), B and C write the queue to
-// ClickHouse (roles=ingest); no process sweeps, since under nats the
+// backends: A and E serve the API (roles=api), D dedupes (roles=dedupe: the
+// dedupe stage to the dedupe store to the ingest queue), B and C write the
+// queue to ClickHouse (roles=ingest); no process sweeps, since under nats the
 // streams' retention does. The queue is an operator-provisioned NATS (the
 // shipped Helm values and nack manifests, four partitions of eight shards,
 // the coordination bucket included), the cache Redis, dedupe a
@@ -293,7 +294,8 @@ func (l *lockedWriter) String() string {
 // split the 32 shards evenly with none unowned, that ingest through the API
 // lands in ClickHouse exactly once, that B's and C's inserts invalidate what
 // A cached, that an SSE client on either API process sees every event, that
-// a duplicate sent to both API processes is accepted once, that a third
+// an id sent to both API processes, and again to each, is accepted every
+// time and written once, that a third
 // ingest process F takes its share by handover, and that killing C hands
 // its shards to B and F about one lease later, with nothing lost or doubled.
 func TestRoles_SeparateProcesses(t *testing.T) {
@@ -356,7 +358,8 @@ func TestRoles_SeparateProcesses(t *testing.T) {
 		return vars
 	}
 
-	// A first: it creates the dedupe table, which E then finds.
+	// D creates the dedupe table, which it alone reads and writes.
+	startProcess(t, "dedupe-d", with("dedupe")).awaitLive(t)
 	a := startProcess(t, "api-a", with("api"))
 	a.awaitLive(t)
 	procs := []*whProcess{
@@ -421,7 +424,8 @@ func TestRoles_SeparateProcesses(t *testing.T) {
 	assert.Equal(t, uint64(n), u)
 	assert.Never(t, func() bool { c, _ := count(); return c != n }, 5*time.Second, 500*time.Millisecond, "a row was inserted twice")
 
-	// One id sent to both API processes at once is accepted by one of them.
+	// One id sent to both API processes at once is accepted by both: the
+	// request answers before the dedupe worker has checked the id.
 	type answer struct {
 		status int
 		body   string
@@ -434,30 +438,20 @@ func TestRoles_SeparateProcesses(t *testing.T) {
 			answers <- answer{st, strings.TrimSpace(b)}
 		}()
 	}
-	var ok, dup, inflight int
 	for range 2 {
 		ans := <-answers
-		switch {
-		case ans.status == http.StatusOK && strings.Contains(ans.body, `"ok":true`):
-			ok++
-		case ans.status == http.StatusOK && strings.Contains(ans.body, `"duplicate":true`):
-			dup++
-		case ans.status == http.StatusServiceUnavailable:
-			inflight++ // the other's claim was still pending
-		default:
-			t.Errorf("unexpected answer %d %s", ans.status, ans.body)
-		}
+		assert.Equal(t, http.StatusOK, ans.status, ans.body)
+		assert.JSONEq(t, `{"ok":true}`, ans.body)
 	}
-	assert.Equal(t, 1, ok, "exactly one process accepts the id")
-	assert.Equal(t, 1, dup+inflight)
 	status, resp = apiE.ingest(t, table, "application/json", `{"event_id":"dup","page":"y"}`)
 	require.Equal(t, http.StatusOK, status, resp)
-	assert.JSONEq(t, `{"duplicate":true}`, resp, "the id is committed for every process")
+	assert.JSONEq(t, `{"ok":true}`, resp, "accepted: nothing tells the client it was a duplicate")
 	status, resp = a.ingest(t, table, "application/json", `{"event_id":"dup","page":"z"}`)
 	require.Equal(t, http.StatusOK, status, resp)
-	assert.JSONEq(t, `{"duplicate":true}`, resp)
+	assert.JSONEq(t, `{"ok":true}`, resp)
+	// Four records with one id: the dedupe worker passes one on and drops three.
 	require.Eventually(t, func() bool { c, _ := count(); return c == n+1 }, 60*time.Second, 200*time.Millisecond)
-	assert.Never(t, func() bool { c, _ := count(); return c != n+1 }, 3*time.Second, 500*time.Millisecond, "the duplicate was inserted")
+	assert.Never(t, func() bool { c, _ := count(); return c != n+1 }, 5*time.Second, 500*time.Millisecond, "a duplicate was inserted")
 
 	// A third ingest process takes its share, handed over (released, not
 	// waited out), and a batch is still written exactly once.

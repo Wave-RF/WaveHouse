@@ -41,6 +41,8 @@ func (a *App) wireNATSMQ(ctx context.Context) error {
 			Partitions:     n.Partitions,
 			Shards:         n.Shards,
 			IngestConsumer: n.IngestConsumer,
+			DedupeShards:   a.cfg.Dedupe.Shards,
+			DedupeConsumer: n.DedupeConsumer,
 			HistoryStream:  n.HistoryStream,
 			PublishTimeout: n.PublishTimeout,
 			DedupeLease:    a.dedupeLease(),

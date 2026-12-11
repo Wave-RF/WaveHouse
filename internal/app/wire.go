@@ -473,11 +473,11 @@ func (a *App) wireDedupe(ctx context.Context) error {
 // still closed — either the hook sees it or the boot apply reads it. An
 // instance that cannot open follows the registry's own rule for the shape:
 // flat refuses boot, like every other store, and on reload logs and leaves
-// the store closed — ingest then fails closed (503 "dedupe store
-// unavailable", Retry-After: 5) rather than silently publishing un-deduped,
-// since the files asked for dedupe;
-// nested fails closed the same way at boot too, for every tenant with
-// dedupe on, the next reload retrying, so it never costs the process.
+// the store closed — the dedupe worker then holds the tenant's records on
+// the dedupe stage rather than publishing them un-deduped, since the files
+// asked for dedupe;
+// nested leaves the store closed the same way at boot too, for every tenant
+// with dedupe on, the next reload retrying, so it never costs the process.
 func (a *App) wirePebbleDedupe() error {
 	nested := a.tenants.Nested()
 	embedded := dedupe.NewEmbedded(a.cfg.DataDir)
@@ -827,6 +827,44 @@ func (a *App) wireIngestWorker() error {
 	return nil
 }
 
+// wireDedupeWorker registers the dedupe worker: the dedupe stage to the
+// dedupe store to the ingest queue. Under a sharded broker its processes
+// share the dedupe shards out as the ingest workers do the ingest shards,
+// through the same coordinator and under leases of their own.
+func (a *App) wireDedupeWorker() {
+	consumer := ingest.ConsumerSettings{AckWait: a.cfg.MQ.AckWait, MaxAckPending: a.cfg.MQ.MaxAckPending, Prefetch: a.cfg.MQ.Prefetch}
+	a.add(component{name: "dedupe worker", run: func(ctx context.Context) error {
+		var stage mq.ConsumerManager = a.mq.Dedupe()
+		if _, ok := stage.(mq.Sharded); ok {
+			var err error
+			if stage, err = ingest.ClaimUnits(stage, a.coord, ingest.ClaimConfig{
+				Stage: ingest.StageDedupe, Handover: consumer.AckWait, MaxHeld: consumer.MaxAckPending, SlotExpiry: consumer.AckWait,
+			}); err != nil {
+				return err
+			}
+		}
+		stop, failed, err := ingest.StartDedupeWorker(ctx, stage, a.mq,
+			func(id tenant.ID) dedupe.Deduplicator { return a.dedup.For(id) },
+			ingest.DedupeWorkerConfig{Shards: a.cfg.Dedupe.Shards, Lease: a.dedupeLease(), Consumer: consumer})
+		if err != nil {
+			return err
+		}
+		// As the ingest worker: one that ends on its own fails Run, and the
+		// supervisor's restart starts it again.
+		var workerErr error
+		select {
+		case <-ctx.Done():
+		case workerErr = <-failed:
+		}
+		shutCtx, cancel := a.shutdownContext()
+		defer cancel()
+		if err := stop(shutCtx); err != nil {
+			slog.Error("dedupe worker cleanup error", "error", err)
+		}
+		return workerErr
+	}})
+}
+
 // wireAuth builds the JWT middleware: one verifier per tenant being served,
 // from that tenant's auth block (jwks_url, jwt_secret, role_claim), with the
 // operator key from boot config shared by all. A tenant's verifier is
@@ -970,9 +1008,8 @@ func (a *App) wireReloadTriggers() {
 func (a *App) wireHTTP(authMW func(http.Handler) http.Handler) {
 	ingestHandler := api.NewIngestHandler(a.registryFor, a.mq)
 	ingestHandler.PolicySource = (*settings.Store).Policy
-	ingestHandler.Dedup = func(s *settings.Store) dedupe.Deduplicator { return a.dedup.For(s.Tenant()) }
+	ingestHandler.Dedupe = a.mq.Dedupe()
 	ingestHandler.DedupeSettings = (*settings.Store).DedupeFor
-	ingestHandler.DedupeLease = a.cfg.Dedupe.Lease
 
 	healthHandler := a.healthHandler()
 

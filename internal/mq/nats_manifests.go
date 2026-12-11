@@ -30,10 +30,15 @@ type NATSManifestOptions struct {
 	// rows its tenants share (default 15% of FileStore). It does not follow
 	// the partition count, so lowering N (a larger partition while the
 	// removed ones drain) never needs more store than before; at the defaults
-	// four partitions, the history and the DLQ reserve three quarters of
-	// FileStore, the quarter left being headroom for the Raft logs, the lease
+	// four partitions, the dedupe stream, the history and the DLQ reserve four
+	// fifths of FileStore, the fifth left being headroom for the Raft logs, the lease
 	// bucket and the store's own overhead.
 	PartitionMaxBytes int64
+	// DedupeMaxBytes caps the dedupe stream: the records of tenants with
+	// dedupe on that the dedupe workers have not checked yet, which is what
+	// a slow or unreachable dedupe store backs up (default a twentieth of
+	// FileStore).
+	DedupeMaxBytes int64
 	// MaxMsgsPerSubject caps one topic's backlog in a partition (default
 	// 1,000,000).
 	MaxMsgsPerSubject int64
@@ -60,18 +65,18 @@ const DefaultNATSFileStore int64 = 100 << 30
 // reserved is what the streams reserve on each server holding a replica of
 // every one: their max_bytes together.
 func (o NATSManifestOptions) reserved() int64 {
-	return int64(o.Topology.Partitions)*o.PartitionMaxBytes + o.HistoryMaxBytes + o.DLQMaxBytes
+	return int64(o.Topology.Partitions)*o.PartitionMaxBytes + o.DedupeMaxBytes + o.HistoryMaxBytes + o.DLQMaxBytes
 }
 
 // fits reports streams that together reserve more than the file store, which
 // the server would refuse one of.
 func (o NATSManifestOptions) fits() error {
-	if o.FileStore < 0 || o.PartitionMaxBytes <= 0 || o.HistoryMaxBytes <= 0 || o.DLQMaxBytes <= 0 {
+	if o.FileStore < 0 || o.PartitionMaxBytes <= 0 || o.DedupeMaxBytes <= 0 || o.HistoryMaxBytes <= 0 || o.DLQMaxBytes <= 0 {
 		return errors.New("the file store and every stream's max bytes must be positive")
 	}
 	if r := o.reserved(); r > o.FileStore {
-		return fmt.Errorf("the streams reserve %s (%d partitions of %s, history %s, dlq %s), more than the %s file store, and JetStream refuses a stream that does not fit: raise --file-store with the servers' volumes, or lower --partition-max-bytes",
-			FormatStoreSize(r), o.Topology.Partitions, FormatStoreSize(o.PartitionMaxBytes), FormatStoreSize(o.HistoryMaxBytes), FormatStoreSize(o.DLQMaxBytes), FormatStoreSize(o.FileStore))
+		return fmt.Errorf("the streams reserve %s (%d partitions of %s, dedupe %s, history %s, dlq %s), more than the %s file store, and JetStream refuses a stream that does not fit: raise --file-store with the servers' volumes, or lower --partition-max-bytes or --dedupe-max-bytes",
+			FormatStoreSize(r), o.Topology.Partitions, FormatStoreSize(o.PartitionMaxBytes), FormatStoreSize(o.DedupeMaxBytes), FormatStoreSize(o.HistoryMaxBytes), FormatStoreSize(o.DLQMaxBytes), FormatStoreSize(o.FileStore))
 	}
 	return nil
 }
@@ -138,6 +143,9 @@ func (o NATSManifestOptions) withDefaults() NATSManifestOptions {
 	}
 	if o.DLQMaxBytes == 0 {
 		o.DLQMaxBytes = o.FileStore / 20
+	}
+	if o.DedupeMaxBytes == 0 {
+		o.DedupeMaxBytes = o.FileStore / 20
 	}
 	if o.PartitionMaxBytes == 0 {
 		o.PartitionMaxBytes = o.FileStore / 100 * 15
@@ -230,8 +238,8 @@ func nackDuration(d time.Duration) string {
 }
 
 // natsManifestObjects is the topology as nack CRs: each partition and its
-// shard durables, then the history, the dead-letter stream and the lease
-// bucket.
+// shard durables, the dedupe stream and its dedupe shards' durables, then
+// the history, the dead-letter stream and the lease bucket.
 func natsManifestObjects(o NATSManifestOptions) []nackObject {
 	o = o.withDefaults()
 	t := o.Topology
@@ -287,6 +295,46 @@ func natsManifestObjects(o NATSManifestOptions) []nackObject {
 			})
 		}
 	}
+	dedupeStream := t.streamName("DEDUPE")
+	objs = append(objs, nackObject{
+		APIVersion: "jetstream.nats.io/v1beta2", Kind: "Stream", Metadata: nackMetadata{Name: lower("dedupe")},
+		Spec: nackStream{
+			Name:              dedupeStream,
+			Subjects:          []string{natsDedupeSubjects(t.Prefix)},
+			Retention:         "workqueue",
+			Discard:           "new",
+			DiscardPerSubject: true,
+			MaxBytes:          o.DedupeMaxBytes,
+			MaxMsgsPerSubject: o.MaxMsgsPerSubject,
+			Storage:           "file",
+			Replicas:          o.Replicas,
+			DuplicateWindow:   nackDuration(max(2*time.Minute, t.minDuplicateWindow())),
+			DenyPurge:         true,
+			DenyDelete:        true,
+			Metadata:          map[string]string{"wavehouse.dev/dedupe-shards": strconv.Itoa(t.DedupeShards)},
+			PreventDelete:     true,
+		},
+	})
+	for sh := range t.DedupeShards {
+		objs = append(objs, nackObject{
+			APIVersion: "jetstream.nats.io/v1beta2", Kind: "Consumer",
+			Metadata: nackMetadata{Name: lower("dedupe-" + strconv.Itoa(sh))},
+			Spec: nackConsumer{
+				StreamName:     dedupeStream,
+				DurableName:    natsShardDurable(t.DedupeConsumer, sh),
+				DeliverPolicy:  "all",
+				AckPolicy:      "explicit",
+				AckWait:        nackDuration(t.AckWait),
+				MaxDeliver:     -1,
+				MaxAckPending:  -1,
+				FilterSubject:  natsDedupeShardFilter(t.Prefix, sh),
+				PriorityPolicy: "pinned_client",
+				PriorityGroups: []string{natsPriorityGroup},
+				PinnedTTL:      nackDuration(o.PinnedTTL),
+				PreventDelete:  true,
+			},
+		})
+	}
 	objs = append(objs, nackObject{
 		APIVersion: "jetstream.nats.io/v1beta2", Kind: "Stream", Metadata: nackMetadata{Name: lower("history")},
 		Spec: nackStream{
@@ -331,6 +379,15 @@ func manifestFlags(o NATSManifestOptions) string {
 	if t.IngestConsumer != DefaultNATSIngestConsumer {
 		flags += " --ingest-consumer " + t.IngestConsumer
 	}
+	if t.DedupeShards != DefaultNATSDedupeShards {
+		flags += " --dedupe-shards " + strconv.Itoa(t.DedupeShards)
+	}
+	if t.DedupeConsumer != DefaultNATSDedupeConsumer {
+		flags += " --dedupe-consumer " + t.DedupeConsumer
+	}
+	if o.DedupeMaxBytes != o.FileStore/20 {
+		flags += " --dedupe-max-bytes " + FormatStoreSize(o.DedupeMaxBytes)
+	}
 	if t.HistoryStream != t.streamName("HISTORY") {
 		flags += " --history-stream " + t.HistoryStream
 	}
@@ -364,9 +421,11 @@ func WriteNATSManifests(w io.Writer, o NATSManifestOptions) error {
 # %d ingest partition(s) with work-queue retention, each split into %d shards
 # with a pinned-client durable per shard (%s-<shard>), republishing every row
 # it stores to the live subject (%s, which no stream holds) and allowing
-# direct gets; the %s history stream, which the ingest workers record every
-# written row on; the dead-letter stream; and the %s KV bucket that
-# coord.backend=nats holds its leases in.
+# direct gets; the dedupe stream, where the records of tenants with dedupe on
+# wait for the dedupe workers, split into %d dedupe shard(s) with a
+# pinned-client durable each (%s-<shard>); the %s history stream, which the
+# ingest workers record every written row on; the dead-letter stream; and the
+# %s KV bucket that coord.backend=nats holds its leases in.
 # Generated by: wavehouse mq manifests %s
 # Sized for a JetStream file store (max_file_store) of %s on every server:
 # the streams' maxBytes reserve %s of it, and JetStream refuses a stream that
@@ -379,7 +438,7 @@ func WriteNATSManifests(w io.Writer, o NATSManifestOptions) error {
 # a partition keeps every row until the ingest worker acks it, even while its
 # durable is missing, and the history is best effort (a row written while it
 # is unavailable reaches ClickHouse but not SSE replay).
-`, t.Partitions, t.Shards, t.IngestConsumer, natsLiveSubjects(t.Prefix), t.HistoryStream, t.coordBucket(), manifestFlags(o), FormatStoreSize(o.FileStore), FormatStoreSize(o.reserved()), nackDuration(o.HistoryMaxAge)); err != nil {
+`, t.Partitions, t.Shards, t.IngestConsumer, natsLiveSubjects(t.Prefix), t.DedupeShards, t.DedupeConsumer, t.HistoryStream, t.coordBucket(), manifestFlags(o), FormatStoreSize(o.FileStore), FormatStoreSize(o.reserved()), nackDuration(o.HistoryMaxAge)); err != nil {
 		return err
 	}
 	enc := yaml.NewEncoder(w)
@@ -446,7 +505,7 @@ func natsPermissions(t NATSTopology, domain string) natsPermissionSet {
 		}
 		return out
 	}
-	allow := []string{t.Prefix + ".ingest.>", natsHistorySubjects(t.Prefix), t.Prefix + ".dlq.>"}
+	allow := []string{t.Prefix + ".ingest.>", natsDedupeSubjects(t.Prefix), natsHistorySubjects(t.Prefix), t.Prefix + ".dlq.>"}
 	allow = append(allow, api("INFO", "STREAM.NAMES", "STREAM.INFO.*", "CONSUMER.INFO.*.*", "CONSUMER.NAMES.*")...)
 	allow = append(allow, api("DIRECT.GET.*", "STREAM.MSG.GET.*")...)
 	// One entry per shard durable: a NATS wildcard is a whole token, so
@@ -455,6 +514,9 @@ func natsPermissions(t NATSTopology, domain string) natsPermissionSet {
 	for _, verb := range []string{"MSG.NEXT", "UNPIN", "RESET"} {
 		for s := range t.Shards {
 			allow = append(allow, api("CONSUMER."+verb+".*."+natsShardDurable(t.IngestConsumer, s))...)
+		}
+		for s := range t.DedupeShards {
+			allow = append(allow, api("CONSUMER."+verb+".*."+natsShardDurable(t.DedupeConsumer, s))...)
 		}
 	}
 	// An ack goes to the reply subject the server delivered the row with:
@@ -466,6 +528,9 @@ func natsPermissions(t NATSTopology, domain string) natsPermissionSet {
 	}
 	for s := range t.Shards {
 		allow = append(allow, "$JS.ACK.*.*.*."+natsShardDurable(t.IngestConsumer, s)+".>")
+	}
+	for s := range t.DedupeShards {
+		allow = append(allow, "$JS.ACK.*."+natsShardDurable(t.DedupeConsumer, s)+".>", "$JS.ACK.*.*.*."+natsShardDurable(t.DedupeConsumer, s)+".>")
 	}
 	allow = append(allow, api("CONSUMER.CREATE."+h+".>", "CONSUMER.MSG.NEXT."+h+".>", "CONSUMER.DELETE."+h+".>")...)
 	lease := "$KV." + kv + "." + leaseKeyPrefix + ">"

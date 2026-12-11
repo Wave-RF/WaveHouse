@@ -72,7 +72,11 @@ import (
 // unit's share. The process holds about max(MaxHeld, units × two
 // prefetches) at most.
 const (
-	memberLeasePrefix = "ingest.m"
+	// StageIngest and StageDedupe name the two queues whose units are
+	// claimed: the name leads each one's membership leases (<stage>.m<slot>),
+	// its metrics (wavehouse_<stage>_shard…) and its log lines.
+	StageIngest = "ingest"
+	StageDedupe = "dedupe"
 
 	defaultUnownedEvery = 15 * time.Second
 	// settlePoll is how often a handover checks its rows have settled.
@@ -95,10 +99,13 @@ const (
 	orphanWait = 30 * time.Second
 )
 
-func memberLease(j int) string { return memberLeasePrefix + strconv.Itoa(j) }
+func memberLease(stage string, j int) string { return stage + ".m" + strconv.Itoa(j) }
 
 // ClaimConfig tunes ClaimShards.
 type ClaimConfig struct {
+	// Stage names the queue whose units are claimed; default StageIngest.
+	// Two stages claimed through one coordinator never share a lease.
+	Stage string
 	// Every is how often membership is read and units claimed or given up;
 	// default coord.RetryPeriod.
 	Every time.Duration
@@ -120,9 +127,9 @@ type ClaimConfig struct {
 	SlotExpiry time.Duration
 }
 
-// shardedQueue is a queue ClaimShards can share out.
+// shardedQueue is a queue whose units can be shared out.
 type shardedQueue interface {
-	Queue
+	mq.ConsumerManager
 	mq.Sharded
 }
 
@@ -134,9 +141,31 @@ func ClaimShards(q Queue, c coord.Coordinator, cfg ClaimConfig) (Queue, error) {
 	if !ok {
 		return nil, fmt.Errorf("shard claims need a sharded queue, got %T", q)
 	}
+	cl, err := claimUnits(sq, c, cfg)
+	if err != nil {
+		return nil, err
+	}
+	cl.Queue = q
+	return cl, nil
+}
+
+// ClaimUnits is ClaimShards for a queue that is only consumed, the dedupe
+// stage: its consumer takes only the units this process is assigned.
+func ClaimUnits(q mq.ConsumerManager, c coord.Coordinator, cfg ClaimConfig) (mq.ConsumerManager, error) {
+	sq, ok := q.(shardedQueue)
+	if !ok {
+		return nil, fmt.Errorf("shard claims need a sharded queue, got %T", q)
+	}
+	return claimUnits(sq, c, cfg)
+}
+
+func claimUnits(sq shardedQueue, c coord.Coordinator, cfg ClaimConfig) (*claimingQueue, error) {
 	obs, ok := c.(coord.Observer)
 	if !ok {
 		return nil, fmt.Errorf("shard claims need a coordinator that observes leases, got %T", c)
+	}
+	if cfg.Stage == "" {
+		cfg.Stage = StageIngest
 	}
 	if cfg.Every <= 0 {
 		cfg.Every = coord.RetryPeriod
@@ -153,15 +182,18 @@ func ClaimShards(q Queue, c coord.Coordinator, cfg ClaimConfig) (Queue, error) {
 	if cfg.SlotExpiry <= 0 {
 		cfg.SlotExpiry = mq.DefaultAckWait
 	}
-	return &claimingQueue{Queue: q, sq: sq, c: c, obs: obs, cfg: cfg}, nil
+	return &claimingQueue{sq: sq, c: c, obs: obs, cfg: cfg, metrics: claimMetricsFor(cfg.Stage)}, nil
 }
 
 type claimingQueue struct {
+	// Queue is the rest of an ingest queue (ClaimShards); nil for a queue
+	// that is only consumed (ClaimUnits).
 	Queue
-	sq  shardedQueue
-	c   coord.Coordinator
-	obs coord.Observer
-	cfg ClaimConfig
+	sq      shardedQueue
+	c       coord.Coordinator
+	obs     coord.Observer
+	cfg     ClaimConfig
+	metrics *claimMetrics
 }
 
 // RetryNow implements mq.Retrier where the queue does; 0 where it does not.
@@ -219,9 +251,9 @@ func (c *claimingConsumer) Consume(handler func(*mq.Message), prefetch int) (fun
 	}
 	var err error
 	if l.gauges, err = registerClaimGauges(l); err != nil {
-		slog.Warn("ingest: shard claim gauges not registered", "error", err)
+		slog.Warn(l.q.cfg.Stage+": shard claim gauges not registered", "error", err)
 	}
-	observability.ZeroCounter(claimEvents, 0, observability.LabelSets(observability.Values("event", claimEventNames...))...)
+	observability.ZeroCounter(c.q.metrics.events, 0, observability.LabelSets(observability.Values("event", claimEventNames...))...)
 	c.loop.Store(l)
 	go func() {
 		defer observability.Crash("shard_claims")
@@ -343,7 +375,7 @@ func (l *claimLoop) tick() {
 	}
 	live, err := l.readMembers(ctx)
 	if err != nil {
-		l.warn("ingest: could not read the shard claim membership", err)
+		l.warn(l.q.cfg.Stage+": could not read the shard claim membership", err)
 		return
 	}
 	l.membersGauge.Store(int64(len(live)))
@@ -397,7 +429,7 @@ func (l *claimLoop) readMembers(ctx context.Context) ([]int, error) {
 		wg.Go(func() {
 			defer observability.Crash("shard_claims")
 			defer func() { <-sem }()
-			held[j], errs[j] = l.q.obs.Held(ctx, memberLease(j))
+			held[j], errs[j] = l.q.obs.Held(ctx, memberLease(l.q.cfg.Stage, j))
 		})
 	}
 	wg.Wait()
@@ -421,8 +453,8 @@ func (l *claimLoop) reap() {
 	}
 	select {
 	case <-l.member.Done():
-		slog.Warn("ingest: lost the shard claim membership lease; giving up every shard", "slot", l.slot, "error", l.member.Err())
-		claimEvents.Add(context.Background(), 1, eventAttr("lost"))
+		slog.Warn(l.q.cfg.Stage+": lost the shard claim membership lease; giving up every shard", "slot", l.slot, "error", l.member.Err())
+		l.q.metrics.events.Add(context.Background(), 1, eventAttr("lost"))
 		l.member = nil
 	default:
 	}
@@ -432,17 +464,17 @@ func (l *claimLoop) reap() {
 // or on an error, the process stays a member of none this tick.
 func (l *claimLoop) joinMembers(ctx context.Context) {
 	for j := range l.slots {
-		term, err := l.q.c.TryAcquire(ctx, memberLease(j))
+		term, err := l.q.c.TryAcquire(ctx, memberLease(l.q.cfg.Stage, j))
 		switch {
 		case err == nil:
 			l.member, l.slot = term, j
-			slog.Info("ingest: joined the shard claim membership", "slot", j)
+			slog.Info(l.q.cfg.Stage+": joined the shard claim membership", "slot", j)
 			return
 		case errors.Is(err, coord.ErrHeld):
 		case errors.Is(err, coord.ErrClosed):
 			return
 		default:
-			l.warn("ingest: could not join the shard claim membership", err)
+			l.warn(l.q.cfg.Stage+": could not join the shard claim membership", err)
 			return
 		}
 	}
@@ -493,16 +525,16 @@ func (l *claimLoop) take(ctx context.Context, targets map[string]bool, count int
 				continue // its pin has not lapsed yet, or it was active too recently
 			case errors.Is(err, mq.ErrUnitHeld):
 			case err != nil:
-				l.warn("ingest: could not take over a shard's unsettled rows; they come back after ack_wait", err)
+				l.warn(l.q.cfg.Stage+": could not take over a shard's unsettled rows; they come back after ack_wait", err)
 			case reset:
-				claimEvents.Add(context.Background(), 1, eventAttr("reset"))
-				slog.Info("ingest: took over a shard's unsettled rows", "unit", u, "waited", time.Since(since).Round(time.Millisecond))
+				l.q.metrics.events.Add(context.Background(), 1, eventAttr("reset"))
+				slog.Info(l.q.cfg.Stage+": took over a shard's unsettled rows", "unit", u, "waited", time.Since(since).Round(time.Millisecond))
 			}
 			delete(l.orphaned, u)
 		}
 		if err := l.open(u, count); err != nil {
 			if !l.configured[u] {
-				slog.Info("ingest: could not bind a shard durable outside the configured ones", "unit", u, "error", err)
+				slog.Info(l.q.cfg.Stage+": could not bind a shard durable outside the configured ones", "unit", u, "error", err)
 				continue
 			}
 			if errors.Is(err, mq.ErrConsumerNotFound) || errors.Is(err, mq.ErrConsumerMismatch) {
@@ -516,7 +548,7 @@ func (l *claimLoop) take(ctx context.Context, targets map[string]bool, count int
 			// consumer leader moves) is tried again next tick; the unit
 			// shows as unowned meanwhile, and a failure that lasts logs an
 			// error.
-			claimEvents.Add(context.Background(), 1, eventAttr("bind_failed"))
+			l.q.metrics.events.Add(context.Background(), 1, eventAttr("bind_failed"))
 			since, ok := l.unbound[u]
 			if !ok {
 				since = time.Now()
@@ -524,9 +556,9 @@ func (l *claimLoop) take(ctx context.Context, targets map[string]bool, count int
 			}
 			err = fmt.Errorf("shard %s: %w", u, err)
 			if unbound := time.Since(since); unbound >= bindEscalate && l.ctx.Err() == nil {
-				slog.Error("ingest: a shard has not been bound for a while; its rows wait", "unbound_for", unbound.Round(time.Second), "error", err)
+				slog.Error(l.q.cfg.Stage+": a shard has not been bound for a while; its rows wait", "unbound_for", unbound.Round(time.Second), "error", err)
 			} else {
-				l.warn("ingest: could not bind a shard; trying again next tick", err)
+				l.warn(l.q.cfg.Stage+": could not bind a shard; trying again next tick", err)
 			}
 			continue
 		}
@@ -584,8 +616,8 @@ func (l *claimLoop) open(u string, count int) error {
 	cl.stopFn = stop
 	l.owned[u] = cl
 	l.watch(cl, failed)
-	claimEvents.Add(context.Background(), 1, eventAttr("taken"))
-	slog.Info("ingest: took a shard", "unit", u, "slot", l.slot)
+	l.q.metrics.events.Add(context.Background(), 1, eventAttr("taken"))
+	slog.Info(l.q.cfg.Stage+": took a shard", "unit", u, "slot", l.slot)
 	return nil
 }
 
@@ -597,7 +629,7 @@ func (l *claimLoop) watch(cl *claim, failed <-chan error) {
 		select {
 		case err := <-failed:
 			if !l.configured[cl.unit] {
-				slog.Info("ingest: stopped draining a shard outside the configured ones", "unit", cl.unit, "reason", err)
+				slog.Info(l.q.cfg.Stage+": stopped draining a shard outside the configured ones", "unit", cl.unit, "reason", err)
 				return
 			}
 			l.fail(fmt.Errorf("shard %s: %w", cl.unit, err))
@@ -621,8 +653,8 @@ wait:
 		select {
 		case <-poll.C:
 		case <-deadline:
-			claimEvents.Add(context.Background(), 1, eventAttr("handover_timeout"))
-			slog.Warn("ingest: handing a shard on before its rows settled", "unit", cl.unit, "unsettled", cl.inflight.Load())
+			l.q.metrics.events.Add(context.Background(), 1, eventAttr("handover_timeout"))
+			slog.Warn(l.q.cfg.Stage+": handing a shard on before its rows settled", "unit", cl.unit, "unsettled", cl.inflight.Load())
 			break wait
 		case <-l.quit:
 			break wait
@@ -632,9 +664,9 @@ wait:
 	l.mu.Lock()
 	delete(l.releasing, cl.unit)
 	l.mu.Unlock()
-	handoverSeconds.Record(context.Background(), time.Since(began).Seconds())
-	claimEvents.Add(context.Background(), 1, eventAttr("released"))
-	slog.Info("ingest: handed a shard on", "unit", cl.unit, "took", time.Since(began).Round(time.Millisecond))
+	l.q.metrics.handover.Record(context.Background(), time.Since(began).Seconds())
+	l.q.metrics.events.Add(context.Background(), 1, eventAttr("released"))
+	slog.Info(l.q.cfg.Stage+": handed a shard on", "unit", cl.unit, "took", time.Since(began).Round(time.Millisecond))
 }
 
 // release gives cl's unit up at the broker, best effort: a pin not released
@@ -647,7 +679,7 @@ func (l *claimLoop) release(cl *claim) {
 	ctx, cancel := context.WithTimeout(context.Background(), releaseWait)
 	defer cancel()
 	if err := r.Release(ctx); err != nil {
-		slog.Warn("ingest: could not release a shard; its pin lapses on its own", "unit", cl.unit, "error", err)
+		slog.Warn(l.q.cfg.Stage+": could not release a shard; its pin lapses on its own", "unit", cl.unit, "error", err)
 	}
 }
 
@@ -663,7 +695,7 @@ func (l *claimLoop) readUnowned() {
 	defer cancel()
 	states, err := l.q.sq.UnitStates(ctx)
 	if err != nil {
-		l.warn("ingest: could not read the shards' backlogs", err)
+		l.warn(l.q.cfg.Stage+": could not read the shards' backlogs", err)
 		return
 	}
 	l.lastUnowned = time.Now()
@@ -734,7 +766,7 @@ func (l *claimLoop) stop() {
 				defer observability.Crash("shard_claims", slog.String("unit", cl.unit))
 				l.release(cl)
 			})
-			claimEvents.Add(context.Background(), 1, eventAttr("released"))
+			l.q.metrics.events.Add(context.Background(), 1, eventAttr("released"))
 		}
 		releases.Wait()
 		clear(l.owned)
@@ -742,7 +774,7 @@ func (l *claimLoop) stop() {
 		if l.member != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), releaseWait)
 			if err := l.member.Resign(ctx); err != nil {
-				slog.Warn("ingest: resign failed; the lease runs out on its own", "lease", l.member.Name(), "error", err)
+				slog.Warn(l.q.cfg.Stage+": resign failed; the lease runs out on its own", "lease", l.member.Name(), "error", err)
 			}
 			cancel()
 		}
@@ -752,19 +784,52 @@ func (l *claimLoop) stop() {
 	})
 }
 
+// claimMetrics is one stage's claim counter and handover histogram.
+type claimMetrics struct {
+	events   metric.Int64Counter
+	handover metric.Float64Histogram
+}
+
 var (
-	claimEvents, _ = otel.Meter("wavehouse-ingest").Int64Counter(
-		"wavehouse_ingest_shard_events_total",
+	claimMetricsMu sync.Mutex
+	claimMetricSet = map[string]*claimMetrics{}
+)
+
+// claimMetricsFor is stage's instruments, made once: wavehouse_<stage>_shard_events_total
+// and wavehouse_<stage>_shard_handover_seconds.
+func claimMetricsFor(stage string) *claimMetrics {
+	claimMetricsMu.Lock()
+	defer claimMetricsMu.Unlock()
+	if m := claimMetricSet[stage]; m != nil {
+		return m
+	}
+	m := &claimMetrics{}
+	m.events, _ = otel.Meter("wavehouse-ingest").Int64Counter(
+		"wavehouse_"+stage+"_shard_events_total",
 		metric.WithDescription("Shard claim events in this process: taken, released (handed on or stopped), reset (a dead owner's unsettled rows redelivered at takeover), handover_timeout (released before its rows settled), lost (the membership lease ended under it), bind_failed (a shard could not be bound; tried again next tick)"),
 	)
-	handoverSeconds, _ = otel.Meter("wavehouse-ingest").Float64Histogram(
-		"wavehouse_ingest_shard_handover_seconds",
-		metric.WithDescription("Time from giving a shard up to releasing it: the drain of what it had delivered"),
-		metric.WithUnit("s"),
-		// One 50 ms poll up to twice the one-minute handover bound.
-		metric.WithExplicitBucketBoundaries(.05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120),
-	)
-)
+	// Each stage's histogram is named by a literal, which the check that
+	// every seconds histogram declares its buckets reads.
+	if stage == StageDedupe {
+		m.handover, _ = otel.Meter("wavehouse-ingest").Float64Histogram(
+			"wavehouse_dedupe_shard_handover_seconds",
+			metric.WithDescription("Time from giving a dedupe shard up to releasing it: the drain of what it had delivered"),
+			metric.WithUnit("s"),
+			// One 50 ms poll up to twice the one-minute handover bound.
+			metric.WithExplicitBucketBoundaries(.05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120),
+		)
+	} else {
+		m.handover, _ = otel.Meter("wavehouse-ingest").Float64Histogram(
+			"wavehouse_ingest_shard_handover_seconds",
+			metric.WithDescription("Time from giving a shard up to releasing it: the drain of what it had delivered"),
+			metric.WithUnit("s"),
+			// One 50 ms poll up to twice the one-minute handover bound.
+			metric.WithExplicitBucketBoundaries(.05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120),
+		)
+	}
+	claimMetricSet[stage] = m
+	return m
+}
 
 // claimMeter is the meter the claim gauges register on (tests substitute
 // their own rather than the global provider, which binds only once).
@@ -783,42 +848,42 @@ func eventAttr(event string) metric.AddOption {
 // with one made after.
 func registerClaimGauges(l *claimLoop) (metric.Registration, error) {
 	meter := claimMeter()
-	owned, err := meter.Int64ObservableGauge("wavehouse_ingest_shards_owned",
+	owned, err := meter.Int64ObservableGauge("wavehouse_"+l.q.cfg.Stage+"_shards_owned",
 		metric.WithDescription("Shards this process holds and consumes"))
 	if err != nil {
 		return nil, err
 	}
-	members, err := meter.Int64ObservableGauge("wavehouse_ingest_shard_members",
-		metric.WithDescription("Ingest processes this process last counted sharing the shards"))
+	members, err := meter.Int64ObservableGauge("wavehouse_"+l.q.cfg.Stage+"_shard_members",
+		metric.WithDescription("Processes this process last counted sharing the stage's shards"))
 	if err != nil {
 		return nil, err
 	}
-	unowned, err := meter.Int64ObservableGauge("wavehouse_ingest_shards_unowned",
+	unowned, err := meter.Int64ObservableGauge("wavehouse_"+l.q.cfg.Stage+"_shards_unowned",
 		metric.WithDescription("Shards with rows waiting that no process holds, as the lowest-ranked member last counted them; the other members report nothing"))
 	if err != nil {
 		return nil, err
 	}
-	held, err := meter.Int64ObservableGauge("wavehouse_ingest_rows_held",
+	held, err := meter.Int64ObservableGauge("wavehouse_"+l.q.cfg.Stage+"_rows_held",
 		metric.WithDescription("Rows this process holds delivered and not yet acked or nacked, across its shards"))
 	if err != nil {
 		return nil, err
 	}
-	ownedShard, err := meter.Int64ObservableGauge("wavehouse_ingest_shard_owned",
+	ownedShard, err := meter.Int64ObservableGauge("wavehouse_"+l.q.cfg.Stage+"_shard_owned",
 		metric.WithDescription("1 for each shard this process holds and consumes"))
 	if err != nil {
 		return nil, err
 	}
-	pending, err := meter.Int64ObservableGauge("wavehouse_ingest_shard_pending",
+	pending, err := meter.Int64ObservableGauge("wavehouse_"+l.q.cfg.Stage+"_shard_pending",
 		metric.WithDescription("Rows stored on the shard and not yet delivered to any process, as the lowest-ranked member last read it; the other members report nothing"))
 	if err != nil {
 		return nil, err
 	}
-	ackPending, err := meter.Int64ObservableGauge("wavehouse_ingest_shard_ack_pending",
+	ackPending, err := meter.Int64ObservableGauge("wavehouse_"+l.q.cfg.Stage+"_shard_ack_pending",
 		metric.WithDescription("Rows delivered from the shard and not yet acked, the ones handed back and waiting to be delivered again among them, as the lowest-ranked member last read it. A shard durable has no cap on them, so the rows one tenant's ClickHouse refuses wait here without stopping the shard's other tables"))
 	if err != nil {
 		return nil, err
 	}
-	redelivered, err := meter.Int64ObservableGauge("wavehouse_ingest_shard_redelivered",
+	redelivered, err := meter.Int64ObservableGauge("wavehouse_"+l.q.cfg.Stage+"_shard_redelivered",
 		metric.WithDescription("Rows delivered from the shard more than once and not yet acked, as the lowest-ranked member last read it: rows being retried, or taken over from a process that died"))
 	if err != nil {
 		return nil, err

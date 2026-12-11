@@ -53,6 +53,9 @@ func (t Topic) key() string {
 type Message struct {
 	Ctx  context.Context
 	Data []byte
+	// Headers is the headers the message was published with (WithHeader),
+	// the broker's own among them; nil when the broker delivered none.
+	Headers Headers
 	// Timestamp is when this process received the message from the broker:
 	// the nearest it has to the delivery its ack wait counts from. On an
 	// external NATS that is the fetch, before the message's wait for the
@@ -203,9 +206,7 @@ var ErrQueueFull = errors.New("ingest queue is full")
 
 // ErrUnavailable is returned when the broker cannot be reached or does not
 // answer in time — a transient failure, not a refusal, that the API turns
-// into a 503. Retry-After is the dedupe lease, rounded up to whole seconds,
-// when the record held a claim (so an obedient client waits out the window
-// instead of retrying straight into it), else a flat few seconds. Only a
+// into a 503 with a Retry-After of a few seconds. Only a
 // backend whose broker is out of process returns it; the embedded one's
 // publish failures are plain errors.
 var ErrUnavailable = errors.New("message queue unavailable")
@@ -219,6 +220,25 @@ type Publisher interface {
 	// when the broker cannot take it now.
 	Publish(ctx context.Context, topic Topic, data []byte, opts ...PublishOpt) error
 	Close() error
+}
+
+// Stage is the dedupe stage: the queue ahead of the ingest queue that holds
+// the records of tenants with dedupe on, from the request that accepted them
+// until the dedupe worker has checked their ids against the store and
+// published the ones it had not seen to the ingest queue. A record on it is
+// not on the live feed, in the history or within a replay's reach: it is
+// none of those until the ingest queue stores it.
+//
+// The stage is split into dedupe shards, and a tenant's table belongs to one
+// (dedupe.ShardOf): its records are delivered in the order the stage stored
+// them, to one consumer at a time. How the shards map to queues is the
+// implementation's.
+type Stage interface {
+	// Publish stores data as one record on topic's dedupe shard. Its errors
+	// are Publisher.Publish's.
+	Publish(ctx context.Context, topic Topic, data []byte, opts ...PublishOpt) error
+	// CreateConsumer is ConsumerManager's, over the stage.
+	ConsumerManager
 }
 
 // Subscriber is the live feed: every event the ingest queue accepts, across
@@ -525,6 +545,9 @@ type Broker interface {
 	// the broker's operator sizes only records the window, and warns when the
 	// history keeps less.
 	SetReplayWindow(ctx context.Context, id tenant.ID, window time.Duration) error
+	// Dedupe is the dedupe stage, which every broker has; a broker whose
+	// queues are split into units returns one that is Sharded too.
+	Dedupe() Stage
 	// Stats reports the broker counters the system gauges observe.
 	Stats() (observability.MQStats, error)
 }

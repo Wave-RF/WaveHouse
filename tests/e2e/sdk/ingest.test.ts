@@ -141,8 +141,10 @@ describe("Ingest", () => {
       user_id: "dupe-test",
       source: "web",
     });
+    // Accepted like the first: the id is checked after the request answers,
+    // and the repeat is dropped then.
     expect(result2.error).toBeNull();
-    expect(result2.data).toMatchObject({ duplicate: true });
+    expect(result2.data).toMatchObject({ ok: true });
 
     // Poll ClickHouse — on cold-start the pipeline may take longer than 4s
     await waitForCondition(async (signal) => {
