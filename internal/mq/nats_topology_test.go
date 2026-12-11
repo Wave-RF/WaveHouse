@@ -46,7 +46,7 @@ func replicaWarnings(findings []Finding) bool {
 			return false
 		}
 	}
-	return len(findings) == shippedSpec.Partitions+2
+	return len(findings) == shippedSpec.Partitions+3 // the partitions, the dedupe stream, the history and the DLQ
 }
 
 // The shipped manifests pass the verifier, run as the wavehouse user with
@@ -64,7 +64,7 @@ func TestVerifyNATSTopology_ShippedManifestsPass(t *testing.T) {
 	findings, err = verifyNATSTopology(t.Context(), js, coordSpec, nil)
 	require.NoError(t, err)
 	findings = withoutVersionAdvisory(findings)
-	require.Len(t, findings, shippedSpec.Partitions+3, "findings: %v", findings)
+	require.Len(t, findings, shippedSpec.Partitions+4, "findings: %v", findings)
 	last := findings[len(findings)-1]
 	assert.Equal(t, "kv bucket wh_coord", last.Object)
 	assert.Equal(t, "num_replicas", last.Field)
@@ -80,6 +80,8 @@ func TestVerifyNATSTopology_Findings(t *testing.T) {
 		p0      = "WH_INGEST_0"
 		history = "WH_HISTORY"
 		dlq     = "WH_DLQ"
+
+		dedupeStream = "WH_DEDUPE"
 	)
 	// Four partitions, as shipped, of two shards: fewer consumers to create
 	// per case.
@@ -107,6 +109,33 @@ func TestVerifyNATSTopology_Findings(t *testing.T) {
 		spec   NATSTopology
 		want   want
 	}{
+		// The dedupe stream and its dedupe shards' durables.
+		{"dedupe stream missing", func(_ *testing.T, tp *fixtureTopology) { tp.drop(dedupeStream) }, spec, req("dedupe stream", "subjects")},
+		{"dedupe subjects", stream(dedupeStream, func(s *jetstream.StreamConfig) { s.Subjects = []string{"wh.dedupe.0.>"} }), spec, req(dedupeStream, "subjects")},
+		{"dedupe retention", stream(dedupeStream, func(s *jetstream.StreamConfig) { s.Retention = jetstream.LimitsPolicy }), spec, req(dedupeStream, "retention")},
+		{"dedupe republish", stream(dedupeStream, func(s *jetstream.StreamConfig) {
+			s.RePublish = &jetstream.RePublish{Source: "wh.dedupe.>", Destination: "wh.live.>"}
+		}), spec, want{FindingRequired, dedupeStream, "republish", "not yet deduped"}},
+		{"dedupe discard", stream(dedupeStream, func(s *jetstream.StreamConfig) {
+			s.Discard, s.DiscardNewPerSubject = jetstream.DiscardOld, false
+		}), spec, req(dedupeStream, "discard")},
+		{"dedupe max bytes", stream(dedupeStream, func(s *jetstream.StreamConfig) { s.MaxBytes = -1 }), spec, req(dedupeStream, "max_bytes")},
+		{"dedupe max age", stream(dedupeStream, func(s *jetstream.StreamConfig) { s.MaxAge = time.Hour }), spec, req(dedupeStream, "max_age")},
+		{"dedupe duplicate window", stream(dedupeStream, func(s *jetstream.StreamConfig) { s.Duplicates = time.Second }), spec, req(dedupeStream, "duplicate_window")},
+		{
+			"dedupe shard count", stream(dedupeStream, func(s *jetstream.StreamConfig) { s.Metadata["wavehouse.dev/dedupe-shards"] = "4" }), spec,
+			want{FindingRequired, dedupeStream, "metadata", "dedupe.shards must match"},
+		},
+		{"dedupe shard count unnamed", stream(dedupeStream, func(s *jetstream.StreamConfig) { delete(s.Metadata, "wavehouse.dev/dedupe-shards") }), spec, rec(dedupeStream, "metadata")},
+		{"dedupe durable missing", func(_ *testing.T, tp *fixtureTopology) { tp.Consumers[dedupeStream] = nil }, spec, req(dedupeStream+"/wh-dedupe-0", "durable_name")},
+		{"dedupe durable capped", func(t *testing.T, tp *fixtureTopology) { tp.dedupeConsumer(t).MaxAckPending = 1000 }, spec, req(dedupeStream+"/wh-dedupe-0", "max_ack_pending")},
+		{"dedupe durable filter", func(t *testing.T, tp *fixtureTopology) { tp.dedupeConsumer(t).FilterSubject = "wh.dedupe.>" }, spec, req(dedupeStream+"/wh-dedupe-0", "filter_subject")},
+		{"dedupe more shards configured", nil, func() NATSTopology { s := spec; s.DedupeShards = 2; return s }(), req(dedupeStream+"/wh-dedupe-1", "durable_name")},
+		{"dedupe durable past the count", func(_ *testing.T, tp *fixtureTopology) {
+			extra := tp.Consumers[dedupeStream][0]
+			extra.Durable, extra.Name, extra.FilterSubject = "wh-dedupe-3", "wh-dedupe-3", "wh.dedupe.3.>"
+			tp.Consumers[dedupeStream] = append(tp.Consumers[dedupeStream], extra)
+		}, spec, rec(dedupeStream+"/wh-dedupe-3", "durable_name")},
 		// Ingest partitions.
 		{"partition missing", func(_ *testing.T, tp *fixtureTopology) { tp.drop(p0) }, spec, req("ingest partition 0", "subjects")},
 		{"partition subjects", stream(p0, func(s *jetstream.StreamConfig) { s.Subjects = []string{"wh.ingest.0.*"} }), spec, req(p0, "subjects")},

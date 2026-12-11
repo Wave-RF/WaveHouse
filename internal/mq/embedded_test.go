@@ -1403,10 +1403,13 @@ func TestNewEmbedded_ASplitQueueIsAppliedAgainAtBoot(t *testing.T) {
 	dir := storedir.New(t)
 	first, err := NewEmbedded(dir)
 	require.NoError(t, err)
-	for _, id := range []tenant.ID{"split", "gone", "unrecorded", "narrow", "guarded"} {
+	for _, id := range []tenant.ID{"split", "gone", "unrecorded", "narrow", "guarded", "unstaged", "wide-stage"} {
 		require.NoError(t, first.SetReplayWindow(ctx, id, testWindow))
 		require.NoError(t, first.SetMaxBytes(ctx, id, 10<<20))
 	}
+	require.NoError(t, first.js.DeleteStream(ctx, "STAGE_unstaged"))
+	_, err = first.js.UpdateStream(ctx, stageStreamConfig("wide-stage", 2<<20))
+	require.NoError(t, err)
 	_, err = first.js.UpdateStream(ctx, dlqStreamConfig("split", 2<<20))
 	require.NoError(t, err)
 	require.NoError(t, first.js.DeleteStream(ctx, "DLQ_gone"))
@@ -1427,14 +1430,17 @@ func TestNewEmbedded_ASplitQueueIsAppliedAgainAtBoot(t *testing.T) {
 	assert.Zero(t, e.MaxBytes("gone"), "nor one missing its dead-letter stream")
 	assert.Zero(t, e.MaxBytes("unrecorded"), "nor one missing its history stream")
 	assert.Zero(t, e.MaxBytes("narrow"), "nor one whose history stream is not at its tenth")
+	assert.Zero(t, e.MaxBytes("unstaged"), "nor one missing its stage stream")
+	assert.Zero(t, e.MaxBytes("wide-stage"), "nor one whose stage stream is not at its tenth")
 	assert.Equal(t, int64(1<<20), e.MaxBytes("guarded"), "a guarded dead-letter stream is")
 
-	for _, id := range []tenant.ID{"split", "gone", "unrecorded", "narrow"} {
+	for _, id := range []tenant.ID{"split", "gone", "unrecorded", "narrow", "unstaged", "wide-stage"} {
 		// The wiring hands over the window first: a history stream that is
 		// gone took the one it had with it.
 		require.NoError(t, e.SetReplayWindow(ctx, id, testWindow))
 		require.NoError(t, e.SetMaxBytes(ctx, id, 10<<20))
 		assert.Equal(t, int64(10<<20), e.MaxBytes(id))
+		assert.Equal(t, int64(10<<20)/10, streamConfig(t, e, stageStreamName(id)).MaxBytes, "%s: its stage stream at a tenth", id)
 		assert.Equal(t, int64(10<<20)/10, streamConfig(t, e, dlqStreamName(id)).MaxBytes, "%s: the queue is whole again", id)
 		history := streamConfig(t, e, historyStreamName(id))
 		assert.Equal(t, int64(10<<20)/10, history.MaxBytes, "%s: the queue is whole again", id)

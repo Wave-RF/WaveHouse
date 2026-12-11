@@ -10,7 +10,6 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Wave-RF/WaveHouse/internal/dedupe"
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/settings"
 	"github.com/Wave-RF/WaveHouse/internal/stream"
@@ -79,11 +78,6 @@ func fixedWheel(hb *stream.Heartbeater) func(*settings.Store) *stream.Heartbeate
 // staticPolicy is a PolicySource fixed to p, whatever the tenant.
 func staticPolicy(p *policy.Policy) PolicySource {
 	return func(*settings.Store) *policy.Policy { return p }
-}
-
-// staticDedup is an IngestHandler.Dedup fixed to d, whatever the tenant.
-func staticDedup(d dedupe.Deduplicator) func(*settings.Store) dedupe.Deduplicator {
-	return func(*settings.Store) dedupe.Deduplicator { return d }
 }
 
 // staticPipes is a PipesHandler source fixed to queries, whatever the tenant.

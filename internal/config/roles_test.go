@@ -14,7 +14,7 @@ func TestLoad_RolesDefaultToEveryRole(t *testing.T) {
 	t.Parallel()
 	cfg, err := Load("nonexistent.yaml")
 	require.NoError(t, err)
-	assert.Equal(t, []Role{RoleAPI, RoleIngest}, cfg.Roles)
+	assert.Equal(t, []Role{RoleAPI, RoleIngest, RoleDedupe}, cfg.Roles)
 	for _, r := range AllRoles() {
 		assert.True(t, cfg.Has(r), r)
 	}
@@ -30,11 +30,11 @@ func TestLoad_RolesDefaultToEveryRole(t *testing.T) {
 // cleanenv splits a slice variable on commas; the entries are trimmed, and
 // their order is not significant.
 func TestLoad_RolesFromEnv(t *testing.T) {
-	t.Setenv("WH_ROLES", "ingest, api ")
+	t.Setenv("WH_ROLES", "ingest, api ,dedupe")
 	t.Setenv("WH_INSTANCE_ID", " pod-a ")
 	cfg, err := Load("nonexistent.yaml")
 	require.NoError(t, err)
-	assert.Equal(t, []Role{RoleIngest, RoleAPI}, cfg.Roles)
+	assert.Equal(t, []Role{RoleIngest, RoleAPI, RoleDedupe}, cfg.Roles)
 	assert.Equal(t, "pod-a", cfg.InstanceID)
 }
 
@@ -56,12 +56,12 @@ func TestLoad_RolesFromYAML(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(`
-roles: [ingest, api]
+roles: [ingest, api, dedupe]
 instance_id: pod-b
 `), 0o600))
 	cfg, err := Load(path)
 	require.NoError(t, err)
-	assert.Equal(t, []Role{RoleIngest, RoleAPI}, cfg.Roles, "the file's list, not the default")
+	assert.Equal(t, []Role{RoleIngest, RoleAPI, RoleDedupe}, cfg.Roles, "the file's list, not the default")
 	assert.Equal(t, "pod-b", cfg.InstanceID)
 }
 
@@ -79,9 +79,9 @@ func TestValidate_Roles(t *testing.T) {
 	}{
 		{"empty", nil, "roles (WH_ROLES) is empty"},
 		{"empty entry", []Role{RoleAPI, "", RoleIngest}, "roles (WH_ROLES) api,,ingest has an empty entry"},
-		{"unknown", []Role{RoleAPI, "worker"}, `roles (WH_ROLES) "worker" is not a role; valid: api,ingest`},
+		{"unknown", []Role{RoleAPI, "worker"}, `roles (WH_ROLES) "worker" is not a role; valid: api,ingest,dedupe`},
 		// The role an earlier release had: upgrading.md has the operator drop it.
-		{"the sweeper role is gone", []Role{RoleAPI, RoleIngest, "sweeper"}, `roles (WH_ROLES) "sweeper" is not a role; valid: api,ingest`},
+		{"the sweeper role is gone", []Role{RoleAPI, RoleIngest, "sweeper"}, `roles (WH_ROLES) "sweeper" is not a role; valid: api,ingest,dedupe`},
 		{"duplicate", []Role{RoleAPI, RoleIngest, RoleAPI}, `roles (WH_ROLES) names "api" twice`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,8 +143,14 @@ func TestRoles_WithoutTheAPIRole(t *testing.T) {
 	cfg.MQ.Backend = "shared"
 	cfg.Roles = []Role{RoleIngest}
 	assert.Empty(t, cfg.Warnings())
-	assert.False(t, cfg.NeedsDataDir(), "only the api role opens Pebble")
+	assert.False(t, cfg.NeedsDataDir(), "only the dedupe role opens Pebble")
 	cfg.Roles = []Role{RoleAPI, RoleIngest}
+	assert.Len(t, cfg.Warnings(), 1, "the api role's: a local cache on a shared queue")
+	assert.False(t, cfg.NeedsDataDir())
+	cfg.Roles = []Role{RoleDedupe}
+	assert.Len(t, cfg.Warnings(), 1, "the dedupe role's: Pebble on a shared queue")
+	assert.True(t, cfg.NeedsDataDir())
+	cfg.Roles = AllRoles()
 	assert.Len(t, cfg.Warnings(), 2)
 	assert.True(t, cfg.NeedsDataDir())
 }

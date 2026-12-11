@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	mathrand "math/rand/v2"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -70,8 +71,12 @@ const (
 // the SDK's default chain finds them (EKS Pod Identity or IRSA in a pod, the
 // environment or a profile locally).
 type DynamoConfig struct {
-	// Table is the shared table every tenant's keys live in. Required.
+	// Table names the tables every tenant's keys live in. Required. With
+	// one shard it is the table; with more, shard s's table is Table-<s>.
 	Table string
+	// Shards is how many dedupe shards there are, each with a table of its
+	// own (ShardOf places a tenant's table in one). 0 = 1.
+	Shards int
 	// Region overrides the SDK chain's region (AWS_REGION) when set.
 	Region string
 	// Endpoint points the client at dynamodb-local. Tests and development
@@ -106,7 +111,23 @@ func (c DynamoConfig) withDefaults() DynamoConfig {
 	if c.ReserveConcurrency <= 0 {
 		c.ReserveConcurrency = 64
 	}
+	if c.Shards <= 0 {
+		c.Shards = 1
+	}
 	return c
+}
+
+// TableNames is the DynamoDB table of each dedupe shard, in shard order:
+// Table alone for one shard, Table-<s> for more.
+func (c DynamoConfig) TableNames() []string {
+	if c.Shards <= 1 {
+		return []string{c.Table}
+	}
+	names := make([]string, c.Shards)
+	for s := range names {
+		names[s] = c.Table + "-" + strconv.Itoa(s)
+	}
+	return names
 }
 
 // dynamoAPI is the part of *dynamodb.Client the backend calls, so a unit test
@@ -151,18 +172,30 @@ func (l layout) String() string {
 // table would share one item per bucket.
 var errUnchecked = fmt.Errorf("%w: dynamodb table not checked yet", ErrUnavailable)
 
-// Dynamo is the DynamoDB implementation: every tenant's keys in one shared
-// table, so pods sharing the table share seen ids and Reserve's conditional
-// write is atomic across all of them. WaveHouse never creates the table in
-// production; CreateTable is for dynamodb-local.
-type Dynamo struct {
+// dynamoTable is one dedupe shard's table, with what is kept per table so
+// that a table that throttles or slows holds back its own shard alone.
+type dynamoTable struct {
+	name string
+	// api is the client the table's calls go through: one of its own from
+	// NewDynamo, so that an adaptive retryer slowing one table's calls for
+	// its throttling slows no other table's.
 	api     dynamoAPI
+	breaker *breaker
+	// layout is the last passing Check's; a store opens only once every
+	// table's is set.
+	layout atomic.Uint32
+}
+
+// Dynamo is the DynamoDB implementation: every tenant's keys in a table per
+// dedupe shard, shared by every process, so pods sharing the tables share
+// seen ids and Reserve's conditional write is atomic across all of them.
+// WaveHouse never creates a table in production; CreateTable is for
+// dynamodb-local.
+type Dynamo struct {
 	cfg     DynamoConfig
 	now     func() time.Time
-	breaker *breaker
+	tables  []*dynamoTable
 	metrics dynamoMetrics
-	// layout is the last passing Check's; a store opens only once it is set.
-	layout atomic.Uint32
 	// commitBackoff is the wait before retrying the attempt'th round of
 	// unprocessed or throttled items.
 	commitBackoff func(attempt int) time.Duration
@@ -191,12 +224,20 @@ func NewDynamo(ctx context.Context, cfg DynamoConfig, extra ...func(*config.Load
 	if awsCfg.Region == "" {
 		return nil, errors.New("dedupe: dynamodb region is not set: set dedupe.dynamodb.region or AWS_REGION")
 	}
-	client := dynamodb.NewFromConfig(awsCfg, func(o *dynamodb.Options) {
-		if cfg.Endpoint != "" {
-			o.BaseEndpoint = aws.String(cfg.Endpoint)
-		}
-	})
-	return newDynamo(client, cfg), nil
+	// Each client takes a retryer of its own from the config, and the
+	// adaptive one keeps its rate limiter there: a table to a client.
+	client := func() dynamoAPI {
+		return dynamodb.NewFromConfig(awsCfg, func(o *dynamodb.Options) {
+			if cfg.Endpoint != "" {
+				o.BaseEndpoint = aws.String(cfg.Endpoint)
+			}
+		})
+	}
+	d := newDynamo(client(), cfg)
+	for _, tbl := range d.tables[1:] {
+		tbl.api = client()
+	}
+	return d, nil
 }
 
 // newHTTPClient keeps an idle connection for every call one Reserve can have
@@ -251,11 +292,15 @@ func fullJitter(base, ceiling time.Duration, attempt int) time.Duration {
 
 func newDynamo(api dynamoAPI, cfg DynamoConfig) *Dynamo {
 	now := time.Now
+	cfg = cfg.withDefaults()
+	tables := make([]*dynamoTable, 0, cfg.Shards)
+	for _, name := range cfg.TableNames() {
+		tables = append(tables, &dynamoTable{name: name, api: api, breaker: newBreaker(now)})
+	}
 	return &Dynamo{
-		api:     api,
-		cfg:     cfg.withDefaults(),
+		cfg:     cfg,
 		now:     now,
-		breaker: newBreaker(now),
+		tables:  tables,
 		metrics: newDynamoMetrics(),
 		commitBackoff: func(attempt int) time.Duration {
 			return fullJitter(commitBase, commitCeiling, attempt)
@@ -263,44 +308,58 @@ func newDynamo(api dynamoAPI, cfg DynamoConfig) *Dynamo {
 	}
 }
 
-// Tenant builds tenant id's store, closed, over its share of the table — the
+// Tenant builds tenant id's store, closed, over its share of the tables — the
 // Factory Stores takes. The client is shared, so opening a store is free; it
-// fails until Check has read the table's layout, which the store keeps.
+// fails until Check has read every table's layout.
 func (d *Dynamo) Tenant(id tenant.ID) *Managed {
 	return NewManaged(func() (Deduplicator, error) {
-		l := layout(d.layout.Load())
-		if l == layoutUnchecked {
-			return nil, errUnchecked
+		for _, tbl := range d.tables {
+			if layout(tbl.layout.Load()) == layoutUnchecked {
+				return nil, errUnchecked
+			}
 		}
-		return &dynamoStore{d: d, tenant: id, layout: l, prefix: KeyPrefix(id)}, nil
+		return &dynamoStore{d: d, tenant: id, prefix: KeyPrefix(id)}, nil
 	})
 }
 
-// Check verifies the table exists with a key schema this backend writes, and
-// records which: pk alone, or pk and sk (HASH and RANGE), each a string. TTL
-// not enabled on ex is logged, not refused: expiry never depends on it, only
-// storage does.
+// table is the table of the dedupe shard tenant id's table belongs to.
+func (d *Dynamo) table(id tenant.ID, table string) *dynamoTable {
+	return d.tables[ShardOf(id, table, len(d.tables))]
+}
+
+// Check verifies every shard's table exists with a key schema this backend
+// writes, and records which: pk alone, or pk and sk (HASH and RANGE), each a
+// string. Every table is checked whatever another's answer, each under a
+// deadline of its own and ReserveConcurrency of them at once: tables that
+// answer are all read however many there are, and tables that do not answer
+// keep the check for one deadline per ReserveConcurrency of them, not one
+// each. The errors are joined. TTL not enabled on ex is logged, not refused:
+// expiry never depends on it, only storage does.
 func (d *Dynamo) Check(ctx context.Context) error {
+	return forEach(len(d.tables), d.cfg.ReserveConcurrency, func(i int) error { return d.check(ctx, d.tables[i]) })
+}
+
+func (d *Dynamo) check(ctx context.Context, tbl *dynamoTable) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*d.cfg.Timeout)
 	defer cancel()
-	out, err := d.api.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: &d.cfg.Table})
+	out, err := tbl.api.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: &tbl.name})
 	if err != nil {
 		return classify("describe_table", err)
 	}
 	l, err := keyLayout(out.Table)
 	if err != nil {
-		return fmt.Errorf("dedupe: dynamodb table %s: %w", d.cfg.Table, err)
+		return fmt.Errorf("dedupe: dynamodb table %s: %w", tbl.name, err)
 	}
-	ttl, err := d.api.DescribeTimeToLive(ctx, &dynamodb.DescribeTimeToLiveInput{TableName: &d.cfg.Table})
+	ttl, err := tbl.api.DescribeTimeToLive(ctx, &dynamodb.DescribeTimeToLiveInput{TableName: &tbl.name})
 	if err != nil {
 		return classify("describe_time_to_live", err)
 	}
 	if desc := ttl.TimeToLiveDescription; desc == nil || aws.ToString(desc.AttributeName) != attrExpiry ||
 		(desc.TimeToLiveStatus != types.TimeToLiveStatusEnabled && desc.TimeToLiveStatus != types.TimeToLiveStatusEnabling) {
-		slog.WarnContext(ctx, "dedupe: dynamodb table has no TTL on ex; expired ids are ignored but never deleted", "table", d.cfg.Table)
+		slog.WarnContext(ctx, "dedupe: dynamodb table has no TTL on ex; expired ids are ignored but never deleted", "table", tbl.name)
 	}
-	d.layout.Store(uint32(l))
-	slog.InfoContext(ctx, "dedupe: dynamodb table checked", "table", d.cfg.Table, "key_schema", l.String())
+	tbl.layout.Store(uint32(l))
+	slog.InfoContext(ctx, "dedupe: dynamodb table checked", "table", tbl.name, "key_schema", l.String())
 	return nil
 }
 
@@ -333,16 +392,27 @@ func keyLayout(t *types.TableDescription) (layout, error) {
 // production table belongs to the deployment's infrastructure code.
 var ErrCreateTableNeedsEndpoint = errors.New("dedupe: create_table is for dynamodb-local only; set the endpoint")
 
-// CreateTable creates the table on dynamodb-local, keyed by pk and sk, with
-// TTL on ex, and waits for it. A table that already exists is left as it is.
+// CreateTable creates every shard's table on dynamodb-local, keyed by pk and
+// sk, with TTL on ex, and waits for it. A table that already exists is left as
+// it is.
 // Its errors are classified as every call's are, so an endpoint not up yet is
 // ErrUnavailable.
 func (d *Dynamo) CreateTable(ctx context.Context) error {
 	if d.cfg.Endpoint == "" {
 		return ErrCreateTableNeedsEndpoint
 	}
-	_, err := d.api.CreateTable(ctx, &dynamodb.CreateTableInput{
-		TableName:   &d.cfg.Table,
+	for _, tbl := range d.tables {
+		if err := d.createTable(ctx, tbl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *Dynamo) createTable(ctx context.Context, tbl *dynamoTable) error {
+	name := tbl.name
+	_, err := tbl.api.CreateTable(ctx, &dynamodb.CreateTableInput{
+		TableName:   &name,
 		BillingMode: types.BillingModePayPerRequest,
 		AttributeDefinitions: []types.AttributeDefinition{
 			{AttributeName: aws.String(attrKey), AttributeType: types.ScalarAttributeTypeS},
@@ -358,46 +428,48 @@ func (d *Dynamo) CreateTable(ctx context.Context) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("dedupe: create table %s: %w", d.cfg.Table, classify("create_table", err))
+		return fmt.Errorf("dedupe: create table %s: %w", name, classify("create_table", err))
 	}
-	if err := dynamodb.NewTableExistsWaiter(d.api).Wait(ctx, &dynamodb.DescribeTableInput{TableName: &d.cfg.Table}, time.Minute); err != nil {
-		return fmt.Errorf("dedupe: wait for table %s: %w", d.cfg.Table, classify("describe_table", err))
+	if err := dynamodb.NewTableExistsWaiter(tbl.api).Wait(ctx, &dynamodb.DescribeTableInput{TableName: &name}, time.Minute); err != nil {
+		return fmt.Errorf("dedupe: wait for table %s: %w", name, classify("describe_table", err))
 	}
-	_, err = d.api.UpdateTimeToLive(ctx, &dynamodb.UpdateTimeToLiveInput{
-		TableName:               &d.cfg.Table,
+	_, err = tbl.api.UpdateTimeToLive(ctx, &dynamodb.UpdateTimeToLiveInput{
+		TableName:               &name,
 		TimeToLiveSpecification: &types.TimeToLiveSpecification{AttributeName: aws.String(attrExpiry), Enabled: aws.Bool(true)},
 	})
 	if err != nil {
-		return fmt.Errorf("dedupe: enable ttl on %s: %w", d.cfg.Table, classify("update_time_to_live", err))
+		return fmt.Errorf("dedupe: enable ttl on %s: %w", name, classify("update_time_to_live", err))
 	}
 	return nil
 }
 
-// call runs one DynamoDB request under the per-call deadline, classifies its
-// error, and records it for the metrics and the breaker.
-func (d *Dynamo) call(ctx context.Context, op string, do func(context.Context) error) error {
+// call runs one DynamoDB request to tbl under the per-call deadline,
+// classifies its error, and records it for the metrics and tbl's breaker.
+func (d *Dynamo) call(ctx context.Context, tbl *dynamoTable, op string, do func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.Timeout)
 	defer cancel()
 	start := time.Now()
 	err := classify(op, do(ctx))
 	d.metrics.record(ctx, op, time.Since(start), err)
 	if op == opReserve {
-		d.breaker.record(err)
+		tbl.breaker.record(err)
 	}
 	return err
 }
 
-// dynamoStore is one tenant's view of the table.
+// dynamoStore is one tenant's view of the tables.
 type dynamoStore struct {
 	d      *Dynamo
 	tenant tenant.ID
-	layout layout
 	prefix []byte
 }
 
-// key is k's item key in the store's layout.
+// table is the table k's ids live in.
+func (s *dynamoStore) table(k Key) *dynamoTable { return s.d.table(s.tenant, k.Table) }
+
+// key is k's item key in its table's layout.
 func (s *dynamoStore) key(k Key) map[string]types.AttributeValue {
-	if s.layout == layoutPK {
+	if layout(s.table(k).layout.Load()) == layoutPK {
 		return map[string]types.AttributeValue{attrKey: &types.AttributeValueMemberS{Value: string(AppendKey(nil, s.prefix, k))}}
 	}
 	pk, sk := PartitionedKey(s.tenant, k)
@@ -418,9 +490,14 @@ func (s *dynamoStore) Reserve(ctx context.Context, keys []Key, lease time.Durati
 	if len(keys) == 0 {
 		return []Claim{}, nil
 	}
-	if err := s.d.breaker.allow(); err != nil {
-		s.d.metrics.shortCircuit(ctx)
-		return nil, err
+	// A table whose breaker is open refuses the whole Reserve: one call's
+	// keys are one tenant table's, and so one shard's, wherever the caller
+	// is the dedupe worker.
+	for _, tbl := range s.tablesOf(keys) {
+		if err := tbl.breaker.allow(); err != nil {
+			s.d.metrics.shortCircuit(ctx)
+			return nil, err
+		}
 	}
 	now := s.d.now()
 	nowSec := strconv.FormatInt(now.Unix(), 10)
@@ -479,14 +556,31 @@ func (s *dynamoStore) Reserve(ctx context.Context, keys []Key, lease time.Durati
 	return claims, nil
 }
 
+// tablesOf is the distinct tables keys live in.
+func (s *dynamoStore) tablesOf(keys []Key) []*dynamoTable {
+	var out []*dynamoTable
+	last := ""
+	for i, k := range keys {
+		if i > 0 && k.Table == last {
+			continue
+		}
+		last = k.Table
+		if tbl := s.table(k); !slices.Contains(out, tbl) {
+			out = append(out, tbl)
+		}
+	}
+	return out
+}
+
 func (s *dynamoStore) reserve(ctx context.Context, k Key, token, nowSec string, exp int64) (Status, error) {
+	tbl := s.table(k)
 	item := s.key(k)
 	item[attrState] = &types.AttributeValueMemberN{Value: statePending}
 	item[attrExpiry] = &types.AttributeValueMemberN{Value: strconv.FormatInt(exp, 10)}
 	item[attrToken] = &types.AttributeValueMemberB{Value: []byte(token)}
-	err := s.d.call(ctx, opReserve, func(ctx context.Context) error {
-		_, err := s.d.api.PutItem(ctx, &dynamodb.PutItemInput{
-			TableName:                           &s.d.cfg.Table,
+	err := s.d.call(ctx, tbl, opReserve, func(ctx context.Context) error {
+		_, err := tbl.api.PutItem(ctx, &dynamodb.PutItemInput{
+			TableName:                           &tbl.name,
 			Item:                                item,
 			ConditionExpression:                 aws.String(condReserve),
 			ExpressionAttributeValues:           map[string]types.AttributeValue{":now": &types.AttributeValueMemberN{Value: nowSec}},
@@ -501,10 +595,10 @@ func (s *dynamoStore) reserve(ctx context.Context, k Key, token, nowSec string, 
 		}
 		return Claimed, nil
 	}
-	if s.layout == layoutPKSK && !sameString(held.Item, item, attrSort) {
+	if layout(tbl.layout.Load()) == layoutPKSK && !sameString(held.Item, item, attrSort) {
 		// Another id's item: the table was replaced by one keyed by pk alone
 		// since Check, so answering from it would drop new ids as duplicates.
-		return 0, fmt.Errorf("dedupe: dynamodb table %s lost its sort key %s since it was checked; restart to check it again", s.d.cfg.Table, attrSort)
+		return 0, fmt.Errorf("dedupe: dynamodb table %s lost its sort key %s since it was checked; restart to check it again", tbl.name, attrSort)
 	}
 	st, _ := held.Item[attrState].(*types.AttributeValueMemberN)
 	switch {
@@ -543,7 +637,7 @@ func (s *dynamoStore) Commit(ctx context.Context, claims []Claim, retention time
 	// BatchWriteItem refuses a key twice in one call; a caller merging
 	// claims from two Reserves could hand one over twice.
 	seen := make(map[Key]bool, len(claims))
-	writes := make([]types.WriteRequest, 0, len(claims))
+	byTable := map[*dynamoTable][]types.WriteRequest{}
 	for _, c := range claims {
 		if seen[c.Key] {
 			continue
@@ -555,25 +649,39 @@ func (s *dynamoStore) Commit(ctx context.Context, claims []Claim, retention time
 		if ex != nil {
 			item[attrExpiry] = ex
 		}
-		writes = append(writes, types.WriteRequest{PutRequest: &types.PutRequest{Item: item}})
+		tbl := s.table(c.Key)
+		byTable[tbl] = append(byTable[tbl], types.WriteRequest{PutRequest: &types.PutRequest{Item: item}})
 	}
+	// A batch names one table, so each table's writes are chunked apart.
 	// Every chunk is attempted whatever another's fate: these records are
 	// already published, and an uncommitted id lets a retry publish again.
-	chunks := (len(writes) + batchWriteMax - 1) / batchWriteMax
-	return forEach(chunks, s.d.cfg.ReserveConcurrency, func(i int) error {
-		return s.commitChunk(ctx, writes[i*batchWriteMax:min((i+1)*batchWriteMax, len(writes))])
+	type chunk struct {
+		tbl    *dynamoTable
+		writes []types.WriteRequest
+	}
+	var chunks []chunk
+	for _, tbl := range s.d.tables {
+		writes := byTable[tbl]
+		for len(writes) > 0 {
+			n := min(batchWriteMax, len(writes))
+			chunks = append(chunks, chunk{tbl, writes[:n]})
+			writes = writes[n:]
+		}
+	}
+	return forEach(len(chunks), s.d.cfg.ReserveConcurrency, func(i int) error {
+		return s.commitChunk(ctx, chunks[i].tbl, chunks[i].writes)
 	})
 }
 
-func (s *dynamoStore) commitChunk(ctx context.Context, writes []types.WriteRequest) error {
+func (s *dynamoStore) commitChunk(ctx context.Context, tbl *dynamoTable, writes []types.WriteRequest) error {
 	for attempt := 0; ; attempt++ {
 		var unprocessed []types.WriteRequest
-		err := s.d.call(ctx, opCommit, func(ctx context.Context) error {
-			out, err := s.d.api.BatchWriteItem(ctx, &dynamodb.BatchWriteItemInput{
-				RequestItems: map[string][]types.WriteRequest{s.d.cfg.Table: writes},
+		err := s.d.call(ctx, tbl, opCommit, func(ctx context.Context) error {
+			out, err := tbl.api.BatchWriteItem(ctx, &dynamodb.BatchWriteItemInput{
+				RequestItems: map[string][]types.WriteRequest{tbl.name: writes},
 			})
 			if err == nil {
-				unprocessed = out.UnprocessedItems[s.d.cfg.Table]
+				unprocessed = out.UnprocessedItems[tbl.name]
 			}
 			return err
 		})
@@ -618,9 +726,10 @@ func (s *dynamoStore) Release(ctx context.Context, claims []Claim) error {
 	// Every claim is attempted: one left behind holds its id for a lease.
 	return forEach(len(claims), s.d.cfg.ReserveConcurrency, func(i int) error {
 		c := claims[i]
-		err := s.d.call(ctx, opRelease, func(ctx context.Context) error {
-			_, err := s.d.api.DeleteItem(ctx, &dynamodb.DeleteItemInput{
-				TableName:           &s.d.cfg.Table,
+		tbl := s.table(c.Key)
+		err := s.d.call(ctx, tbl, opRelease, func(ctx context.Context) error {
+			_, err := tbl.api.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+				TableName:           &tbl.name,
 				Key:                 s.key(c.Key),
 				ConditionExpression: aws.String(condRelease),
 				ExpressionAttributeValues: map[string]types.AttributeValue{

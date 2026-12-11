@@ -821,7 +821,7 @@ func redisTestConfig(t *testing.T, settingsDir, addr string) *config.Config {
 		Timeout: 100 * time.Millisecond, DialTimeout: 200 * time.Millisecond,
 		MaxValueBytes: 1 << 20, CompressMinBytes: 1 << 10, VersionTTL: time.Hour,
 	}}
-	cfg.Dedupe.Lease, cfg.Dedupe.ReserveConcurrency = 30*time.Second, 64
+	cfg.Dedupe.Lease, cfg.Dedupe.ReserveConcurrency, cfg.Dedupe.Shards = 30*time.Second, 64, 1
 	require.NoError(t, cfg.Validate())
 	return cfg
 }

@@ -13,8 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Wave-RF/WaveHouse/internal/dedupe"
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
+	"github.com/Wave-RF/WaveHouse/internal/ingest"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/settings"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
@@ -38,10 +38,11 @@ func dedupeConfig(retention, tables string) string {
 		`"dedupe": {"enabled": true, "id_field": "event_id", "require_id": false, "retention": "`+retention+`", "tables": `+tables+`}`, 1)
 }
 
-// Each record is committed with its table's retention from the adopted
-// settings, and a reload changes it for the next request: the retention is
-// read per record, like id_field, not fixed when the store was opened.
-func TestIngest_Dedup_CommitsWithTheAdoptedRetention(t *testing.T) {
+// Each keyed record is staged with its table's effective dedupe settings from
+// the adopted document, and a reload changes them for the next request: the
+// retention is read per record, like id_field, and rides the record to the
+// dedupe worker in its header.
+func TestIngest_Dedup_StagesWithTheAdoptedRetention(t *testing.T) {
 	t.Parallel()
 	dir := writeSettingsFixture(t, dedupeConfig("720h", `{"users": {"retention": "0"}}`))
 	tenants, findings := settings.Open(dir)
@@ -52,40 +53,49 @@ func TestIngest_Dedup_CommitsWithTheAdoptedRetention(t *testing.T) {
 		{Name: "clicks", Columns: []discovery.Column{{Name: "event_id", Type: "String"}}},
 		{Name: "users", Columns: []discovery.Column{{Name: "event_id", Type: "String"}}},
 	})
-	dedup := testutil.NewMockDeduplicator()
-	h := NewIngestHandler(fixedRegistry(reg), &testutil.MockPublisher{})
-	h.Dedup = staticDedup(dedup)
+	pub := &testutil.MockPublisher{}
+	stage := &testutil.MockPublisher{}
+	h := NewIngestHandler(fixedRegistry(reg), pub)
+	h.Dedupe = stage
 	h.DedupeSettings = (*settings.Store).DedupeFor
-	ingest := func(table, id string) {
+	// staged ingests one record and returns the headers it was staged with.
+	staged := func(table, id string) mq.Headers {
 		t.Helper()
 		w := httptest.NewRecorder()
 		req := ingestRequest(t, table, map[string]any{"event_id": id})
 		h.Handle(w, req.WithContext(WithStore(req.Context(), store)))
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		msg := stage.LastMessage()
+		require.NotNil(t, msg)
+		require.Equal(t, mq.Topic{Tenant: tenant.Default, Table: table}, msg.Topic)
+		return msg.Headers
+	}
+	headers := func(id, retention string) mq.Headers {
+		d, err := time.ParseDuration(retention)
+		require.NoError(t, err)
+		return stageHeaders(id, d)
 	}
 
-	ingest("clicks", "e1")
-	ingest("users", "e1")
-	assert.Equal(t, 720*time.Hour, dedup.Retention(dedupe.Key{Table: "clicks", ID: "e1"}))
-	assert.Equal(t, time.Duration(0), dedup.Retention(dedupe.Key{Table: "users", ID: "e1"}), "the table keeps ids forever")
+	assert.Equal(t, headers("e1", "720h0m0s"), staged("clicks", "e1"))
+	assert.Equal(t, headers("e1", "0s"), staged("users", "e1"), "the table keeps ids forever")
 
 	require.NoError(t, os.WriteFile(filepath.Join(dir, model.FileConfig), []byte(dedupeConfig("24h", `{}`)), 0o600))
 	_, adopted := tenants.Reload("test")
 	require.True(t, adopted)
-	ingest("clicks", "e2")
-	ingest("users", "e2")
-	assert.Equal(t, 24*time.Hour, dedup.Retention(dedupe.Key{Table: "clicks", ID: "e2"}))
-	assert.Equal(t, 24*time.Hour, dedup.Retention(dedupe.Key{Table: "users", ID: "e2"}), "the override is gone")
-	assert.Equal(t, 720*time.Hour, dedup.Retention(dedupe.Key{Table: "clicks", ID: "e1"}), "ids committed before the change keep theirs")
+	assert.Equal(t, headers("e2", "24h0m0s"), staged("clicks", "e2"))
+	assert.Equal(t, headers("e2", "24h0m0s"), staged("users", "e2"), "the override is gone")
+	assert.Len(t, stage.Published(), 4)
+	assert.Empty(t, pub.Published(), "a keyed record goes to the stage only")
 }
 
-// A reload that lands mid-window splits the window's commit by retention, so
-// every record keeps the retention of the snapshot it was prepared under.
-func TestIngest_Dedup_ReloadMidWindowCommitsEachRetention(t *testing.T) {
+// A reload that lands mid-window does not change a record already prepared:
+// every record is staged with the retention of the snapshot it was read
+// under.
+func TestIngest_Dedup_ReloadMidWindowKeepsEachRetention(t *testing.T) {
 	t.Parallel()
-	dedup := testutil.NewMockDeduplicator()
+	stage := &testutil.MockPublisher{}
 	h := NewIngestHandler(fixedRegistry(testRegistry(t)), &testutil.MockPublisher{})
-	h.Dedup = staticDedup(dedup)
+	h.Dedupe = stage
 	var calls atomic.Int32
 	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
 		if calls.Add(1) <= 2 {
@@ -98,8 +108,10 @@ func TestIngest_Dedup_ReloadMidWindowCommitsEachRetention(t *testing.T) {
 	h.Handle(w, withTenant(ndjsonRequest(t, "clicks",
 		`{"page": "/", "event_id": "a"}`, `{"page": "/", "event_id": "b"}`, `{"page": "/", "event_id": "c"}`)))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.Equal(t, 2, dedup.Commits, "one Commit per retention")
-	assert.Equal(t, time.Hour, dedup.Retention(dedupe.Key{Table: "clicks", ID: "a"}))
-	assert.Equal(t, time.Hour, dedup.Retention(dedupe.Key{Table: "clicks", ID: "b"}))
-	assert.Equal(t, 2*time.Hour, dedup.Retention(dedupe.Key{Table: "clicks", ID: "c"}))
+	assert.Equal(t, []string{"a", "b", "c"}, stagedIDs(stage))
+	var retentions []string
+	for _, msg := range stage.Published() {
+		retentions = append(retentions, msg.Headers.Get(ingest.DedupeRetentionHeader))
+	}
+	assert.Equal(t, []string{"1h0m0s", "1h0m0s", "2h0m0s"}, retentions)
 }

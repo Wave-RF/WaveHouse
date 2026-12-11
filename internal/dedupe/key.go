@@ -2,6 +2,7 @@ package dedupe
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"hash/fnv"
 	"strconv"
@@ -44,6 +45,27 @@ const (
 	TableBuckets = 256
 )
 
+// ShardOf is the dedupe shard, of n, that tenant id's table belongs to:
+// shard.Jump of FNV-1a 64 over the tenant id, the key separator and the
+// table's escaped name. Every id of one tenant table lives in one shard, so
+// the queue's dedupe stage delivers a table's records through one unit, in
+// order, to the one worker holding it, and a store that keeps a table per
+// shard (DynamoDB) checks them all against the same table: a slow table
+// holds back its own shard and no other. Consistent: growing n by one moves
+// about 1/(n+1) of the tables, each into the new shard, and with them goes
+// what the store remembers of their ids. This is the one place a table is
+// given its dedupe shard.
+func ShardOf(id tenant.ID, table string, n int) int {
+	if n <= 1 {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(id))
+	_, _ = h.Write([]byte{keySep})
+	_, _ = h.Write([]byte(keyenc.Escape(table)))
+	return shard.Jump(h.Sum64(), n)
+}
+
 // KeyPrefix is the part of every key that names tenant id, so a backend
 // computes it once per tenant store.
 func KeyPrefix(id tenant.ID) []byte {
@@ -54,6 +76,8 @@ func KeyPrefix(id tenant.ID) []byte {
 // verbatim: whether its escaped form is longer than MaxIDBytes.
 func (k Key) Hashed() bool {
 	switch {
+	case k.sum != "":
+		return true
 	case len(k.ID) > MaxIDBytes:
 		return true
 	case 3*len(k.ID) <= MaxIDBytes: // escaping at most triples a byte
@@ -72,14 +96,55 @@ func AppendKey(dst, prefix []byte, k Key) []byte {
 // appendID appends k's id as AppendKey stores it.
 func appendID(dst []byte, k Key) []byte {
 	if k.Hashed() {
-		return appendHashedID(dst, k.ID)
+		return appendHashedID(dst, k)
 	}
 	return keyenc.AppendEscape(dst, k.ID)
 }
 
-func appendHashedID(dst []byte, id string) []byte {
-	sum := sha256.Sum256([]byte(id))
-	return hex.AppendEncode(append(dst, hashedMark), sum[:])
+func appendHashedID(dst []byte, k Key) []byte {
+	dst = append(dst, hashedMark)
+	if k.sum != "" {
+		return append(dst, k.sum...)
+	}
+	sum := sha256.Sum256([]byte(k.ID))
+	return hex.AppendEncode(dst, sum[:])
+}
+
+// A key's id on the wire, for a queue that carries it beside a record: 'r'
+// and the id in unpadded base64url, so that nothing trims or rewrites it, or,
+// for an id stored hashed, 'h' and the SHA-256 the store keeps, in hex. So
+// the wire form is bounded (under 1,400 bytes) however long the id is, and
+// the key read back is the key the id makes.
+const (
+	wireVerbatim = 'r'
+	wireHashed   = 'h'
+)
+
+// WireID is k's id in its wire form.
+func (k Key) WireID() string {
+	if k.Hashed() {
+		return string(rune(wireHashed)) + string(appendHashedID(nil, k)[1:])
+	}
+	return string(rune(wireVerbatim)) + base64.RawURLEncoding.EncodeToString([]byte(k.ID))
+}
+
+// KeyFromWire is table's key for the id WireID wrote as wire, and false for
+// anything else.
+func KeyFromWire(table, wire string) (Key, bool) {
+	if wire == "" {
+		return Key{}, false
+	}
+	switch wire[0] {
+	case wireVerbatim:
+		if id, err := base64.RawURLEncoding.DecodeString(wire[1:]); err == nil {
+			return Key{Table: table, ID: string(id)}, true
+		}
+	case wireHashed:
+		if sum, err := hex.DecodeString(wire[1:]); err == nil && len(sum) == sha256.Size && hex.EncodeToString(sum) == wire[1:] {
+			return Key{Table: table, sum: wire[1:]}, true
+		}
+	}
+	return Key{}, false
 }
 
 // PartitionedKey is k's key in a tenant-partitioned table: sk is the id as
@@ -91,7 +156,7 @@ func appendHashedID(dst []byte, id string) []byte {
 func PartitionedKey(id tenant.ID, k Key) (pk, sk string) {
 	s := appendID(nil, k)
 	if len(s) == 0 {
-		s = appendHashedID(s, k.ID)
+		s = appendHashedID(s, k)
 	}
 	h := fnv.New64a()
 	_, _ = h.Write(s) // never fails

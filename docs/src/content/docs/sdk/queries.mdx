@@ -343,7 +343,7 @@ The Go SDK has no pagination yet; it waits for server support ([#452](https://gi
   <TabItem label="TypeScript">
 
 ```ts
-// One row: a JSON request → { ok: true }, or { ok: true, duplicate: true } when dedupe skipped it
+// One row: a JSON request → { ok: true }
 const { data, error } = await clicks.insert({ page: '/home', button: 'cta', score: 42.5 });
 
 // Many rows: one NDJSON request with a per-record summary
@@ -354,7 +354,7 @@ const { data: batch } = await clicks.insert([
 // batch: { ok, total, succeeded, failed, duplicates, results? }
 ```
 
-A single object is sent as `application/json`; an **array** is serialized to NDJSON and sent as one `application/x-ndjson` request, so a bad record doesn't fail or hide the rest of the batch. For an array, `data.ok` is `true` only when every record succeeded (`failed === 0`); inspect `failed` and `results` (each `{ index, ok | duplicate | error }`, with a 1-based `index`) for the rest. The call's `error` is reserved for whole-request failures: the network, an unknown table (`404`), a forbidden insert (`403`), backpressure (`503`). An empty array is a no-op and sends nothing.
+A single object is sent as `application/json`; an **array** is serialized to NDJSON and sent as one `application/x-ndjson` request, so a bad record doesn't fail or hide the rest of the batch. For an array, `data.ok` is `true` only when every record succeeded (`failed === 0`); inspect `failed` and `results` (each `{ index, ok | error }`, with a 1-based `index`) for the rest. The server no longer sets `duplicate` on a record or `duplicates` on a batch, which the SDK still exposes (see **Retries and duplicates** below). The call's `error` is reserved for whole-request failures: the network, an unknown table (`404`), a forbidden insert (`403`), backpressure (`503`). An empty array is a no-op and sends nothing.
 
   </TabItem>
   <TabItem label="Go">
@@ -375,17 +375,17 @@ if ie, ok := errors.AsType[*wavehouse.InsertError](err); ok {
 } else if err != nil {
     log.Fatal(err)
 }
-fmt.Println(res.Succeeded, "published,", res.Duplicates, "duplicates")
+fmt.Println(res.Succeeded, "published")
 ```
 
-`Insert` takes one struct or map, or a slice or array of them, each encoded with `encoding/json`, and **always sends NDJSON**, so one row gets the same `*InsertResult` (`Total`, `Succeeded`, `Failed`, `Duplicates`, `Records`) as a batch. When the server rejects some records, the call returns the result **and** an `*InsertError` (`Count`, `Failed`), so check both. An empty slice sends nothing. `Insert` belongs on a bare `From(table)`: a query that carries any read state (a `Select`, `Where`, limit, time range…) is an error before anything is sent.
+`Insert` takes one struct or map, or a slice or array of them, each encoded with `encoding/json`, and **always sends NDJSON**, so one row gets the same `*InsertResult` (`Total`, `Succeeded`, `Failed`, `Duplicates`, `Records`) as a batch; the server no longer sets `Duplicates` (see **Retries and duplicates** below). When the server rejects some records, the call returns the result **and** an `*InsertError` (`Count`, `Failed`), so check both. An empty slice sends nothing. `Insert` belongs on a bare `From(table)`: a query that carries any read state (a `Select`, `Where`, limit, time range…) is an error before anything is sent.
 
   </TabItem>
 </Tabs>
 
 **The body cap.** One ingest request is bound by the server's 16 MiB [request-body cap](/reverse-proxy#request-body-size-limits). Over it, the TypeScript SDK's request gets a `413` with nothing ingested, and the Go SDK refuses the call before sending it; either way, split the batch. Chunking a large array automatically is tracked in [`wavehouse-sdk-js#11`](https://github.com/Wave-RF/wavehouse-sdk-js/issues/11). The server truncates the per-record list to its first 10,000 entries for a very large batch; the counts stay authoritative.
 
-**Retries and duplicates.** Ingest is retried like a read ([Retries and timeouts](/sdk/reference#retries-and-timeouts)), so it is at-least-once: a retried batch can publish a record twice. Where the server has [deduplication](/settings-directory#deduplication) on and the rows carry its id field, the retry's copy is reported as a duplicate instead.
+**Retries and duplicates.** Ingest is retried like a read ([Retries and timeouts](/sdk/reference#retries-and-timeouts)), so it is at-least-once: a retried batch can publish a record twice. Where the server has [deduplication](/settings-directory#deduplication) on and the rows carry its id field, the server drops the retry's copy instead, for as long as its dedupe store remembers the id ([`dedupe.retention`](/settings-directory#deduplication)). The check is asynchronous: the result confirms that the server accepted the record and counts it as succeeded, and nothing in it says which records were duplicates.
 
 ### Inserting NDJSON you already have
 

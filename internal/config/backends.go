@@ -119,8 +119,8 @@ const (
 	// <data_dir>/pebble, opened while any tenant has dedupe on. Seen ids are
 	// per process.
 	DedupePebble DedupeBackend = "pebble"
-	// DedupeDynamoDB is one DynamoDB table every tenant and every process
-	// shares, configured by dedupe.dynamodb.
+	// DedupeDynamoDB is a DynamoDB table per dedupe shard, which every tenant
+	// and every process share, configured by dedupe.dynamodb.
 	DedupeDynamoDB DedupeBackend = "dynamodb"
 )
 
@@ -136,16 +136,26 @@ type Dedupe struct {
 	// ReserveConcurrency bounds the parallel calls one Reserve, Commit or
 	// Release makes to a remote backend, and sizes its idle connection pool
 	// to match. Pebble ignores it.
-	ReserveConcurrency int                  `yaml:"reserve_concurrency" env:"WH_DEDUPE_RESERVE_CONCURRENCY"`
-	DynamoDB           DedupeDynamoDBConfig `yaml:"dynamodb"`
+	ReserveConcurrency int `yaml:"reserve_concurrency" env:"WH_DEDUPE_RESERVE_CONCURRENCY"`
+	// Shards is how many dedupe shards there are. A tenant's table belongs
+	// to one, records are deduped a shard at a time and in order, and the
+	// dynamodb backend keeps a table per shard, so a slow table holds back
+	// its own shard alone. Every process must agree on it.
+	Shards   int                  `yaml:"shards" env:"WH_DEDUPE_SHARDS"`
+	DynamoDB DedupeDynamoDBConfig `yaml:"dynamodb"`
 }
+
+// MaxDedupeShards bounds dedupe.shards: a table per shard under dynamodb,
+// and a consumer per shard under nats.
+const MaxDedupeShards = 256
 
 // DedupeDynamoDBConfig is the dynamodb backend's block, read only when it is
 // selected. Credentials are the AWS SDK's default chain (EKS Pod Identity,
 // IRSA, AWS_* variables), never keys here.
 type DedupeDynamoDBConfig struct {
-	// Table is the shared table; WaveHouse never creates it outside
-	// dynamodb-local. Required.
+	// Table names the tables: the one table at dedupe.shards 1, and
+	// <table>-<s> for each shard s past that. WaveHouse never creates one
+	// outside dynamodb-local. Required.
 	Table string `yaml:"table" env:"WH_DEDUPE_DYNAMODB_TABLE"`
 	// Region overrides the SDK chain's (AWS_REGION).
 	Region string `yaml:"region" env:"WH_DEDUPE_DYNAMODB_REGION"`
@@ -168,6 +178,9 @@ func (d Dedupe) validate() error {
 	}
 	if d.ReserveConcurrency <= 0 {
 		return fmt.Errorf("dedupe.reserve_concurrency (WH_DEDUPE_RESERVE_CONCURRENCY) must be > 0, got %d", d.ReserveConcurrency)
+	}
+	if d.Shards < 1 || d.Shards > MaxDedupeShards {
+		return fmt.Errorf("dedupe.shards (WH_DEDUPE_SHARDS) must be 1 to %d, got %d", MaxDedupeShards, d.Shards)
 	}
 	if d.Backend == DedupeDynamoDB {
 		return d.DynamoDB.validate()
@@ -276,14 +289,15 @@ func (c *Config) validateBackends() error {
 			return err
 		}
 	}
-	// A client obeying the in-flight 503's Retry-After (the whole lease)
-	// republishes at t0+lease at the earliest. But a claim can outlive its
-	// own lease by up to a second (DynamoDB rounds expiry up to the second),
-	// so the last such 503 can go out at t0+lease+1s, and the republish it
-	// asks for lands at t0+lease+1s+ceil(lease). That must still fall inside
-	// the embedded duplicate window: lease + ceil(lease) + 1s <= 2m.
+	// A dedupe worker that dies between publishing a record to the ingest
+	// queue and committing its id leaves the claim to lapse, and the record
+	// is then published again under the same idempotency key: at t0+lease at
+	// the earliest, up to a second later (DynamoDB rounds a claim's expiry
+	// up to the second), and within the next worker's poll of a second. That
+	// must still fall inside the embedded duplicate window, with room: lease
+	// + ceil(lease) + 1s <= 2m.
 	if worst := c.Dedupe.Lease + ceilSecond(c.Dedupe.Lease) + time.Second; c.MQ.Backend == MQEmbedded && worst > embeddedDuplicateWindow {
-		return fmt.Errorf("dedupe.lease (WH_DEDUPE_LEASE) %s is over %s with the embedded mq: lease + ceil(lease) + 1s (%s) must fit its %s duplicate window, since a client obeying the in-flight 503's Retry-After can republish that late", c.Dedupe.Lease, maxEmbeddedLease, worst, embeddedDuplicateWindow)
+		return fmt.Errorf("dedupe.lease (WH_DEDUPE_LEASE) %s is over %s with the embedded mq: lease + ceil(lease) + 1s (%s) must fit its %s duplicate window, since a record whose claim lapsed is published again no earlier than that", c.Dedupe.Lease, maxEmbeddedLease, worst, embeddedDuplicateWindow)
 	}
 	return nil
 }
@@ -295,9 +309,9 @@ func (c *Config) Distributed() bool { return c.MQ.Backend != MQEmbedded }
 
 // NeedsDataDir reports whether a backend this process opens keeps state
 // under data_dir, and so whether boot must probe it (CheckDataDir). Only the
-// api role opens the dedupe stores.
+// dedupe role opens the dedupe stores.
 func (c *Config) NeedsDataDir() bool {
-	return c.MQ.Backend == MQEmbedded || (c.Has(RoleAPI) && c.Dedupe.Backend == DedupePebble)
+	return c.MQ.Backend == MQEmbedded || (c.Has(RoleDedupe) && c.Dedupe.Backend == DedupePebble)
 }
 
 // Warnings returns what a valid configuration is still likely to get wrong,
@@ -307,26 +321,30 @@ func (c *Config) NeedsDataDir() bool {
 func (c *Config) Warnings() []string {
 	out := append(c.natsWarnings(), c.profilingWarnings()...)
 	out = append(out, c.trustedProxyWarnings()...)
-	// The rest are the api role's: a process without it opens no cache it
-	// reads and no dedupe store, and a split's Deployments differ only in
-	// roles, so the API's warnings cover the others'.
-	if !c.Has(RoleAPI) {
-		return out
+	out = append(out, c.apiWarnings()...)
+	// The dedupe role's: it alone opens the dedupe stores.
+	if c.Has(RoleDedupe) && c.Distributed() && c.Dedupe.Backend == DedupePebble {
+		out = append(out, "dedupe.backend=pebble with a shared mq.backend dedupes per replica only: an id seen by another replica is not seen by this one")
 	}
+	return out
+}
+
+// apiWarnings are the api role's: a process without it opens no cache it
+// reads, and a split's Deployments differ only in roles, so the API's
+// warnings cover the ingest role's.
+func (c *Config) apiWarnings() []string {
+	if !c.Has(RoleAPI) {
+		return nil
+	}
+	var out []string
 	if c.Cache.Backend == CacheRedis && c.Cache.Redis.TLS.InsecureSkipVerify {
 		out = append(out, "cache.redis.tls.insecure_skip_verify is on: the cache accepts any certificate, so whoever can intercept the connection can read and replace cached query results")
 	}
 	if c.Cache.Backend != CacheRedis && c.Cache.Redis.hasAddrs() {
 		out = append(out, "cache.redis.addrs is set but cache.backend is "+string(c.Cache.Backend)+": the redis block is not read; set cache.backend=redis to share the cache")
 	}
-	if !c.Distributed() {
-		return out
-	}
-	if c.Cache.Backend == CacheLocal {
+	if c.Distributed() && c.Cache.Backend == CacheLocal {
 		out = append(out, "cache.backend=local with a shared mq.backend is correct for one replica only: an event ingested on another replica never invalidates this one's cache, so its reads stay stale until the cached entry expires")
-	}
-	if c.Dedupe.Backend == DedupePebble {
-		out = append(out, "dedupe.backend=pebble with a shared mq.backend dedupes per replica only: an id seen by another replica is not seen by this one")
 	}
 	return out
 }

@@ -84,11 +84,11 @@ func TestCoordNATS_MissingBucketRefusesBoot(t *testing.T) {
 		Server:  config.Server{Port: 1, ShutdownTimeout: 1},
 		MQ: config.MQ{Backend: config.MQNATS, AckWait: mq.DefaultAckWait, MaxAckPending: mq.DefaultMaxAckPending, Prefetch: mq.DefaultPrefetch, NATS: config.MQNATSConfig{
 			URLs: []string{srv.URL()}, User: natstest.WaveHouseUser, PasswordFile: pw,
-			SubjectPrefix: "wh", Partitions: 4, Shards: 8, IngestConsumer: "wh-ingest",
+			SubjectPrefix: "wh", Partitions: 4, Shards: 8, IngestConsumer: "wh-ingest", DedupeConsumer: "wh-dedupe",
 			ConnectTimeout: 5 * time.Second, PublishTimeout: 5 * time.Second, TopologyWait: 300 * time.Millisecond,
 		}},
 		Cache:      config.Cache{Backend: config.CacheLocal, L1MaxCost: 1 << 20},
-		Dedupe:     config.Dedupe{Backend: config.DedupePebble, Lease: 30 * time.Second, ReserveConcurrency: 64},
+		Dedupe:     config.Dedupe{Backend: config.DedupePebble, Lease: 30 * time.Second, ReserveConcurrency: 64, Shards: 1},
 		Coord:      config.Coord{Backend: config.CoordNATS},
 		Roles:      config.AllRoles(),
 		InstanceID: "boot",
