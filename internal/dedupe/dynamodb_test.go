@@ -751,6 +751,17 @@ func TestDynamo_CheckGivesEachTableItsOwnDeadline(t *testing.T) {
 	assert.NoError(t, d.Tenant("acme").Apply(true))
 }
 
+// Tables that do not answer are waited for together, not in turn: the check
+// of many of them takes about one table's deadline.
+func TestDynamo_CheckWaitsForUnansweringTablesTogether(t *testing.T) {
+	t.Parallel()
+	f := &slowDescribe{wait: time.Hour}
+	d := newDynamo(f, DynamoConfig{Table: "dedupe", Shards: 16, Timeout: 20 * time.Millisecond})
+	start := time.Now()
+	require.Error(t, d.Check(t.Context()))
+	assert.Less(t, time.Since(start), 8*200*time.Millisecond, "sixteen deadlines of 200ms in turn would be 3.2s")
+}
+
 // slowDescribe answers DescribeTable after wait, or with the context's error
 // if that ends first.
 type slowDescribe struct {
@@ -1070,12 +1081,17 @@ func TestDynamo_BreakerIsPerTable(t *testing.T) {
 // opens only once all of them have passed.
 func TestDynamo_CheckReadsEveryTable(t *testing.T) {
 	t.Parallel()
-	var described []string
+	var (
+		mu        sync.Mutex // the tables are checked together
+		described []string
+	)
 	missing := "dedupe-1"
 	f := &checkFake{fakeDynamo: fakeDynamo{ttl: func() (*dynamodb.DescribeTimeToLiveOutput, error) {
 		return &dynamodb.DescribeTimeToLiveOutput{}, nil
 	}}}
 	f.describeNamed = func(name string) (*dynamodb.DescribeTableOutput, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		described = append(described, name)
 		if name == missing {
 			return nil, &types.ResourceNotFoundException{Message: aws.String("no such table")}
@@ -1085,10 +1101,12 @@ func TestDynamo_CheckReadsEveryTable(t *testing.T) {
 	d := newDynamo(f, DynamoConfig{Table: "dedupe", Shards: 3})
 	err := d.Check(t.Context())
 	require.Error(t, err)
-	assert.Equal(t, []string{"dedupe-0", "dedupe-1", "dedupe-2"}, described, "every table is read whatever another answers")
+	assert.ElementsMatch(t, []string{"dedupe-0", "dedupe-1", "dedupe-2"}, described, "every table is read whatever another answers")
 	assert.ErrorIs(t, d.Tenant("acme").Apply(true), ErrUnavailable)
 
+	mu.Lock()
 	missing = ""
+	mu.Unlock()
 	require.NoError(t, d.Check(t.Context()))
 	assert.NoError(t, d.Tenant("acme").Apply(true))
 }

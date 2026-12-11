@@ -330,16 +330,12 @@ func (d *Dynamo) table(id tenant.ID, table string) *dynamoTable {
 // Check verifies every shard's table exists with a key schema this backend
 // writes, and records which: pk alone, or pk and sk (HASH and RANGE), each a
 // string. Every table is checked whatever another's answer, each under a
-// deadline of its own, so that the time the check may take grows with the
-// number of tables rather than running out on the last of them; the errors
-// are joined. TTL not enabled on ex is logged, not refused: expiry never
+// deadline of its own and ReserveConcurrency of them at once: tables that
+// answer are all read however many there are, and tables that do not answer
+// keep the check about as long as one of them would; the errors are joined. TTL not enabled on ex is logged, not refused: expiry never
 // depends on it, only storage does.
 func (d *Dynamo) Check(ctx context.Context) error {
-	errs := make([]error, len(d.tables))
-	for i, tbl := range d.tables {
-		errs[i] = d.check(ctx, tbl)
-	}
-	return errors.Join(errs...)
+	return forEach(len(d.tables), d.cfg.ReserveConcurrency, func(i int) error { return d.check(ctx, d.tables[i]) })
 }
 
 func (d *Dynamo) check(ctx context.Context, tbl *dynamoTable) error {
