@@ -43,14 +43,11 @@ import (
 // held shard's lane full, the handler waits on it, and that tenant's records
 // for other shards wait behind it. Other tenants' do not.
 //
-// The ingest queue refusing a record as full is not that: it is one tenant's
-// queue, or a partition or one table's cap in it, and other tables of the
-// shard (other tenants', other partitions') can still be published; one
-// refused in turn is handed back in turn. The table's records, the refused one and
-// the ones after it, are handed back to the stage to be delivered again
-// after a backoff, their claims released, and the rest of the window goes
-// on. Until the backoff is out the table's records are handed back as they
-// arrive, so they come back together.
+// The ingest queue refusing a record as full holds the shard the same way,
+// though what is full is one tenant's queue, or a partition or one table's
+// cap in it, and the shard's other tables could be published: handing that
+// table's records back to try the rest would have them come back out of
+// their order, and dedupe keeps a shard's order before anything else.
 const (
 	// DedupeIDHeader carries a record's dedupe id on the dedupe stage, and
 	// DedupeRetentionHeader how long the id stays a duplicate once
@@ -75,7 +72,8 @@ const (
 	// DedupeHandover is how long a dedupe shard given up waits for what its
 	// worker holds to settle before another process may take it: long
 	// enough that it does not, short of this process stopping. A shard is
-	// held exactly while its store cannot answer, and a second process
+	// held exactly while its store cannot answer or the ingest queue is
+	// full, and a second process
 	// working it then would pass the newer records on ahead of the ones
 	// held here. It is the claims' slot expiry too, so that a record held
 	// past the ack wait still counts as held, and the consumer keeps its
@@ -119,7 +117,7 @@ var (
 	)
 	dedupeRetries, _ = otel.Meter("wavehouse-ingest").Int64Counter(
 		"wavehouse_dedupe_retries_total",
-		metric.WithDescription("What the dedupe worker tried again, by reason. A window of records held in place: store (the dedupe store could not answer), in_flight (another claim held an id), publish (the ingest queue could not be reached), commit (the claims could not be committed). Records handed back to the stage: queue_full (the ingest queue refused their table's records as full)"),
+		metric.WithDescription("What the dedupe worker tried again, by reason. Each failed try of a window of records held in place: store (the dedupe store could not answer), in_flight (another claim held an id), queue_full (the ingest queue refused a record as full), publish (the ingest queue could not take a record for another reason), commit (the claims could not be committed)"),
 	)
 )
 
@@ -160,7 +158,8 @@ func StartDedupeWorker(ctx context.Context, stage mq.ConsumerManager, out mq.Pub
 		Durable:       DedupeConsumerName,
 		AckWait:       cfg.Consumer.AckWait,
 		MaxAckPending: cfg.Consumer.MaxAckPending,
-		// A window is held for as long as its store cannot answer.
+		// A window is held for as long as its store cannot answer or the
+		// ingest queue is full.
 		HoldUntilReleased: true,
 	})
 	if err != nil {
@@ -227,10 +226,6 @@ type dedupeWorker struct {
 	wg    sync.WaitGroup
 }
 
-// dedupeNow is the clock a full table's backoff is read against (tests set
-// it).
-var dedupeNow = time.Now
-
 // dedupeSleep waits d, and reports false if ctx is done first (tests cut it
 // short).
 var dedupeSleep = func(ctx context.Context, d time.Duration) bool {
@@ -273,22 +268,9 @@ func (w *dedupeWorker) nak(msg *mq.Message) {
 	}
 }
 
-// tableHold is a table whose records the ingest queue refused as full:
-// until when its records are handed back as they arrive, and how many times
-// running it has been refused.
-type tableHold struct {
-	until   time.Time
-	refused int
-}
-
-// tableKey names a topic's table within its lane, whatever its scope: the
-// scopes of a table share its queue.
-func tableKey(t mq.Topic) string { return string(t.Tenant) + "\x00" + t.Table }
-
 // run drains one lane a window at a time: the first record waiting and
 // whatever is queued behind it, up to dedupeWindow.
 func (w *dedupeWorker) run(lane <-chan *mq.Message) {
-	held := map[string]*tableHold{}
 	for {
 		var window []*mq.Message
 		select {
@@ -307,7 +289,7 @@ func (w *dedupeWorker) run(lane <-chan *mq.Message) {
 				break fill
 			}
 		}
-		if !w.handle(window, held) {
+		if !w.handle(window) {
 			w.drain(lane)
 			return
 		}
@@ -327,7 +309,7 @@ func (w *dedupeWorker) drain(lane <-chan *mq.Message) {
 }
 
 // abandon hands back a window the worker stops in the middle of: every
-// record not handed back already, and the claims of the ones not published,
+// record, and the claims of the ones not published,
 // so that the next owner need not wait their lease out. A record published
 // and not yet committed keeps its claim, which lapses: published again, the
 // ingest queue drops it by its idempotency key.
@@ -340,9 +322,6 @@ func (w *dedupeWorker) abandon(recs []dedupeRecord) {
 	var unpublished []*dedupeRecord
 	for i := range recs {
 		rec := &recs[i]
-		if rec.handedBack {
-			continue
-		}
 		w.nak(rec.msg)
 		if rec.claim.Status == dedupe.Claimed && !rec.published {
 			unpublished = append(unpublished, rec)
@@ -384,24 +363,17 @@ type dedupeRecord struct {
 	claim     dedupe.Claim
 	// publish is whether the record goes to the ingest queue: not a
 	// duplicate. published is whether it has, and committed whether its
-	// claim has been. handedBack is a record given back to the stage, its
-	// table's ingest queue being full: nothing more is done with it here.
-	publish, published, committed, handedBack bool
+	// claim has been.
+	publish, published, committed bool
 }
 
 // handle takes one window through: claim, publish, commit, ack. It tries
 // each step again in place until it goes through, and reports false only
-// when the worker is stopping, with the window not acked. held is the
-// lane's tables whose ingest queue is full.
-func (w *dedupeWorker) handle(window []*mq.Message, held map[string]*tableHold) bool {
+// when the worker is stopping, with the window not acked.
+func (w *dedupeWorker) handle(window []*mq.Message) bool {
 	recs := make([]dedupeRecord, len(window))
-	now := dedupeNow()
 	for i, msg := range window {
 		recs[i] = dedupeRecord{msg: msg, topic: msg.Topic(), publish: true}
-		if h := held[tableKey(recs[i].topic)]; h != nil && now.Before(h.until) {
-			w.handBack(&recs[i], h.until.Sub(now))
-			continue
-		}
 		if id := DedupeID(msg.Headers); id != "" {
 			recs[i].key = &dedupe.Key{Table: recs[i].topic.Table, ID: id}
 			// A retention that does not parse is none: forever, the seed's.
@@ -414,7 +386,7 @@ func (w *dedupeWorker) handle(window []*mq.Message, held map[string]*tableHold) 
 		w.abandon(recs)
 		return false
 	}
-	if !w.retry("publish", func() (string, error) { return "publish", w.publish(recs, held) }) {
+	if !w.retry("publish", func() (string, error) { return w.publish(recs) }) {
 		w.abandon(recs)
 		return false
 	}
@@ -425,9 +397,6 @@ func (w *dedupeWorker) handle(window []*mq.Message, held map[string]*tableHold) 
 	counts := map[string]int64{}
 	for i := range recs {
 		rec := &recs[i]
-		if rec.handedBack {
-			continue
-		}
 		if err := rec.msg.Ack(); err != nil {
 			// Redelivered, and then a duplicate of its own committed id.
 			slog.WarnContext(rec.msg.Ctx, "dedupe: ack failed; the record is delivered again and dropped as a duplicate", "tenant", rec.topic.Tenant, "table", rec.topic.Table, "error", err)
@@ -488,7 +457,7 @@ func (w *dedupeWorker) reserve(recs []dedupeRecord, asked map[tenant.ID]bool) (s
 	var order []tenant.ID
 	for i := range recs {
 		recs[i].claim, recs[i].publish = dedupe.Claim{}, true
-		if recs[i].key == nil || recs[i].handedBack {
+		if recs[i].key == nil {
 			continue
 		}
 		id := recs[i].topic.Tenant
@@ -547,65 +516,29 @@ func (w *dedupeWorker) reserve(recs []dedupeRecord, asked map[tenant.ID]bool) (s
 // publish sends the window's records that are not duplicates to the ingest
 // queue, in order, each claimed one under its idempotency key, so a record
 // sent again after a try whose outcome was not known is stored once. It
-// picks up where the last try stopped. A record the queue refuses as full
-// is handed back to the stage with the rest of its table's (handBack), and
-// the other tables' go on; any other failure is the error.
-func (w *dedupeWorker) publish(recs []dedupeRecord, held map[string]*tableHold) error {
+// picks up where the last try stopped, and stops at the first record the
+// queue does not take, whose reason it reports: queue_full for a queue that
+// refused the record as full, publish for any other failure.
+func (w *dedupeWorker) publish(recs []dedupeRecord) (string, error) {
 	for i := range recs {
 		rec := &recs[i]
-		if !rec.publish || rec.published || rec.handedBack {
+		if !rec.publish || rec.published {
 			continue
 		}
 		var opts []mq.PublishOpt
 		if rec.claim.Status == dedupe.Claimed {
 			opts = append(opts, mq.WithIdempotencyKey(dedupe.IdempotencyKey(rec.topic.Tenant, rec.claim.Key)))
 		}
-		key := tableKey(rec.topic)
-		err := w.out.Publish(w.tenantCtx(rec.msg.Ctx, rec.topic.Tenant), rec.topic, rec.msg.Data, opts...)
-		if errors.Is(err, mq.ErrQueueFull) {
-			h := held[key]
-			if h == nil {
-				h = &tableHold{}
-				held[key] = h
+		if err := w.out.Publish(w.tenantCtx(rec.msg.Ctx, rec.topic.Tenant), rec.topic, rec.msg.Data, opts...); err != nil {
+			reason := "publish"
+			if errors.Is(err, mq.ErrQueueFull) {
+				reason = "queue_full"
 			}
-			h.refused++
-			wait := min(time.Second<<min(h.refused-1, 10), dedupeRetryMax)
-			wait = wait/2 + mathrand.N(wait/2+1) //nolint:gosec // G404: backoff jitter, not a secret
-			h.until = dedupeNow().Add(wait)
-			if h.refused == 1 || h.refused%20 == 0 {
-				slog.WarnContext(rec.msg.Ctx, "dedupe: the ingest queue is full for a table; its records go back to the dedupe stage for now, and the shard's other tables go on",
-					"tenant", rec.topic.Tenant, "table", rec.topic.Table, "refused", h.refused, "retry_in", wait, "error", err)
-			}
-			var back []*dedupeRecord
-			for j := i; j < len(recs); j++ {
-				if other := &recs[j]; !other.handedBack && !other.published && tableKey(other.topic) == key {
-					back = append(back, other)
-				}
-			}
-			w.release(back)
-			for _, other := range back {
-				w.handBack(other, wait)
-			}
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("tenant %s table %s: %w", rec.topic.Tenant, rec.topic.Table, err)
+			return reason, fmt.Errorf("tenant %s table %s: %w", rec.topic.Tenant, rec.topic.Table, err)
 		}
 		rec.published = true
-		delete(held, key)
 	}
-	return nil
-}
-
-// handBack gives rec back to the stage to be delivered again after wait. Its
-// claim, if it held one, has been released (release), so that delivery can
-// claim the id.
-func (w *dedupeWorker) handBack(rec *dedupeRecord, wait time.Duration) {
-	rec.handedBack, rec.publish = true, false
-	if err := rec.msg.NakWithDelay(wait); err != nil {
-		slog.WarnContext(rec.msg.Ctx, "dedupe: could not hand a record back; it is delivered again after the ack wait", "tenant", rec.topic.Tenant, "table", rec.topic.Table, "error", err)
-	}
-	dedupeRetries.Add(w.ctx, 1, metric.WithAttributes(attribute.String("reason", "queue_full")))
+	return "", nil
 }
 
 // tenantCtx labels ctx's measurements with tenant id, if the process serves
@@ -629,7 +562,7 @@ func (w *dedupeWorker) commit(recs []dedupeRecord) error {
 	var order []group
 	for i := range recs {
 		rec := &recs[i]
-		if rec.claim.Status != dedupe.Claimed || !rec.published || rec.committed || rec.handedBack {
+		if rec.claim.Status != dedupe.Claimed || !rec.published || rec.committed {
 			continue
 		}
 		g := group{rec.topic.Tenant, rec.retention}

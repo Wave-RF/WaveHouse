@@ -196,27 +196,7 @@ type dedupeHarness struct {
 func (h *dedupeHarness) window(t *testing.T, msgs ...*mq.Message) {
 	t.Helper()
 	w := &dedupeWorker{ctx: t.Context(), out: h.out, stores: func(id tenant.ID) dedupe.Deduplicator { return h.stores[id] }, cfg: DedupeWorkerConfig{Shards: 1, Lease: time.Minute}}
-	require.True(t, w.handle(msgs, map[string]*tableHold{}))
-}
-
-// setDedupeClock puts the worker's clock under the test, and returns how to
-// move it on.
-func setDedupeClock(t *testing.T) (advance func(time.Duration)) {
-	t.Helper()
-	var mu sync.Mutex
-	now := time.Now()
-	prev := dedupeNow
-	dedupeNow = func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	t.Cleanup(func() { dedupeNow = prev })
-	return func(d time.Duration) {
-		mu.Lock()
-		defer mu.Unlock()
-		now = now.Add(d)
-	}
+	require.True(t, w.handle(msgs))
 }
 
 // startDedupe runs a dedupe worker over real stores for acme and globex,
@@ -335,16 +315,15 @@ func TestDedupeWorker_WaitsOutAnIDInFlight(t *testing.T) {
 	assert.Equal(t, []string{"one"}, h.out.records(), "the released id is this record's; the committed one makes its record a duplicate")
 }
 
-// An ingest queue that is full for one table has that table's records, the
-// refused one and the ones behind it, handed back to the stage with their
-// claims released, while another table's in the same window go on. Until its
-// backoff is out the table's records are handed back as they arrive; after
-// it they are delivered again, claimed and published.
-func TestDedupeWorker_AFullIngestQueueHandsItsTableBack(t *testing.T) {
+// An ingest queue that is full for one table holds the shard, as a store
+// that cannot answer does: the refused record is tried again in place, and
+// nothing behind it, another table's records included, is published ahead
+// of it. Once the queue has room the window goes through in the order it
+// was delivered, each record once.
+func TestDedupeWorker_AFullIngestQueueHoldsItsShard(t *testing.T) {
 	orders := mq.Topic{Tenant: "acme", Table: "orders"}
 	var full atomic.Bool
 	full.Store(true)
-	advance := setDedupeClock(t)
 	h := startDedupe(t, 1, nil)
 	h.out.refuse = func(topic mq.Topic) error {
 		if topic.Table == "events" && full.Load() {
@@ -355,28 +334,14 @@ func TestDedupeWorker_AFullIngestQueueHandsItsTableBack(t *testing.T) {
 	h.stage.deliver(events, "e1", "1", 0)
 	h.stage.deliver(orders, "o1", "1", 0)
 	h.stage.deliver(events, "e2", "2", 0)
-	require.Eventually(t, func() bool { return len(h.stage.handedBackRecords()) == 2 && len(h.out.records()) == 1 }, 10*time.Second, 2*time.Millisecond)
-	assert.Equal(t, []string{"e1", "e2"}, h.stage.handedBackRecords())
-	assert.Equal(t, []string{"o1"}, h.out.records(), "the other table's record went on")
-	h.wait(t, 1)
-	assert.Equal(t, []string{"o1"}, h.stage.ackedRecords(), "a record handed back is not acked")
+	require.Eventually(t, func() bool { return h.out.attempts() >= 3 }, 10*time.Second, 2*time.Millisecond, "the refused record is tried again")
+	assert.Empty(t, h.out.records(), "nothing passes the record the queue refused")
+	assert.Empty(t, h.stage.ackedRecords())
+	assert.Empty(t, h.stage.handedBackRecords(), "and nothing is handed back to come round out of order")
 
-	// Still inside the backoff, the clock not having moved: handed back on
-	// arrival, the queue not asked.
-	asked := h.out.attempts()
-	h.stage.deliver(events, "e3", "3", 0)
-	require.Eventually(t, func() bool { return len(h.stage.handedBackRecords()) == 3 }, 10*time.Second, 2*time.Millisecond)
-	assert.Equal(t, asked, h.out.attempts(), "a held table's record does not reach the queue")
-
-	// The backoff out and the queue with room: delivered again, each is
-	// claimed afresh (its claim was released) and published.
 	full.Store(false)
-	advance(time.Minute)
-	for _, r := range []struct{ data, id string }{{"e1", "1"}, {"e2", "2"}, {"e3", "3"}} {
-		h.stage.deliver(events, r.data, r.id, 0)
-	}
-	require.Eventually(t, func() bool { return len(h.out.records()) == 4 }, 10*time.Second, 2*time.Millisecond, "published %v", h.out.records())
-	assert.Equal(t, []string{"o1", "e1", "e2", "e3"}, h.out.records(), "in the order they came back")
+	h.wait(t, 3)
+	assert.Equal(t, []string{"e1", "o1", "e2"}, h.out.records(), "in the order delivered, each once")
 }
 
 // A publish the ingest queue could not take for another reason holds the
