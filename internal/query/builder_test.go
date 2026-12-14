@@ -823,6 +823,70 @@ func TestBuild_CountStarWithoutReadableColumns(t *testing.T) {
 	assert.Contains(t, result.SQL, "count(*) AS `n`")
 }
 
+// TestBuild_StarArgumentIsCountOnly pins #474: the "*" argument is the all-rows
+// token for count alone. Under every other allowlisted function it is a column
+// name like any other, so ClickHouse never gets a bare fn(*) to expand into every
+// column of the table, the denied ones included.
+func TestBuild_StarArgumentIsCountOnly(t *testing.T) {
+	t.Parallel()
+	others := []string{
+		"sum", "avg", "min", "max",
+		"countDistinct", "uniq", "uniqExact",
+		"any", "anyLast",
+		"argMin", "argMax",
+		"groupArray",
+		"median", "quantile",
+		"stddevPop", "stddevSamp",
+		"varPop", "varSamp",
+		"UNIQ", "ArgMax",
+	}
+	denySecret := &policy.ResolvedPermissions{Allowed: true, Select: &policy.ResolvedSelect{DenyColumns: []string{"org_id"}}}
+
+	for _, fn := range others {
+		t.Run(fn+" on a table with no column named *", func(t *testing.T) {
+			t.Parallel()
+			sq := &StructuredQuery{Aggregations: []Aggregation{{Fn: fn, Column: "*", Alias: "o"}}}
+			for _, perms := range []*policy.ResolvedPermissions{nil, denySecret} {
+				_, err := Build("clicks", sq, testSchema(), perms, 0, DefaultMaxRows)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "unknown column: *")
+			}
+		})
+	}
+
+	// A table that really has a column named "*": the argument is that column,
+	// quoted, and the role's column lists apply to it.
+	starSchema := &discovery.TableSchema{Name: "t", Columns: []discovery.Column{
+		{Name: "*", Type: "String"},
+		{Name: "secret", Type: "String"},
+	}}
+	for _, fn := range others {
+		t.Run(fn+" on a column named *", func(t *testing.T) {
+			t.Parallel()
+			sq := &StructuredQuery{Aggregations: []Aggregation{{Fn: fn, Column: "*", Alias: "o"}}}
+			result, err := Build("t", sq, starSchema, nil, 0, DefaultMaxRows)
+			require.NoError(t, err)
+			assert.Equal(t, "SELECT "+fn+"(`*`) AS `o` FROM `t` LIMIT 10000", result.SQL)
+
+			denyStar := &policy.ResolvedPermissions{Allowed: true, Select: &policy.ResolvedSelect{DenyColumns: []string{"*"}}}
+			_, err = Build("t", sq, starSchema, denyStar, 0, DefaultMaxRows)
+			var fce *ForbiddenColumnError
+			require.ErrorAs(t, err, &fce)
+			assert.Equal(t, "*", fce.Column)
+		})
+	}
+
+	// count(*) stays the all-rows token in any letter case, column named "*" or not.
+	for _, fn := range []string{"count", "COUNT", "Count"} {
+		for _, schema := range []*discovery.TableSchema{testSchema(), starSchema} {
+			sq := &StructuredQuery{Aggregations: []Aggregation{{Fn: fn, Column: "*", Alias: "n"}}}
+			result, err := Build(schema.Name, sq, schema, denySecret, 0, DefaultMaxRows)
+			require.NoError(t, err)
+			assert.Contains(t, result.SQL, fn+"(*) AS `n`")
+		}
+	}
+}
+
 // TestBuild_AggregationAliasQuotedAndContained is the successor to the old
 // strict-alias rejection test. Aliases are now permissive identifiers (ClickHouse
 // allows arbitrary quoted alias names), so an injection-shaped alias is no longer

@@ -574,7 +574,7 @@ Every column the query references — in `columns`, an aggregation argument, `fi
 | ----- | ---- | -------- | ----------- |
 | `columns` | string \| string[] | No | Columns to SELECT — an array, or a single string for one column. A literal `"*"` is the column *named* `*`, **not** a wildcard. Omit (or send `[]` / `""`) to select nothing; use `select_all` for a full-row read. Mutually exclusive with `select_all`. |
 | `select_all` | bool | No | Select every column the role may read (the all-columns wildcard, expanded server-side to the allow/deny set). Mutually exclusive with a non-empty `columns`, and with `aggregations`. |
-| `aggregations` | object[] | No | Aggregation functions (`fn`, `column`, `alias`). |
+| `aggregations` | object[] | No | Aggregation functions (`fn`, `column`, `alias`). A `column` of `"*"` is the all-rows argument of `count` only (`count(*)`). Under any other function it is the column *named* `*`, so on a table with no such column the request is rejected with `400 unknown column: *`. |
 | `filters` | object[] | No | WHERE conditions (`column`, `op`, `value`). Ops: eq, neq, gt, gte, lt, lte, in, like. |
 | `group_by` | string[] | No | GROUP BY columns. |
 | `order_by` | object[] | No | ORDER BY clauses (`column`, `dir`). |
