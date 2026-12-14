@@ -191,8 +191,9 @@ func TestVerifyNATSTopology_Findings(t *testing.T) {
 		}, spec, req(p0+"/wh-ingest-0", "ack_policy")},
 		{"durable ack_wait", durable(func(c *jetstream.ConsumerConfig) { c.AckWait = 30 * time.Second }), spec, req(p0+"/wh-ingest-0", "ack_wait")},
 		{"durable max_deliver", durable(func(c *jetstream.ConsumerConfig) { c.MaxDeliver = 5 }), spec, req(p0+"/wh-ingest-0", "max_deliver")},
-		{"durable max_ack_pending unlimited", durable(func(c *jetstream.ConsumerConfig) { c.MaxAckPending = -1 }), spec, req(p0+"/wh-ingest-0", "max_ack_pending")},
-		{"durable max_ack_pending low", durable(func(c *jetstream.ConsumerConfig) { c.MaxAckPending = 100 }), spec, rec(p0+"/wh-ingest-0", "max_ack_pending")},
+		// Any cap lets one tenant's refused rows stop its shard (#702).
+		{"durable max_ack_pending set", durable(func(c *jetstream.ConsumerConfig) { c.MaxAckPending = 100000 }), spec, req(p0+"/wh-ingest-0", "max_ack_pending")},
+		{"durable max_ack_pending defaulted", durable(func(c *jetstream.ConsumerConfig) { c.MaxAckPending = 0 }), spec, req(p0+"/wh-ingest-0", "max_ack_pending")},
 		// A work queue refuses such a durable itself; on a partition of the
 		// wrong retention the verifier still names it.
 		{"durable deliver_policy", func(t *testing.T, tp *fixtureTopology) {

@@ -277,7 +277,7 @@ func natsManifestObjects(o NATSManifestOptions) []nackObject {
 					AckPolicy:      "explicit",
 					AckWait:        nackDuration(t.AckWait),
 					MaxDeliver:     -1,
-					MaxAckPending:  t.MaxAckPending,
+					MaxAckPending:  -1, // no limit: nats_topology.go, durable
 					FilterSubject:  natsShardFilter(t.Prefix, p, sh),
 					PriorityPolicy: "pinned_client",
 					PriorityGroups: []string{natsPriorityGroup},
@@ -339,9 +339,6 @@ func manifestFlags(o NATSManifestOptions) string {
 	}
 	if t.AckWait != DefaultAckWait {
 		flags += " --ack-wait " + t.AckWait.String()
-	}
-	if t.MaxAckPending != DefaultMaxAckPending {
-		flags += " --max-ack-pending " + strconv.Itoa(t.MaxAckPending)
 	}
 	if t.CoordBucket != "" && t.CoordBucket != DefaultNATSCoordBucket(t.Prefix) {
 		flags += " --coord-bucket " + t.CoordBucket

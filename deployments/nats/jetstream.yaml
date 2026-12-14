@@ -56,7 +56,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.0.0.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -75,7 +75,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.0.1.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -94,7 +94,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.0.2.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -113,7 +113,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.0.3.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -132,7 +132,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.0.4.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -151,7 +151,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.0.5.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -170,7 +170,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.0.6.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -189,7 +189,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.0.7.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -236,7 +236,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.1.0.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -255,7 +255,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.1.1.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -274,7 +274,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.1.2.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -293,7 +293,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.1.3.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -312,7 +312,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.1.4.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -331,7 +331,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.1.5.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -350,7 +350,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.1.6.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -369,7 +369,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.1.7.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -416,7 +416,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.2.0.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -435,7 +435,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.2.1.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -454,7 +454,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.2.2.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -473,7 +473,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.2.3.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -492,7 +492,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.2.4.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -511,7 +511,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.2.5.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -530,7 +530,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.2.6.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -549,7 +549,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.2.7.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -596,7 +596,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.3.0.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -615,7 +615,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.3.1.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -634,7 +634,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.3.2.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -653,7 +653,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.3.3.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -672,7 +672,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.3.4.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -691,7 +691,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.3.5.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -710,7 +710,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.3.6.>
   priorityPolicy: pinned_client
   priorityGroups:
@@ -729,7 +729,7 @@ spec:
   ackPolicy: explicit
   ackWait: 1m
   maxDeliver: -1
-  maxAckPending: 100000
+  maxAckPending: -1
   filterSubject: wh.ingest.3.7.>
   priorityPolicy: pinned_client
   priorityGroups:

@@ -49,9 +49,8 @@ func (a *App) wireNATSMQ(ctx context.Context) error {
 			// What the ingest worker's consumer asks of the shard durables
 			// (wireIngestWorker hands it the same values), checked against
 			// the operator's at boot like the shard count.
-			AckWait:       a.cfg.MQ.AckWait,
-			MaxAckPending: a.cfg.MQ.MaxAckPending,
-			Prefetch:      a.cfg.MQ.Prefetch,
+			AckWait:  a.cfg.MQ.AckWait,
+			Prefetch: a.cfg.MQ.Prefetch,
 		},
 		ConnectTimeout: n.ConnectTimeout,
 		TopologyWait:   n.TopologyWait,

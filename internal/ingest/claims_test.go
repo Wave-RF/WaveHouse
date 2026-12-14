@@ -615,7 +615,7 @@ func TestClaims_GaugesReport(t *testing.T) { //nolint:paralleltest // substitute
 
 	f := newFakeShards(4)
 	f.states = []mq.UnitState{
-		{Unit: "S/u-00", Pending: 7, AckPending: 10, MaxAckPending: 10, Redelivered: 3, Held: true},
+		{Unit: "S/u-00", Pending: 7, AckPending: 10, Redelivered: 3, Held: true},
 		{Unit: "S/u-01", Pending: 2, Held: false},
 	}
 	startClaims(t, f, coord.NewLocal(), "a", ClaimConfig{}, nil)
@@ -648,7 +648,6 @@ func TestClaims_GaugesReport(t *testing.T) { //nolint:paralleltest // substitute
 	assert.Equal(t, map[string]int64{"S/u-00": 1, "S/u-01": 1, "S/u-02": 1, "S/u-03": 1}, byShard["wavehouse_ingest_shard_owned"])
 	assert.Equal(t, map[string]int64{"S/u-00": 7, "S/u-01": 2}, byShard["wavehouse_ingest_shard_pending"])
 	assert.Equal(t, map[string]int64{"S/u-00": 10, "S/u-01": 0}, byShard["wavehouse_ingest_shard_ack_pending"])
-	assert.Equal(t, map[string]int64{"S/u-00": 10, "S/u-01": 0}, byShard["wavehouse_ingest_shard_max_ack_pending"])
 	assert.Equal(t, map[string]int64{"S/u-00": 3, "S/u-01": 0}, byShard["wavehouse_ingest_shard_redelivered"])
 }
 

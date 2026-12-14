@@ -44,7 +44,6 @@ func TestRunMQ_ExitCodes(t *testing.T) {
 		"resized to fit":    {[]string{"manifests", "--partitions", "6", "--partition-max-bytes", "10Gi"}, 0},
 		"zero timeout":      {[]string{"manifests", "--publish-timeout", "0s"}, 2},
 		"zero ack wait":     {[]string{"manifests", "--ack-wait", "0s"}, 2},
-		"zero ack pending":  {[]string{"manifests", "--max-ack-pending", "0"}, 2},
 		"bad consumer":      {[]string{"manifests", "--ingest-consumer", "a.b"}, 1},
 		"bad history":       {[]string{"manifests", "--history-stream", "A B"}, 1},
 		"bad js domain":     {[]string{"permissions", "--js-domain", "a.b"}, 1},
@@ -103,15 +102,19 @@ func TestRunMQManifests_NamesAndPublishTimeout(t *testing.T) {
 	}
 }
 
-// The consumer settings boot config takes (mq.ack_wait, mq.max_ack_pending)
-// are flags too, rendered into every shard durable and recorded in the
-// generated-by line, so an operator who raised them regenerates to match.
+// The consumer setting boot config takes (mq.ack_wait) is a flag too,
+// rendered into every shard durable and recorded in the generated-by line, so
+// an operator who raised it regenerates to match. mq.max_ack_pending is not:
+// a shard durable has no cap on unacked rows, and there is no flag for one.
 func TestRunMQManifests_ConsumerSettings(t *testing.T) {
 	var out, errOut bytes.Buffer
-	require.Equal(t, 0, runMQ([]string{"manifests", "--partitions", "1", "--shards", "1", "--ack-wait", "2m", "--max-ack-pending", "20000"}, &out, &errOut), errOut.String())
-	for _, want := range []string{"ackWait: 2m\n", "maxAckPending: 20000\n", "--ack-wait 2m0s --max-ack-pending 20000"} {
+	require.Equal(t, 0, runMQ([]string{"manifests", "--partitions", "1", "--shards", "1", "--ack-wait", "2m"}, &out, &errOut), errOut.String())
+	for _, want := range []string{"ackWait: 2m\n", "maxAckPending: -1\n", "--ack-wait 2m0s"} {
 		assert.Contains(t, out.String(), want)
 	}
+	out.Reset()
+	errOut.Reset()
+	assert.Equal(t, 2, runMQ([]string{"manifests", "--max-ack-pending", "20000"}, &out, &errOut), "the flag is gone")
 }
 
 // Under a JetStream domain the API and KV subjects come in the domain's form

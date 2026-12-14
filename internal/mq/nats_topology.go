@@ -51,13 +51,14 @@ type NATSTopology struct {
 	// CoordBucket is the KV bucket this process holds its leases in; empty
 	// when it holds none there, and then the bucket is not checked.
 	CoordBucket string
-	// AckWait, MaxAckPending and Prefetch are what the ingest worker asks of
-	// the durable: boot config's mq.ack_wait, mq.max_ack_pending and
-	// mq.prefetch (internal/app hands them over), which the operator's
-	// durables must agree with (durable), as they must with Shards.
-	AckWait       time.Duration
-	MaxAckPending int
-	Prefetch      int
+	// AckWait and Prefetch are what the ingest worker asks of the durable:
+	// boot config's mq.ack_wait and mq.prefetch (internal/app hands them
+	// over), which the operator's durables must agree with (durable), as
+	// they must with Shards. mq.max_ack_pending is not among them: a shard
+	// durable has no cap on its unacked rows, and what a process holds of
+	// them is its own to bound (ConsumerConfig.MaxHeld).
+	AckWait  time.Duration
+	Prefetch int
 }
 
 // Defaults for a NATSTopology's zero fields.
@@ -103,9 +104,6 @@ func (t NATSTopology) withDefaults() NATSTopology {
 	if t.AckWait == 0 {
 		t.AckWait = DefaultAckWait
 	}
-	if t.MaxAckPending == 0 {
-		t.MaxAckPending = DefaultMaxAckPending
-	}
 	if t.Prefetch == 0 {
 		t.Prefetch = DefaultPrefetch
 	}
@@ -134,12 +132,9 @@ func (t NATSTopology) validate() error {
 		return fmt.Errorf("coord bucket %q must be a KV bucket name of [a-zA-Z0-9_-]", t.coordBucket())
 	}
 	// Zero took the defaults above; config.Validate holds the configured
-	// values to the same, and max_ack_pending to at least the prefetch.
+	// values to the same.
 	if t.AckWait <= 0 {
 		return fmt.Errorf("ack wait must be positive, got %s", t.AckWait)
-	}
-	if t.MaxAckPending < 1 {
-		return fmt.Errorf("max ack pending must be at least 1, got %d", t.MaxAckPending)
 	}
 	if t.Prefetch < 1 {
 		return fmt.Errorf("prefetch must be at least 1, got %d", t.Prefetch)
@@ -569,11 +564,12 @@ func (v *topologyVerifier) durable(ctx context.Context, s jetstream.Stream, name
 	if cfg.MaxDeliver != -1 {
 		req("max_deliver", "is %d; must be -1, or a row that is never written stays in the partition undelivered", cfg.MaxDeliver)
 	}
-	switch {
-	case cfg.MaxAckPending <= 0:
-		req("max_ack_pending", "is %d; must be set", cfg.MaxAckPending)
-	case cfg.MaxAckPending < t.MaxAckPending:
-		v.add(FindingRecommended, obj, "max_ack_pending", "is %d; the ingest worker expects %d (mq.max_ack_pending)", cfg.MaxAckPending, t.MaxAckPending)
+	// The rows one tenant's ClickHouse refuses wait out their retries
+	// unacked: under a cap they fill it, and the server then delivers nothing
+	// more from the shard, to any tenant (#702). The worker bounds what it
+	// holds itself.
+	if cfg.MaxAckPending != -1 {
+		req("max_ack_pending", "is %d; must be -1 (no limit), or the rows one tenant's ClickHouse refuses, waiting to be retried, stop every other table in the shard once they reach it", cfg.MaxAckPending)
 	}
 	if cfg.DeliverPolicy != jetstream.DeliverAllPolicy {
 		req("deliver_policy", "is %s; must be all", cfg.DeliverPolicy)
