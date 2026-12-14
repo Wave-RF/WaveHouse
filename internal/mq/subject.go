@@ -11,14 +11,16 @@ import (
 // The embedded broker's naming. Private to this package: everything else
 // addresses events by Topic.
 const (
-	// Each tenant's queue is three JetStream streams named after it:
-	// INGEST_<tenant>, HISTORY_<tenant> and DLQ_<tenant>. The prefixes differ
+	// Each tenant's queue is four JetStream streams named after it:
+	// INGEST_<tenant>, STAGE_<tenant> (the dedupe stage, ahead of the ingest
+	// stream), HISTORY_<tenant> and DLQ_<tenant>. The prefixes differ
 	// in their first letter, so no tenant id makes one kind's name another's,
 	// and the tenant grammar (tenant.Parse: letters, digits, '_' and '-', at
 	// most tenant.MaxLen bytes) keeps every name inside JetStream's. No
 	// namespacing beyond that: the embedded server is private to the WaveHouse
 	// process.
 	ingestStreamPrefix  = "INGEST_"
+	stageStreamPrefix   = "STAGE_"
 	historyStreamPrefix = "HISTORY_"
 	dlqStreamPrefix     = "DLQ_"
 
@@ -38,7 +40,10 @@ const (
 	// dead-letter queue, or recording it in the history, is a prefix swap.
 	// The live subjects are held by no stream: the tenant's ingest stream
 	// republishes every row it stores there (live.go).
+	// The dedupe subjects are the tenant's stage stream's: the dedupe stage
+	// (Stage), never republished.
 	ingestPrefix = "ingest."
+	dedupePrefix = "dedupe."
 	livePrefix   = "live."
 	histPrefix   = "hist."
 	dlqPrefix    = "dlq."
@@ -47,6 +52,7 @@ const (
 // ingestStreamName / historyStreamName / dlqStreamName name tenant id's
 // three streams.
 func ingestStreamName(id tenant.ID) string  { return ingestStreamPrefix + string(id) }
+func stageStreamName(id tenant.ID) string   { return stageStreamPrefix + string(id) }
 func historyStreamName(id tenant.ID) string { return historyStreamPrefix + string(id) }
 func dlqStreamName(id tenant.ID) string     { return dlqStreamPrefix + string(id) }
 

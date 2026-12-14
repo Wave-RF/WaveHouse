@@ -49,7 +49,7 @@ func TestNew_NATSBackend(t *testing.T) {
 	_, ok := a.MQ().(*mq.ExternalNATS)
 	require.True(t, ok, "mq.backend: nats wires mq.ExternalNATS, got %T", a.MQ())
 	assert.Equal(t, []string{
-		"clickhouse", "schema discovery", "dedupe", "mq", "cache", "coord",
+		"clickhouse", "schema discovery", "mq", "cache", "coord",
 		"hub bridge", "keepalive", "ingest worker",
 		"auth", "sighup", "settings watcher", "http server",
 	}, componentNames(a))
