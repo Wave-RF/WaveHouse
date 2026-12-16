@@ -280,7 +280,7 @@ Each is compared exactly, letter case and a trailing slash included, and a value
 
 Both keys are required and either may be `""`, which skips that check. Some providers put no `aud` in their access tokens by default (Amazon Cognito and WorkOS AuthKit among them), so leave `audience` empty until the provider is configured to add one. While `jwks_url` is set and `audience` is empty, `wavehouse validate`, boot and every reload warn about it.
 
-A reload adopts the tenant's policy a moment before its new verifier. If one reload both tightens `auth` and grants a role more in `policies.json`, a request that arrives in that moment can pass the old token checks and be judged by the new policy. To rule that out, reload the `auth` change first and the policy change after it. A live stream keeps the role and claims it opened with, whatever a reload changes in `auth` ([Where each rule is enforced](/access-control#where-each-rule-is-enforced)).
+A tightened check applies to requests that start after the reload. A token is checked once, when its request starts, while the policy is read afterwards: once for a query, and on every event of a live stream, which keeps the role and claims it opened with for as long as it stays connected ([Where each rule is enforced](/access-control#where-each-rule-is-enforced)). So a stream opened before the reload, or a request still running through it, also gets whatever a later policy change grants its role. When new access must reach only tokens that pass the new checks, change `auth`, restart every process that runs the `api` role, which ends its open streams, and only then change `policies.json`.
 
 ## Dead Letter Queue
 
