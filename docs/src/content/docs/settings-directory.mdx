@@ -276,7 +276,7 @@ A valid signature shows who signed a token, not which application it was issued 
 }
 ```
 
-Each is compared exactly, letter case and a trailing slash included. `aud` may be a list, and one entry has to match. A token that fails either check is invalid like one with a bad signature: the request falls back to the policy `default_role`, and answers `401` if that role is denied. Both checks apply to HMAC tokens as well, where they matter when other applications sign with the same secret.
+Each is compared exactly, letter case and a trailing slash included, and a value with whitespace around it is a validation error. `aud` may be a list, and one entry has to match. A token that fails either check is invalid like one with a bad signature: the request falls back to the policy `default_role`, and answers `401` if that role is denied. Both checks apply to HMAC tokens as well, where they matter when other applications sign with the same secret.
 
 Both keys are required and either may be `""`, which skips that check. Some providers put no `aud` in their access tokens by default (Amazon Cognito and WorkOS AuthKit among them), so leave `audience` empty until the provider is configured to add one. While `jwks_url` is set and `audience` is empty, `wavehouse validate`, boot and every reload warn about it.
 

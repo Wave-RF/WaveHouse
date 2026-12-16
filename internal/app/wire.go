@@ -899,6 +899,10 @@ func (a *App) wireAuth() func(http.Handler) http.Handler {
 		case s.JWKSURL == "" && s.JWTSecret == "":
 			slog.Warn("no auth.jwt_secret and no auth.jwks_url in this tenant's settings: no token can be validated for it, so its every request resolves to its policy default_role (public access)", "tenant", id)
 		case s.JWKSURL != "" && s.Audience == "":
+			// Boot also logs the validator's finding for this. The second
+			// line is deliberate (Eric, 2026-12-16, #320): it sits beside
+			// the no-verifier warning above and carries the tenant as an
+			// attribute, so an operator reading boot's auth lines sees it.
 			slog.Warn("auth.jwks_url is set with no auth.audience in this tenant's settings: a token its identity provider issued for any other application is accepted", "tenant", id)
 		}
 	}
