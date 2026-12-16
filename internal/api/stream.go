@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+
 	"github.com/Wave-RF/WaveHouse/internal/auth"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/observability"
@@ -21,9 +23,10 @@ const dropWarnInterval = 10 * time.Second
 
 // Why a stream ended, as its close log line says (the "end" field).
 const (
-	endClientGone = "client_gone" // the client disconnected, or a write to it failed
-	endShutdown   = "shutdown"    // the server began shutting down
-	endEvicted    = "evicted"     // its tenant is no longer served, or the live feed may have skipped events
+	endClientGone   = "client_gone"   // the client disconnected, or a write to it failed
+	endShutdown     = "shutdown"      // the server began shutting down
+	endEvicted      = "evicted"       // its tenant is no longer served, or the live feed may have skipped events
+	endTokenExpired = "token_expired" // the token it was opened with expired
 )
 
 // StreamHandler handles GET /v1/stream
@@ -79,6 +82,16 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A token that does not validate is refused here whatever the default_role
+	// may read (#239). Every other route runs such a request as the default_role
+	// and answers 401 only when that is denied, but a stream has no answer to
+	// deny: it would open and stay open, short of rows, with nothing to say the
+	// token is why. No token at all is the default_role's stream, as ever.
+	if auth.AuthErrorFromContext(r.Context()) != nil {
+		writeAuthzDenied(w, r, "", nil, slog.String("gate", "stream"), slog.String("table", table))
+		return
+	}
+
 	// Resolve stream permissions for this request. The raw role from context is the
 	// bucket key: the Hub serializes the column projection once per (topic, role),
 	// since column visibility derives only from the role+table policy entry. Claims
@@ -87,6 +100,9 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	// bucket key. Evaluate maps an empty role to the policy default_role.
 	role := auth.RoleFromContext(r.Context())
 	claims, _ := auth.ClaimsFromContext(r.Context())
+	// live is done when the client goes away or the stream's token expires.
+	live, cancelLive := untilExpiry(r.Context(), claims)
+	defer cancelLive()
 
 	// TODO: impl scope
 	scope := ""
@@ -208,7 +224,7 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			}
 			return true
 		}
-		replayCtx, cancelReplay := h.replayContext(r, sub)
+		replayCtx, cancelReplay := h.replayContext(live, sub)
 		since, err := time.Parse(time.RFC3339Nano, sinceStr)
 		if err != nil {
 			// Fall back to RFC3339 without nanos.
@@ -242,7 +258,12 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	var warned int64
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-live.Done():
+			if r.Context().Err() == nil {
+				// The client reconnects with a new token and gap-fills via
+				// Last-Event-ID; with the same one it is refused above.
+				end = endTokenExpired
+			}
 			return
 		case <-h.Closing:
 			end = endShutdown
@@ -298,13 +319,24 @@ func (h *StreamHandler) closeStream(ctx context.Context, sub *stream.Subscriber,
 		"queue_peak", peak, "queue_capacity", capacity)
 }
 
-// replayContext is the gap-fill's context: the request's, cancelled early
-// when the server begins shutting down or sub is evicted. Neither cancels a
-// request context itself, so without this the consumer creation — an MQ
+// untilExpiry is ctx, done as well once the token claims came from expires. It
+// costs a stream one timer and no goroutine. A token with no exp, the operator
+// key and a request with no token have nothing to expire: ctx itself.
+func untilExpiry(ctx context.Context, claims jwt.MapClaims) (context.Context, context.CancelFunc) {
+	exp, err := claims.GetExpirationTime()
+	if err != nil || exp == nil {
+		return ctx, func() {}
+	}
+	return context.WithDeadline(ctx, exp.Time)
+}
+
+// replayContext is the gap-fill's context: the stream's (the request's, until
+// its token expires), cancelled early when the server begins shutting down or
+// sub is evicted. Neither cancels that context itself, so without this the consumer creation — an MQ
 // round trip made before the replay loop's first check — could hold the
 // drain, and a long gap-fill would run on for a tenant no longer served.
-func (h *StreamHandler) replayContext(r *http.Request, sub *stream.Subscriber) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(r.Context())
+func (h *StreamHandler) replayContext(parent context.Context, sub *stream.Subscriber) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
 	go func() {
 		defer observability.Crash("sse_stream")
 		select {
@@ -319,8 +351,8 @@ func (h *StreamHandler) replayContext(r *http.Request, sub *stream.Subscriber) (
 }
 
 // replay sends every message retained on topic since the given time to the
-// callback until caught up or ctx is done (the client went away, or the
-// server is shutting down — a long gap-fill must not hold the drain any more
+// callback until caught up or ctx is done (the client went away, its token
+// expired, or the server is shutting down — a long gap-fill must not hold the drain any more
 // than a live stream would), and reports whether it caught up. A replay that
 // cannot start, that fails before catching up, or that could not read one of
 // the queues, is not fatal to the stream — the client still gets live events

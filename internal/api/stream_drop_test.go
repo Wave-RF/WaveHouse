@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wave-RF/WaveHouse/internal/auth"
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/settings"
@@ -273,6 +274,7 @@ func TestSSE_CloseStreamCountsQueuedFramesByEnd(t *testing.T) {
 	}{
 		{endShutdown, stream.DropStreamClosed},
 		{endEvicted, stream.DropStreamClosed},
+		{endTokenExpired, stream.DropStreamClosed},
 		{endClientGone, stream.DropClientGone},
 	}
 	for _, tt := range tests {
@@ -292,6 +294,34 @@ func TestSSE_CloseStreamCountsQueuedFramesByEnd(t *testing.T) {
 			assert.Equal(t, tt.end, closed[0]["end"])
 			assert.Equal(t, "viewer", closed[0]["role"])
 			assert.InDelta(t, 2, closed[0]["frames_discarded"], 0)
+		})
+	}
+}
+
+// A stream its token's expiry ended says so on its close line, and one whose
+// client left first says client_gone, though its token had an expiry too.
+func TestSSE_CloseLineNamesTokenExpiry(t *testing.T) {
+	for _, tt := range []struct {
+		end    string
+		leaves bool
+	}{
+		{endTokenExpired, false},
+		{endClientGone, true},
+	} {
+		t.Run(tt.end, func(t *testing.T) {
+			logs := logtest.Capture(t, slog.LevelInfo)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tt.leaves {
+				cancel()
+			}
+			claims, _ := expiringSoon()
+			ctx = auth.WithClaims(ctx, claims)
+			h := &StreamHandler{Hub: stream.NewHub(nil, nil, nil)}
+			h.Handle(httptest.NewRecorder(), withTenant(httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)))
+			closed := logLines(t, logs, "SSE stream closed")
+			require.Len(t, closed, 1)
+			assert.Equal(t, tt.end, closed[0]["end"])
 		})
 	}
 }

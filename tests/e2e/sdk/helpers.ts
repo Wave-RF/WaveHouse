@@ -15,12 +15,16 @@ export const JWT_SECRET = "sdk-dev-secret";
 
 // ── JWT Builder ───────────────────────────────────────────────────────────────
 
-export function makeJWT(claims: Record<string, unknown>, secret: string = JWT_SECRET): string {
+export function makeJWT(
+  claims: Record<string, unknown>,
+  secret: string = JWT_SECRET,
+  ttlSeconds = 3600,
+): string {
   const header = { alg: "HS256", typ: "JWT" };
   const payload = {
     ...claims,
     iat: Math.floor(Date.now() / 1000),
-    exp: Math.floor(Date.now() / 1000) + 3600,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
   };
   const encode = (obj: unknown) => Buffer.from(JSON.stringify(obj)).toString("base64url");
 

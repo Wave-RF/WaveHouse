@@ -12,11 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wave-RF/WaveHouse/internal/auth"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/settings"
 	"github.com/Wave-RF/WaveHouse/internal/stream"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -536,4 +538,116 @@ func TestSSE_EndsWhenItsTenantIsNoLongerServed(t *testing.T) {
 		assert.Zero(t, hb.Len(), "it never reached the keepalive wheel")
 		assert.Contains(t, w.Body.String(), ": connected", "admitted, then ended")
 	})
+}
+
+// expiringSoon is the claims of a token that expires at the first whole second
+// at least 100 ms from now, the precision jwt reads an exp at, and that time.
+func expiringSoon() (jwt.MapClaims, time.Time) {
+	exp := time.Now().Add(1100 * time.Millisecond).Truncate(time.Second)
+	return jwt.MapClaims{"role": "viewer", "exp": float64(exp.Unix())}, exp
+}
+
+// A stream ends when the token it was opened with expires (#239), whether it is
+// idle, busy or mid-gap-fill, and one whose token has no exp, or that carries
+// no token, does not.
+func TestSSE_EndsWhenItsTokenExpires(t *testing.T) {
+	t.Parallel()
+	topic := mq.Topic{Tenant: tenant.Default, Table: "clicks"}
+	// handle runs the stream in the background; the request is not cancelled
+	// before the test ends, so a stream that ends has ended itself.
+	handle := func(t *testing.T, h *StreamHandler, claims jwt.MapClaims, lastEventID string) (done <-chan struct{}, cancel func()) {
+		t.Helper()
+		ctx, cancelReq := context.WithCancel(context.Background())
+		t.Cleanup(cancelReq)
+		if claims != nil {
+			ctx = auth.WithRole(auth.WithClaims(ctx, claims), "viewer")
+		}
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)
+		if lastEventID != "" {
+			req.Header.Set("Last-Event-ID", lastEventID)
+		}
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			h.Handle(&streamRecorder{ResponseRecorder: httptest.NewRecorder()}, withTenant(req))
+		}()
+		return ended, cancelReq
+	}
+	endsAtExpiry := func(t *testing.T, done <-chan struct{}, exp time.Time) {
+		t.Helper()
+		select {
+		case <-done:
+			assert.False(t, time.Now().Before(exp), "ended before its token expired")
+		case <-time.After(5 * time.Second):
+			t.Fatal("the stream outlived its token")
+		}
+	}
+
+	t.Run("idle", func(t *testing.T) {
+		t.Parallel()
+		hub := stream.NewHub(nil, nil, nil)
+		claims, exp := expiringSoon()
+		done, _ := handle(t, &StreamHandler{Hub: hub}, claims, "")
+		endsAtExpiry(t, done, exp)
+		assert.Zero(t, hub.Len(topic))
+	})
+	t.Run("with events arriving throughout", func(t *testing.T) {
+		t.Parallel()
+		hub := stream.NewHub(nil, nil, nil)
+		claims, exp := expiringSoon()
+		done, _ := handle(t, &StreamHandler{Hub: hub}, claims, "")
+		stop := make(chan struct{})
+		var feed sync.WaitGroup
+		feed.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					hub.Broadcast(topic, []byte(clickEvent("2026-11-23T10:00:01Z", 1)))
+				}
+			}
+		})
+		endsAtExpiry(t, done, exp)
+		close(stop)
+		feed.Wait()
+	})
+	t.Run("mid gap-fill", func(t *testing.T) {
+		t.Parallel()
+		replayer := blockingReplayer{started: make(chan struct{})}
+		claims, exp := expiringSoon()
+		done, _ := handle(t, &StreamHandler{Hub: stream.NewHub(nil, nil, nil), Replayer: replayer}, claims, "2026-09-24T00:00:00Z")
+		endsAtExpiry(t, done, exp)
+	})
+	for name, claims := range map[string]jwt.MapClaims{
+		"a token with no exp stays open": {"role": "viewer"},
+		"no token stays open":            nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			done, cancel := handle(t, &StreamHandler{Hub: stream.NewHub(nil, nil, nil)}, claims, "")
+			select {
+			case <-done:
+				t.Fatal("ended with nothing to expire")
+			case <-time.After(200 * time.Millisecond):
+			}
+			cancel()
+			<-done
+		})
+	}
+}
+
+// A token that does not validate is refused with the reason, before the stream
+// opens, though the default_role could have streamed the table (#239). A
+// request with no token is the default_role's, as on every other route.
+func TestSSE_RefusesATokenThatDoesNotValidate(t *testing.T) {
+	t.Parallel()
+	hub := stream.NewHub(nil, nil, nil)
+	ctx := auth.WithAuthError(context.Background(), errors.New("token expired"))
+	w := httptest.NewRecorder()
+	(&StreamHandler{Hub: hub}).Handle(w, withTenant(httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)))
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.JSONEq(t, `{"error":"token expired"}`, w.Body.String())
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"), "not an event stream")
+	assert.Zero(t, hub.Len(mq.Topic{Tenant: tenant.Default, Table: "clicks"}))
 }
