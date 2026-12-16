@@ -772,6 +772,14 @@ func (v *validator) required(path string) {
 	v.errorf(FileConfig, path, "required — config.json has no defaults, every key is set explicitly")
 }
 
+// checkTokenClaim refuses an expected claim value with whitespace around it:
+// the claim is compared exactly, so it would refuse every token.
+func (v *validator) checkTokenClaim(path, want string) {
+	if strings.TrimSpace(want) != want {
+		v.errorf(FileConfig, path, "must have no surrounding whitespace, got %q", want)
+	}
+}
+
 func (v *validator) parseConfig(data []byte) TenantConfig {
 	var c TenantConfig
 	if !v.parseFile(FileConfig, data, &c) {
@@ -813,6 +821,23 @@ func (v *validator) parseConfig(data []byte) TenantConfig {
 			v.required("auth.jwt_secret")
 		case a.JWKSURL != nil && *a.JWKSURL != "" && *a.JWTSecret != "":
 			v.warnf(FileConfig, "auth.jwt_secret", "ignored while auth.jwks_url is set: JWKS is the sole verifier")
+		}
+		// Required like every key, and empty checks nothing: some providers
+		// mint access tokens with no aud at all, so an empty audience under
+		// a JWKS URL is a warning, not an error. Under the HMAC secret the
+		// key is the tenant's own, so it is not even that.
+		if a.Audience == nil {
+			v.required("auth.audience")
+		} else {
+			v.checkTokenClaim("auth.audience", *a.Audience)
+			if *a.Audience == "" && a.JWKSURL != nil && *a.JWKSURL != "" {
+				v.warnf(FileConfig, "auth.audience", "empty while auth.jwks_url is set: a token the identity provider issued for any other application is accepted")
+			}
+		}
+		if a.Issuer == nil {
+			v.required("auth.issuer")
+		} else {
+			v.checkTokenClaim("auth.issuer", *a.Issuer)
 		}
 	}
 	v.checkSecretsMode(c)

@@ -280,7 +280,7 @@ func tenantSettings(ch *chInstance, database string) (map[string][]byte, error) 
 			"headers": map[string]any{}, "max_open_conns": 10, "max_idle_conns": 5,
 		},
 		"mq":   map[string]any{"max_bytes_gb": 1},
-		"auth": map[string]any{"jwks_url": "", "jwt_secret": testutil.TestJWTSecret, "role_claim": "role"},
+		"auth": map[string]any{"jwks_url": "", "jwt_secret": testutil.TestJWTSecret, "audience": "", "issuer": "", "role_claim": "role"},
 	}
 	for key, val := range patch {
 		if doc[key], err = json.Marshal(val); err != nil {

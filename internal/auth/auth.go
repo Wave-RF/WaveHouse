@@ -43,6 +43,11 @@ type Wiring struct {
 	// JWTSecret is the HMAC secret, the verifier when JWKSURL is empty; a
 	// tenant's own, so a reload that rotates it rebuilds the verifier.
 	JWTSecret string
+	// Audience and Issuer, when non-empty, are what a token's aud must
+	// contain and its iss must be, under either verifier; a token without
+	// the claim is refused. Empty checks nothing.
+	Audience  string
+	Issuer    string
 	RoleClaim string // dot-separated claim path, e.g. "role" or "app_metadata.role"
 }
 
@@ -82,8 +87,8 @@ const jwksMaxBytes = 1 << 20
 
 // ErrVerifierPending is the auth error stashed for a token that could not
 // be checked because its tenant's JWKS has not been fetched yet — at boot,
-// or after a reload changed the tenant's jwks_url or role_claim (either
-// rebuilds the verifier, fetch included). Distinct from an invalid
+// or after a reload changed the tenant's jwks_url, audience, issuer or role_claim
+// (any of them rebuilds the verifier, fetch included). Distinct from an invalid
 // token on purpose: the token may well be good, so the tenant route answers
 // 503 + Retry-After (api) rather than evaluate the request under the policy
 // default_role, which could accept its data under a lesser role while
@@ -102,14 +107,18 @@ var (
 )
 
 // verifier is one tenant's immutable JWT verification setup: the key source,
-// the signing-algorithm allowlist pinned to it, and the role claim path. The
+// the signing-algorithm allowlist pinned to it, the audience and issuer a token
+// must carry, and the role claim path. The
 // Authenticator swaps a whole verifier atomically, so a request never sees a
 // JWKS key source paired with the HMAC allowlist.
 type verifier struct {
-	secret       string
-	roleClaim    string
-	url          string
-	validMethods []string
+	secret    string
+	roleClaim string
+	url       string
+	audience  string
+	issuer    string
+	// parseOpts are the checks jwt.Parse makes beside the signature.
+	parseOpts []jwt.ParserOption
 	// jwks is the JWKS key source (fetch); nil until built.
 	jwks atomic.Pointer[keyfunc.Keyfunc]
 	// ready reports that a key set has been fetched at least once: the
@@ -151,12 +160,29 @@ func (v *verifier) keyFunc(t *jwt.Token) (any, error) {
 // (ErrVerifierPending), never evaluated under the policy default_role —
 // until a fetch succeeds, so neither boot nor a reload waits on the URL.
 func newVerifier(w Wiring) *verifier {
-	v := &verifier{secret: w.secret(), roleClaim: w.roleClaim(), url: w.JWKSURL}
+	v := &verifier{secret: w.secret(), roleClaim: w.roleClaim(), url: w.JWKSURL, audience: w.Audience, issuer: w.Issuer}
+	methods := hmacMethods
+	if v.url != "" {
+		methods = asymmetricMethods
+	}
+	// WithJSONNumber decodes numeric claims as json.Number instead of float64,
+	// which is exact only to 2^53 — without it a large numeric claim (a
+	// 19-digit tenant id) silently rounds, and two tenants whose ids differ in
+	// the trailing digits can bind the same policy filter value. exp/nbf/iat
+	// validation handles json.Number natively, with one deliberate tightening:
+	// a literal exp of 0, which float64 decoding special-cased as "no expiry",
+	// now reads as the epoch and is expired (see CHANGELOG).
+	v.parseOpts = []jwt.ParserOption{jwt.WithValidMethods(methods), jwt.WithJSONNumber()}
+	// Either option also refuses a token without the claim.
+	if v.audience != "" {
+		v.parseOpts = append(v.parseOpts, jwt.WithAudience(v.audience))
+	}
+	if v.issuer != "" {
+		v.parseOpts = append(v.parseOpts, jwt.WithIssuer(v.issuer))
+	}
 	if v.url == "" {
-		v.validMethods = hmacMethods
 		return v
 	}
-	v.validMethods = asymmetricMethods
 	ctx, cancel := context.WithCancel(context.Background())
 	v.cancel = cancel
 	go func() {
@@ -351,7 +377,8 @@ func (a *Authenticator) Reconfigure(id tenant.ID, w Wiring) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	old := (*a.verifiers.Load())[id]
-	if old != nil && old.roleClaim == w.roleClaim() && old.url == w.JWKSURL && old.secret == w.secret() {
+	if old != nil && old.roleClaim == w.roleClaim() && old.url == w.JWKSURL && old.secret == w.secret() &&
+		old.audience == w.Audience && old.issuer == w.Issuer {
 		return
 	}
 	next := maps.Clone(*a.verifiers.Load())
@@ -454,7 +481,9 @@ var operatorKeyRequests, _ = otel.Meter("wavehouse-auth").Int64Counter(
 // configured JWKS is the sole verifier and the HMAC secret is ignored;
 // otherwise the HMAC secret (JWTSecret) is used. Accepted signing algorithms are
 // restricted to the active verifier's family (asymmetric for JWKS, HMAC
-// otherwise) so a token can't force an alg-confusion or alg:none bypass. With
+// otherwise) so a token can't force an alg-confusion or alg:none bypass. Under
+// either verifier, a configured Audience or Issuer must match the token's aud
+// or iss, or the token is invalid like any other that fails to validate. With
 // neither JWKSURL nor JWTSecret configured, no token can validate — keyFunc
 // refuses rather than verify against an empty key, which the library would
 // accept — and every request falls back to the default role, i.e. a pure
@@ -571,15 +600,7 @@ func middleware(current func(context.Context) (tenant.ID, *verifier), operatorKe
 			// default at the end (roleless + recorded error). Ordering it this way
 			// means a future missing return, or a mis-set !ok/!Valid condition,
 			// can never accidentally promote an unverified token to a real role.
-			// WithJSONNumber decodes numeric claims as json.Number instead of
-			// float64, which is exact only to 2^53 — without it a large numeric
-			// claim (a 19-digit tenant id) silently rounds, and two tenants whose
-			// ids differ in the trailing digits can bind the same policy filter
-			// value. exp/nbf/iat validation handles json.Number natively, with
-			// one deliberate tightening: a literal exp of 0, which float64
-			// decoding special-cased as "no expiry", now reads as the epoch and
-			// is expired (see CHANGELOG).
-			token, err := jwt.Parse(tokenStr, v.keyFunc, jwt.WithValidMethods(v.validMethods), jwt.WithJSONNumber())
+			token, err := jwt.Parse(tokenStr, v.keyFunc, v.parseOpts...)
 			if err == nil && token.Valid {
 				if claims, ok := token.Claims.(jwt.MapClaims); ok {
 					ctx := WithClaims(r.Context(), claims)

@@ -330,7 +330,7 @@ func jsonRecoverer(next http.Handler) http.Handler {
 // refuseUnverifiable answers 503 + Retry-After to a request whose token
 // could not be checked because its tenant's JWKS has not been fetched yet
 // (auth.ErrVerifierPending): at boot, or after a reload changed the tenant's
-// jwks_url or role_claim, until the library's next fetch lands. The
+// jwks_url, audience, issuer or role_claim, until the library's next fetch lands. The
 // alternative — the roleless fall-through every other bad token gets — would
 // evaluate the request under the policy default_role and could accept its
 // data under a lesser role, while another pod holding the keys would have

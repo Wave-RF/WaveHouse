@@ -295,7 +295,7 @@ func TestValidate_ContentRules(t *testing.T) {
 		{"missing dedupe block", FileConfig, `{"dlq": {"enabled": true}, "query": {"default_max_rows": 1, "timestamp_bucket_seconds": 0}, "schema": {"refresh_interval": 1}, "stream": {"keepalive_interval": 1, "keepalive_buckets": 1, "gap_window_minutes": 0}, "mq": {"max_bytes_gb": 1}, "cors": {"allowed_origins": []}}`, "dedupe: required"},
 		{"missing dlq block", FileConfig, `{"dedupe": {"enabled": false, "id_field": "event_id", "require_id": false, "retention": "0"}, "query": {"default_max_rows": 1, "timestamp_bucket_seconds": 0}, "schema": {"refresh_interval": 1}, "stream": {"keepalive_interval": 1, "keepalive_buckets": 1, "gap_window_minutes": 0}, "mq": {"max_bytes_gb": 1}, "cors": {"allowed_origins": []}}`, "dlq: required"},
 		{"missing dlq.enabled", FileConfig, `{"dlq": {"tables": {}}}`, "dlq.enabled: required"},
-		{"missing ingest block", FileConfig, `{"clickhouse": {"addr": "h:9000", "http_port": 8123, "http_scheme": "http", "database": "d", "username": "u", "password": "", "query_timeout": 1, "tls": {"enabled": false, "ca_file": "", "cert_file": "", "key_file": "", "insecure_skip_verify": false, "server_name": ""}, "headers": {}, "max_open_conns": 10, "max_idle_conns": 5}, "auth": {"jwks_url": "", "jwt_secret": "", "role_claim": "role"}, "dedupe": {"enabled": false, "id_field": "event_id", "require_id": false, "retention": "0"}, "dlq": {"enabled": true}, "query": {"default_max_rows": 1, "timestamp_bucket_seconds": 0}, "schema": {"refresh_interval": 1}, "stream": {"keepalive_interval": 1, "keepalive_buckets": 1, "gap_window_minutes": 0}, "mq": {"max_bytes_gb": 1}, "cors": {"allowed_origins": []}}`, "ingest: required"},
+		{"missing ingest block", FileConfig, `{"clickhouse": {"addr": "h:9000", "http_port": 8123, "http_scheme": "http", "database": "d", "username": "u", "password": "", "query_timeout": 1, "tls": {"enabled": false, "ca_file": "", "cert_file": "", "key_file": "", "insecure_skip_verify": false, "server_name": ""}, "headers": {}, "max_open_conns": 10, "max_idle_conns": 5}, "auth": {"jwks_url": "", "jwt_secret": "", "audience": "", "issuer": "", "role_claim": "role"}, "dedupe": {"enabled": false, "id_field": "event_id", "require_id": false, "retention": "0"}, "dlq": {"enabled": true}, "query": {"default_max_rows": 1, "timestamp_bucket_seconds": 0}, "schema": {"refresh_interval": 1}, "stream": {"keepalive_interval": 1, "keepalive_buckets": 1, "gap_window_minutes": 0}, "mq": {"max_bytes_gb": 1}, "cors": {"allowed_origins": []}}`, "ingest: required"},
 		{"missing ingest.max_batch_bytes", FileConfig, `{"ingest": {"max_batch_wait_ms": 5000, "retry_backoff_max": 30}}`, "ingest.max_batch_bytes: required"},
 		{"missing ingest.max_batch_wait_ms", FileConfig, `{"ingest": {"max_batch_bytes": 262144, "retry_backoff_max": 30}}`, "ingest.max_batch_wait_ms: required"},
 		{"missing ingest.retry_backoff_max", FileConfig, `{"ingest": {"max_batch_bytes": 262144, "max_batch_wait_ms": 5000}}`, "ingest.retry_backoff_max: required"},
@@ -376,6 +376,10 @@ func TestValidate_ContentRules(t *testing.T) {
 		{"missing clickhouse.password", FileConfig, `{"clickhouse": {"username": "default"}}`, "clickhouse.password: required"},
 		{"auth.jwks_url relative", FileConfig, `{"auth": {"jwks_url": "/.well-known/jwks.json"}}`, "must be an absolute http(s) URL"},
 		{"auth.jwks_url bad scheme", FileConfig, `{"auth": {"jwks_url": "ftp://idp.example/jwks"}}`, "must be an absolute http(s) URL"},
+		{"missing auth.audience", FileConfig, `{"auth": {"jwks_url": "", "jwt_secret": "", "issuer": "", "role_claim": "role"}}`, "auth.audience: required"},
+		{"missing auth.issuer", FileConfig, `{"auth": {"jwks_url": "", "jwt_secret": "", "audience": "", "role_claim": "role"}}`, "auth.issuer: required"},
+		{"auth.audience padded", FileConfig, configJSON(`{"auth": {"audience": "wavehouse "}}`), "auth.audience: must have no surrounding whitespace"},
+		{"auth.issuer padded", FileConfig, configJSON(`{"auth": {"issuer": " https://idp.example"}}`), "auth.issuer: must have no surrounding whitespace"},
 		{"auth.role_claim empty", FileConfig, `{"auth": {"role_claim": ""}}`, "auth.role_claim: must be a non-empty claim path"},
 		{"auth.role_claim padded", FileConfig, `{"auth": {"role_claim": " role"}}`, "auth.role_claim: must be a non-empty claim path"},
 
@@ -578,6 +582,7 @@ func TestValidate_Warnings(t *testing.T) {
 		{"default on required parameter", FilePipes, `{"pipes": [{"name": "a", "sql": "SELECT 1", "parameters": [{"name": "x", "required": true, "default": 5}]}]}`, "never used"},
 		{"grant with neither operation", FilePolicies, `{"default_role": "public", "tables": {"clicks": {"analyst": {}}}}`, "neither select nor insert"},
 		{"jwt_secret beside a jwks_url is ignored", FileConfig, configJSON(`{"auth": {"jwks_url": "https://idp.example/jwks.json", "jwt_secret": "hmac"}}`), "auth.jwt_secret: ignored while auth.jwks_url is set"},
+		{"jwks_url with no audience", FileConfig, configJSON(`{"auth": {"jwks_url": "https://idp.example/jwks.json"}}`), "auth.audience: empty while auth.jwks_url is set"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -588,6 +593,28 @@ func TestValidate_Warnings(t *testing.T) {
 			require.NotNil(t, doc, "warnings alone must leave the directory valid: %s", findingStrings(findings))
 			assert.False(t, HasErrors(findings))
 			assert.Contains(t, findingStrings(findings), tt.want)
+		})
+	}
+}
+
+// TestValidate_AudienceWarnsOnlyUnderJWKS: an empty auth.audience is worth a
+// warning only under a JWKS URL, and an empty auth.issuer never is.
+func TestValidate_AudienceWarnsOnlyUnderJWKS(t *testing.T) {
+	t.Parallel()
+	for name, auth := range map[string]string{
+		"jwks with an audience and no issuer": `{"auth": {"jwks_url": "https://idp.example/jwks.json", "audience": "wavehouse"}}`,
+		"hmac with neither":                   `{"auth": {"jwt_secret": "hmac"}}`,
+		"hmac with an issuer and no audience": `{"auth": {"jwt_secret": "hmac", "issuer": "https://idp.example"}}`,
+		"no verifier":                         `{}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			files := validFiles()
+			files[FileConfig] = configJSON(auth)
+			doc, findings := validateBoth(t, files)
+			require.NotNil(t, doc, findingStrings(findings))
+			assert.NotContains(t, findingStrings(findings), "auth.audience")
+			assert.NotContains(t, findingStrings(findings), "auth.issuer")
 		})
 	}
 }

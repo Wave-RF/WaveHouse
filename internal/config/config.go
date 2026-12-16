@@ -163,7 +163,7 @@ type ClickHouse struct {
 }
 
 // Auth holds the platform's own credential. The verifier wiring — `jwks_url`,
-// `jwt_secret`, `role_claim` — is the settings directory's `auth` block
+// `jwt_secret`, `audience`, `issuer`, `role_claim` — is the settings directory's `auth` block
 // (hot-reloadable: a change rebuilds the tenant's verifier; the HMAC secret
 // is a tenant's own, #529). There is no on/off switch: the middleware always
 // runs. A request with no token, or an invalid/expired one, falls back to the
