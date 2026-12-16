@@ -139,8 +139,9 @@ Key variables for production:
 # WH_CH_MAX_TOTAL_CONNS=0
 
 # Auth: the JWT middleware always runs; its verifier — auth.jwt_secret or
-# auth.jwks_url, with role_claim — is in the settings directory's config.json
-# (without either, every request resolves to the policy default_role).
+# auth.jwks_url, with audience, issuer and role_claim — is in the settings
+# directory's config.json (without either, every request resolves to the
+# policy default_role).
 # Optional non-JWT operator credential (Authorization: Operator <key>, or the
 # X-Operator-Key alias): full-access
 # admin for break-glass, honored even when no policy is adopted. Treat it
