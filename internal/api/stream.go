@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -101,8 +102,8 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	role := auth.RoleFromContext(r.Context())
 	claims, _ := auth.ClaimsFromContext(r.Context())
 	// live is done when the client goes away or the stream's token expires.
-	live, cancelLive := untilExpiry(r.Context(), claims)
-	defer cancelLive()
+	live, stopExpiry := untilExpiry(r.Context(), w, claims)
+	defer stopExpiry()
 
 	// TODO: impl scope
 	scope := ""
@@ -151,6 +152,39 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	// then no producer can queue a frame Close would miss.
 	end := endClientGone
 	defer func() { h.closeStream(ctx, sub, table, role, end, time.Since(connectedAt)) }()
+	// ended reports whether the stream is over, and records why. Asked before
+	// every frame, not only waited on: a select picks any ready case, so a
+	// queued live frame could otherwise go out after the end. After a replay cut
+	// short that loses rows, since the live event's id moves the client past the
+	// ones it was not sent.
+	ended := func() bool {
+		switch {
+		case isDone(h.Closing):
+			end = endShutdown
+		case isDone(sub.Evicted()):
+			// Its tenant is no longer served (Hub.Prune): the client reconnects
+			// into that tenant's 404 or 503, and gap-fills via Last-Event-ID once
+			// the tenant is served again. Or the live feed may have skipped
+			// events (Hub.EvictAll): the client reconnects and gap-fills at once.
+			end = endEvicted
+		case expired(live):
+			// The client reconnects with a new token and gap-fills via
+			// Last-Event-ID; with the same one it is refused above.
+			end = endTokenExpired
+		default:
+			return live.Err() != nil
+		}
+		return true
+	}
+	// writeFailed counts f, whose write failed: the client is gone, or the
+	// token expired with the client not reading (untilExpiry).
+	writeFailed := func(f stream.Frame) {
+		reason := stream.DropClientGone
+		if expired(live) {
+			end, reason = endTokenExpired, stream.DropStreamClosed
+		}
+		metrics.FrameDropped(label, f.Kind, reason)
+	}
 
 	// Announce the column list BEFORE registering for live events: rows travel
 	// positionally, so a client that hasn't been told the columns can't read one.
@@ -161,7 +195,7 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	if f, ok := h.Hub.SubscribeSchemaFrame(topic.Tenant, table, role, sub); ok {
 		n, err := w.Write(f.Data)
 		if err != nil {
-			metrics.FrameDropped(label, f.Kind, stream.DropClientGone)
+			writeFailed(f)
 			return
 		}
 		flusher.Flush()
@@ -202,11 +236,15 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	if sinceStr != "" {
 		// One send path for both timestamp formats: project per-connection (replay is
 		// low-volume and one-time, unlike the per-role live fan-out), write, and count
-		// the replayed frame. A write error means the client is gone, so stop the
-		// gap-fill and let the deferred cleanup unwind.
+		// the replayed frame. A write error, or the stream's end, stops the
+		// gap-fill and lets the deferred cleanup unwind.
 		project := h.Hub.ReplayProjector(topic.Tenant, role, sub)
 		gone := false
 		sendReplay := func(data []byte) bool {
+			if ended() {
+				gone = true
+				return false
+			}
 			// Zero frames means the event is filtered out for this role; two means
 			// the column list changed and is announced before the row.
 			frames := project(data)
@@ -214,7 +252,7 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 				n, err := w.Write(f.Data)
 				if err != nil {
 					for _, lost := range frames[i:] {
-						metrics.FrameDropped(label, lost.Kind, stream.DropClientGone)
+						writeFailed(lost)
 					}
 					gone = true
 					return false
@@ -259,21 +297,13 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-live.Done():
-			if r.Context().Err() == nil {
-				// The client reconnects with a new token and gap-fills via
-				// Last-Event-ID; with the same one it is refused above.
-				end = endTokenExpired
-			}
+			ended()
 			return
 		case <-h.Closing:
-			end = endShutdown
+			ended()
 			return
 		case <-sub.Evicted():
-			// Its tenant is no longer served (Hub.Prune): the client reconnects
-			// into that tenant's 404 or 503, and gap-fills via Last-Event-ID once
-			// the tenant is served again. Or the live feed may have skipped
-			// events (Hub.EvictAll): the client reconnects and gap-fills at once.
-			end = endEvicted
+			ended()
 			return
 		case <-sub.Dropped():
 			if now := time.Now(); now.Sub(lastWarn) >= dropWarnInterval {
@@ -285,12 +315,16 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 				lastWarn, warned = now, dropped
 			}
 		case f := <-sub.Frames():
+			if ended() {
+				metrics.FrameDropped(label, f.Kind, dropReason(end))
+				return
+			}
 			// One byte-pump for every frame kind: keepalive comments from the wheel and
 			// projected event frames from the Hub, already serialized. A write error
 			// means the client is gone (also a liveness probe on idle streams).
 			n, err := w.Write(f.Data)
 			if err != nil {
-				metrics.FrameDropped(label, f.Kind, stream.DropClientGone)
+				writeFailed(f)
 				return
 			}
 			flusher.Flush()
@@ -304,11 +338,7 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 // a full queue, so a slow consumer's last line says whether it then
 // disconnected.
 func (h *StreamHandler) closeStream(ctx context.Context, sub *stream.Subscriber, table, role, end string, lived time.Duration) {
-	reason := stream.DropStreamClosed
-	if end == endClientGone {
-		reason = stream.DropClientGone
-	}
-	discarded := sub.Close(reason)
+	discarded := sub.Close(dropReason(end))
 	dropped, _, peak, capacity := sub.QueueStats()
 	level := slog.LevelInfo
 	if dropped > 0 {
@@ -319,15 +349,57 @@ func (h *StreamHandler) closeStream(ctx context.Context, sub *stream.Subscriber,
 		"queue_peak", peak, "queue_capacity", capacity)
 }
 
-// untilExpiry is ctx, done as well once the token claims came from expires. It
-// costs a stream one timer and no goroutine. A token with no exp, the operator
-// key and a request with no token have nothing to expire: ctx itself.
-func untilExpiry(ctx context.Context, claims jwt.MapClaims) (context.Context, context.CancelFunc) {
+// dropReason is why a frame left unwritten by a stream that ended so was
+// dropped.
+func dropReason(end string) string {
+	if end == endClientGone {
+		return stream.DropClientGone
+	}
+	return stream.DropStreamClosed
+}
+
+// untilExpiry is ctx, done as well once the token claims came from expires. A
+// write still blocked then, on a client that stopped reading, fails at the same
+// moment: the server sets no write timeout, and a handler inside a write waits
+// on nothing else. It costs a stream two timers and no goroutine. A token with
+// no exp, the operator key and a request with no token have nothing to expire:
+// ctx itself.
+func untilExpiry(ctx context.Context, w http.ResponseWriter, claims jwt.MapClaims) (context.Context, context.CancelFunc) {
 	exp, err := claims.GetExpirationTime()
 	if err != nil || exp == nil {
 		return ctx, func() {}
 	}
-	return context.WithDeadline(ctx, exp.Time)
+	live, cancel := context.WithDeadline(ctx, exp.Time)
+	// An error is a writer with no deadlines (a test's recorder).
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(exp.Time)
+	return live, func() {
+		cancel()
+		// The deadline is the connection's, which may carry another request
+		// after this one.
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
+}
+
+// expired reports whether live ended at its token's expiry. The time is asked
+// too: a write cut off by the expiry cancels the request, which can end live
+// before its own deadline does.
+func expired(live context.Context) bool {
+	if errors.Is(live.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	exp, ok := live.Deadline()
+	return ok && !time.Now().Before(exp)
+}
+
+// isDone reports whether done is closed; nil never is.
+func isDone(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
 
 // replayContext is the gap-fill's context: the stream's (the request's, until
