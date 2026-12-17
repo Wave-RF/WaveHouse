@@ -203,7 +203,7 @@ Frontend devs running their own dev server (Vite, Next.js, etc.) can `import { c
 There is no auth on/off switch — the JWT middleware always runs, but authorization is the policy's job (an empty `policies.json` adopts no policy and denies every token-based caller, admins included — only the operator key below still reaches the admin surface). To exercise token auth in dev, set a known secret in `./settings/config.json` (a settings key, so it reloads live under a running `make dev`) — the trial policy's `admin_role` defaults to `admin`, so a JWT with `role: admin` unlocks the admin surface:
 
 ```json
-"auth": { "jwks_url": "", "jwt_secret": "my-secret", "role_claim": "role" }
+"auth": { "jwks_url": "", "jwt_secret": "my-secret", "audience": "", "issuer": "", "role_claim": "role" }
 ```
 
 The **operator key** is a non-JWT alternative: set one and send it in an `Authorization: Operator <key>` header (or the `X-Operator-Key` alias). Even with no policy adopted it reaches the **admin surface** — enough to trigger a settings reload over HTTP after fixing `policies.json` (the break-glass path). Once a policy is adopted, the key's role resolves to `admin`, so it then has full data-plane access too (pipes, queries, streaming, ingest) — handy for trialing without minting a JWT:

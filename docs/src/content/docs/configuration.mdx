@@ -264,7 +264,7 @@ The `redis` backend's settings, read only when `cache.backend` is `redis`. It is
 
 ### Authentication
 
-Only the operator key is boot config, shared by every tenant. The verifier wiring — `jwks_url`, `jwt_secret` and `role_claim` — is the settings directory's [`auth` block](/settings-directory#authentication), one verifier per tenant, where a change rebuilds that tenant's verifier without a restart; the HMAC secret is a tenant's own, so rotating it is a reload.
+Only the operator key is boot config, shared by every tenant. The verifier wiring — `jwks_url`, `jwt_secret`, `audience`, `issuer` and `role_claim` — is the settings directory's [`auth` block](/settings-directory#authentication), one verifier per tenant, where a change rebuilds that tenant's verifier without a restart; the HMAC secret is a tenant's own, so rotating it is a reload.
 
 | YAML Key | Env Var | Default | Description |
 | --- | --- | ------- | ----------- |
@@ -461,7 +461,7 @@ coord:
   #   bucket: ""         # empty = <mq.nats.subject_prefix>_coord
 
 auth:
-  # jwt_secret, jwks_url and role_claim are settings (config.json)
+  # jwt_secret, jwks_url, audience, issuer and role_claim are settings (config.json)
   operator_key: "" # non-JWT full-access operator credential (Authorization: Operator <key>, or X-Operator-Key); empty disables
 
 settings:
