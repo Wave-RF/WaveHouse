@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
 	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -263,6 +265,51 @@ func clicksRegistry(t *testing.T) stream.RegistrySource {
 		{Name: "clicks", Columns: []discovery.Column{{Name: "n", Type: "Int64"}}},
 	})
 	return func(tenant.ID) *discovery.SchemaRegistry { return reg }
+}
+
+// unflushable takes every write into a buffer and, once armed, fails the flush
+// that would have sent it, as net/http does for a client that is gone.
+type unflushable struct {
+	*httptest.ResponseRecorder
+	armed atomic.Bool
+}
+
+func (w *unflushable) FlushError() error {
+	if w.armed.Load() {
+		return errors.New("connection reset by peer")
+	}
+	return nil
+}
+
+// A small frame's write only reaches the server's buffer, so it is the flush
+// that fails: the frame is counted dropped and the stream ends, through the
+// router's response writer wrapper, which itself flushes without an error.
+func TestSSE_FlushFailureCountsTheFrameDropped(t *testing.T) {
+	m, dropped := sseMetrics(t)
+	logs := logtest.Capture(t, slog.LevelInfo)
+	hub := stream.NewHub(nil, clicksRegistry(t), m)
+	topic := mq.Topic{Tenant: tenant.Default, Table: "clicks"}
+	w := &unflushable{ResponseRecorder: httptest.NewRecorder()}
+	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		defer close(done)
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)
+		(&StreamHandler{Hub: hub, Metrics: m}).Handle(middleware.NewWrapResponseWriter(w, 1), withTenant(req))
+	}()
+	require.Eventually(t, func() bool { return hub.Len(topic) == 1 }, 5*time.Second, 5*time.Millisecond)
+	w.armed.Store(true)
+	hub.Broadcast(topic, []byte(`{"n":1}`))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a failed flush ends the stream")
+	}
+	assert.Equal(t, map[string]int64{"clicks/" + stream.DropClientGone: 1}, dropped())
+	closed := logLines(t, logs, "SSE stream closed")
+	require.Len(t, closed, 1)
+	assert.Equal(t, endClientGone, closed[0]["end"])
 }
 
 // What a stream the server ends still has queued is counted as

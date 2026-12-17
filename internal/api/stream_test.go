@@ -735,6 +735,37 @@ func TestSSE_AReplayCutShortIsFollowedByNothing(t *testing.T) {
 	}
 }
 
+// closingOnSchema ends the stream, by a shutdown, as a column announcement is
+// written.
+type closingOnSchema struct {
+	*httptest.ResponseRecorder
+	closing chan struct{}
+	once    sync.Once
+}
+
+func (w *closingOnSchema) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "event: schema") {
+		w.once.Do(func() { close(w.closing) })
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+// A replayed event can be two frames, the column list and then the row: a
+// stream that ends between them does not write the row, nor a resume point
+// after a replay that was whole otherwise.
+func TestSSE_EndsBetweenTheFramesOfAReplayedEvent(t *testing.T) {
+	t.Parallel()
+	w := &closingOnSchema{ResponseRecorder: httptest.NewRecorder(), closing: make(chan struct{})}
+	replayer := scriptedReplayer{events: []string{clickEvent("2026-11-23T10:00:01Z", 1)}, since: make(chan time.Time, 1)}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/stream?table=clicks", nil)
+	req.Header.Set("Last-Event-ID", "2026-11-23T10:00:00Z")
+	(&StreamHandler{Hub: stream.NewHub(nil, nil, nil), Replayer: replayer, Closing: w.closing}).Handle(w, withTenant(req))
+	body := w.Body.String()
+	assert.Contains(t, body, "event: schema")
+	assert.Empty(t, rowFrames(body), "a row was written after the end")
+	assert.Empty(t, resumePoints(body))
+}
+
 // watchedWriter knows how long the write it is in has been going on, and
 // unwraps as the router's response writer wrappers do.
 type watchedWriter struct {

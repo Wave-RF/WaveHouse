@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -121,10 +120,9 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 
 	// Flush headers immediately so the client's EventSource.onopen fires right
 	// away instead of waiting for the first data event.
-	if _, err := fmt.Fprintf(w, ": connected\n\n"); err != nil {
+	if _, err := writeFlushed(w, flusher, []byte(": connected\n\n")); err != nil {
 		return
 	}
-	flusher.Flush()
 
 	// Every measurement of this stream carries its tenant (#891).
 	metrics := h.Metrics.Tenant(topic.Tenant)
@@ -177,15 +175,30 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	// writeFailed records why a write failed: the client is gone, or the token
-	// expired with the client not reading (untilExpiry). The frames it lost are
-	// counted under that.
-	writeFailed := func(lost ...stream.Frame) {
+	// expired with the client not reading (untilExpiry).
+	writeFailed := func() {
 		if expired(live) {
 			end = endTokenExpired
 		}
-		for _, f := range lost {
-			metrics.FrameDropped(label, f.Kind, dropReason(end))
+	}
+	// send writes frames in order and reports whether all of them went out. It
+	// stops at the stream's end or a failed write, and counts the rest dropped.
+	send := func(frames ...stream.Frame) bool {
+		for i, f := range frames {
+			if !ended() {
+				n, err := writeFlushed(w, flusher, f.Data)
+				if err == nil {
+					metrics.FrameSent(f.Kind, n)
+					continue
+				}
+				writeFailed()
+			}
+			for _, lost := range frames[i:] {
+				metrics.FrameDropped(label, lost.Kind, dropReason(end))
+			}
+			return false
 		}
+		return true
 	}
 
 	// Announce the column list BEFORE registering for live events: rows travel
@@ -194,14 +207,8 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	// setup finds the announcement already recorded and doesn't repeat it; if the
 	// registry can't supply the columns yet, the event path announces them before
 	// the first data frame instead.
-	if f, ok := h.Hub.SubscribeSchemaFrame(topic.Tenant, table, role, sub); ok {
-		n, err := w.Write(f.Data)
-		if err != nil {
-			writeFailed(f)
-			return
-		}
-		flusher.Flush()
-		metrics.FrameSent(f.Kind, n)
+	if f, ok := h.Hub.SubscribeSchemaFrame(topic.Tenant, table, role, sub); ok && !send(f) {
+		return
 	}
 
 	h.Hub.Add(topic, role, sub)
@@ -236,31 +243,15 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	// been written whole.
 	caughtUp := sinceStr == ""
 	if sinceStr != "" {
-		// One send path for both timestamp formats: project per-connection (replay is
-		// low-volume and one-time, unlike the per-role live fan-out), write, and count
-		// the replayed frame. A write error, or the stream's end, stops the
-		// gap-fill and lets the deferred cleanup unwind.
+		// One send path for both timestamp formats, projected per connection:
+		// replay is low-volume and one-time, unlike the per-role live fan-out.
+		// Zero frames means the event is filtered out for this role; two means
+		// the column list changed and is announced before the row.
 		project := h.Hub.ReplayProjector(topic.Tenant, role, sub)
 		gone := false
 		sendReplay := func(data []byte) bool {
-			if ended() {
-				gone = true
-				return false
-			}
-			// Zero frames means the event is filtered out for this role; two means
-			// the column list changed and is announced before the row.
-			frames := project(data)
-			for i, f := range frames {
-				n, err := w.Write(f.Data)
-				if err != nil {
-					writeFailed(frames[i:]...)
-					gone = true
-					return false
-				}
-				flusher.Flush()
-				metrics.FrameSent(f.Kind, n)
-			}
-			return true
+			gone = !send(project(data)...)
+			return !gone
 		}
 		replayCtx, cancelReplay := h.replayContext(live, sub)
 		since, err := time.Parse(time.RFC3339Nano, sinceStr)
@@ -275,12 +266,11 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		}
 		cancelReplay()
 	}
-	if caughtUp {
-		if _, err := w.Write(resumePoint(opened)); err != nil {
+	if caughtUp && !ended() {
+		if _, err := writeFlushed(w, flusher, resumePoint(opened)); err != nil {
 			writeFailed()
 			return
 		}
-		flusher.Flush()
 	}
 
 	// Register with the tenant's keepalive wheel so a quiet stream isn't
@@ -316,20 +306,12 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 				lastWarn, warned = now, dropped
 			}
 		case f := <-sub.Frames():
-			if ended() {
-				metrics.FrameDropped(label, f.Kind, dropReason(end))
-				return
-			}
 			// One byte-pump for every frame kind: keepalive comments from the wheel and
 			// projected event frames from the Hub, already serialized. A write error
 			// means the client is gone (also a liveness probe on idle streams).
-			n, err := w.Write(f.Data)
-			if err != nil {
-				writeFailed(f)
+			if !send(f) {
 				return
 			}
-			flusher.Flush()
-			metrics.FrameSent(f.Kind, n)
 		}
 	}
 }
@@ -348,6 +330,30 @@ func (h *StreamHandler) closeStream(ctx context.Context, sub *stream.Subscriber,
 	slog.Log(ctx, level, "SSE stream closed", "component", "stream", "table", table, "role", role,
 		"end", end, "duration", lived, "frames_dropped_total", dropped, "frames_discarded", discarded,
 		"queue_peak", peak, "queue_capacity", capacity)
+}
+
+// writeFlushed writes p and flushes it, reporting a failure of either: a small
+// write only reaches the server's buffer, so it is the flush that meets a
+// client that is gone or a deadline that has passed. The router's response
+// writer wrapper flushes without reporting one, so the writer that does is
+// looked for beneath it; flusher is the fallback, for a writer with none (a
+// test's recorder).
+func writeFlushed(w http.ResponseWriter, flusher http.Flusher, p []byte) (int, error) {
+	n, err := w.Write(p)
+	if err != nil {
+		return n, err
+	}
+	for rw := w; ; {
+		if f, ok := rw.(interface{ FlushError() error }); ok {
+			return n, f.FlushError()
+		}
+		u, ok := rw.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			flusher.Flush()
+			return n, nil
+		}
+		rw = u.Unwrap()
+	}
 }
 
 // dropReason is why a frame left unwritten by a stream that ended so was
