@@ -871,10 +871,10 @@ func (a *App) wireDedupeWorker() {
 }
 
 // wireAuth builds the JWT middleware: one verifier per tenant being served,
-// from that tenant's auth block (jwks_url, jwt_secret, role_claim), with the
-// operator key from boot config shared by all. A tenant's verifier is
-// rebuilt after a reload that adopts it with changed wiring, kept when the
-// wiring is unchanged, and
+// from that tenant's auth block (jwks_url, jwt_secret, audience, issuer,
+// role_claim), with the operator key from boot config shared by all. A
+// tenant's verifier is rebuilt after a reload that adopts it with changed
+// wiring, kept when the wiring is unchanged, and
 // dropped once the tenant stops being served, removed or rejected alike — no
 // work runs for a tenant that is not served, and a folder adopted again is
 // rebuilt from scratch. A JWKS key set is fetched off the
@@ -888,13 +888,22 @@ func (a *App) wireDedupeWorker() {
 // secret nor a JWKS URL in a tenant's settings, no token can validate for
 // that tenant, so its every request falls back to its policy default_role (a
 // public tenant). That's a valid posture, so it warns per tenant rather than
-// fails.
+// fails. So is a JWKS URL with no audience, which accepts a token the identity
+// provider issued for another application: some providers mint access tokens
+// with no aud, and refusing boot would lock those tenants out.
 func (a *App) wireAuth() func(http.Handler) http.Handler {
 	// Per tenant: each is as public as its own auth block leaves it, and one
 	// tenant's secret says nothing about another's.
 	for id, store := range a.tenants.All() {
-		if s := store.Auth(); s.JWKSURL == "" && s.JWTSecret == "" {
+		switch s := store.Auth(); {
+		case s.JWKSURL == "" && s.JWTSecret == "":
 			slog.Warn("no auth.jwt_secret and no auth.jwks_url in this tenant's settings: no token can be validated for it, so its every request resolves to its policy default_role (public access)", "tenant", id)
+		case s.JWKSURL != "" && s.Audience == "":
+			// Boot also logs the validator's finding for this. The second
+			// line is deliberate (#320): it sits beside the no-verifier
+			// warning above and carries the tenant as an attribute, so an
+			// operator reading boot's auth lines sees it.
+			slog.Warn("auth.jwks_url is set with no auth.audience in this tenant's settings: a token its identity provider issued for any other application is accepted", "tenant", id)
 		}
 	}
 
@@ -935,7 +944,7 @@ func (a *App) wireAuth() func(http.Handler) http.Handler {
 	}})
 	wiring := func(store *settings.Store) auth.Wiring {
 		s := store.Auth()
-		return auth.Wiring{JWKSURL: s.JWKSURL, JWTSecret: s.JWTSecret, RoleClaim: s.RoleClaim}
+		return auth.Wiring{JWKSURL: s.JWKSURL, JWTSecret: s.JWTSecret, Audience: s.Audience, Issuer: s.Issuer, RoleClaim: s.RoleClaim}
 	}
 	for id, store := range a.tenants.All() {
 		authn.Reconfigure(id, wiring(store))
