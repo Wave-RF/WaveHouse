@@ -569,6 +569,45 @@ func TestAuthenticator_ReconfigureAudienceAndIssuer(t *testing.T) {
 	assert.Empty(t, role(), "the new issuer applies to the next request")
 }
 
+// stopped reports whether the key source tenant id has now has been stopped,
+// whichever verifier holds it later.
+func stopped(a *Authenticator, id tenant.ID) func() bool {
+	k := (*a.verifiers.Load())[id].keys
+	cancel, done := k.cancel, false
+	k.cancel = func() { done = true; cancel() }
+	return func() bool { return done }
+}
+
+// TestAuthenticator_StopsAKeySourceNoVerifierUses: a key source handed on to
+// the next verifier goes on refreshing, and one left behind, by another URL, a
+// switch to the HMAC secret, Prune or Close, is stopped rather than left
+// fetching a URL no tenant names.
+func TestAuthenticator_StopsAKeySourceNoVerifierUses(t *testing.T) {
+	t.Parallel()
+	one, _ := jwksServer(t, "k1", 0)
+	two, _ := jwksServer(t, "k2", 0)
+	a := newAuth(t, Config{}, Wiring{JWKSURL: one.URL}, nil)
+
+	first := stopped(a, tenant.Default)
+	a.Reconfigure(tenant.Default, Wiring{JWKSURL: one.URL, Audience: "wavehouse"})
+	assert.False(t, first(), "handed on under the same URL")
+	a.Reconfigure(tenant.Default, Wiring{JWKSURL: two.URL, Audience: "wavehouse"})
+	assert.True(t, first(), "another URL")
+
+	second := stopped(a, tenant.Default)
+	a.Reconfigure(tenant.Default, Wiring{JWTSecret: testutil.TestJWTSecret})
+	assert.True(t, second(), "a switch to the HMAC secret")
+
+	a.Reconfigure("acme", Wiring{JWKSURL: one.URL})
+	a.Reconfigure("globex", Wiring{JWKSURL: one.URL})
+	acme, globex := stopped(a, "acme"), stopped(a, "globex")
+	a.Prune(func(id tenant.ID) bool { return id != "acme" })
+	assert.True(t, acme(), "a tenant no longer served")
+	assert.False(t, globex(), "another tenant's source, though of the same URL")
+	a.Close()
+	assert.True(t, globex(), "closed")
+}
+
 // TestAuthenticator_ReconfigureKeepsTheFetchedKeySet: a reload that changes
 // the audience, issuer or role claim under the same jwks_url goes on with the
 // set already fetched, so the change applies to the next request and tokens go
@@ -605,7 +644,11 @@ func TestAuthenticator_ReconfigureKeepsTheFetchedKeySet(t *testing.T) {
 	other, _ := jwksServer(t, "k2", 0)
 	a.Reconfigure(tenant.Default, Wiring{JWKSURL: other.URL})
 	assert.NotSame(t, keys, (*a.verifiers.Load())[tenant.Default].keys, "another URL is another key set")
-	assert.Empty(t, serve(t, a, tok).role, "and the old set no longer vouches for a token")
+	require.Eventually(t, func() bool { return !errors.Is(serve(t, a, tok).authErr, ErrVerifierPending) },
+		5*time.Second, 10*time.Millisecond, "the other key set was never fetched")
+	c := serve(t, a, tok)
+	assert.ErrorIs(t, c.authErr, errInvalidToken, "the old set no longer vouches for a token")
+	assert.Empty(t, c.role)
 }
 
 // An unreachable JWKS endpoint costs nothing at construction and fails
