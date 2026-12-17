@@ -599,11 +599,13 @@ func TestSSE_EndsWhenItsTokenExpires(t *testing.T) {
 		stop := make(chan struct{})
 		var feed sync.WaitGroup
 		feed.Go(func() {
+			tick := time.NewTicker(time.Millisecond)
+			defer tick.Stop()
 			for {
 				select {
 				case <-stop:
 					return
-				default:
+				case <-tick.C:
 					hub.Broadcast(topic, []byte(clickEvent("2026-11-23T10:00:01Z", 1)))
 				}
 			}

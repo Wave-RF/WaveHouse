@@ -416,6 +416,9 @@ Client GET /v1/stream
   → refuseUnverifiable (503 + Retry-After: 30 for a token sent while the
     tenant's JWKS has not been fetched yet; tokenless and operator-key
     requests pass through)
+  → 401 for a token that does not validate ("invalid token" / "token
+    expired"), whatever the default_role may read; no token streams as the
+    default_role
   → Announce the caller's projected column list as an `event: schema` frame
     (no `id:`, so it never moves Last-Event-ID) BEFORE registering, so a client
     on a quiet table learns its columns before any row arrives and a live event
@@ -451,6 +454,9 @@ Client GET /v1/stream
     same-length change (RENAME COLUMN, or a drop paired with an add) zips
     under the wrong names until it reconnects
   → Handler drains keepalives + event frames from one byte-pump → client
+  → The stream ends, a replay in progress included, when its token's exp
+    passes (untilExpiry), on shutdown, or when its Subscriber is evicted;
+    the client reconnects and resumes from Last-Event-ID
   → Policy filtering (historical + live): denied tables skipped, denied
     columns stripped, row filter evaluated per subscriber against claims.
     Column projection runs once per role (Hub.Broadcast) — per-subscriber
