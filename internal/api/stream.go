@@ -167,23 +167,25 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			// the tenant is served again. Or the live feed may have skipped
 			// events (Hub.EvictAll): the client reconnects and gap-fills at once.
 			end = endEvicted
+		case live.Err() == nil:
+			return false
 		case expired(live):
 			// The client reconnects with a new token and gap-fills via
 			// Last-Event-ID; with the same one it is refused above.
 			end = endTokenExpired
-		default:
-			return live.Err() != nil
 		}
 		return true
 	}
-	// writeFailed counts f, whose write failed: the client is gone, or the
-	// token expired with the client not reading (untilExpiry).
-	writeFailed := func(f stream.Frame) {
-		reason := stream.DropClientGone
+	// writeFailed records why a write failed: the client is gone, or the token
+	// expired with the client not reading (untilExpiry). The frames it lost are
+	// counted under that.
+	writeFailed := func(lost ...stream.Frame) {
 		if expired(live) {
-			end, reason = endTokenExpired, stream.DropStreamClosed
+			end = endTokenExpired
 		}
-		metrics.FrameDropped(label, f.Kind, reason)
+		for _, f := range lost {
+			metrics.FrameDropped(label, f.Kind, dropReason(end))
+		}
 	}
 
 	// Announce the column list BEFORE registering for live events: rows travel
@@ -251,9 +253,7 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			for i, f := range frames {
 				n, err := w.Write(f.Data)
 				if err != nil {
-					for _, lost := range frames[i:] {
-						writeFailed(lost)
-					}
+					writeFailed(frames[i:]...)
 					gone = true
 					return false
 				}
@@ -277,6 +277,7 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if caughtUp {
 		if _, err := w.Write(resumePoint(opened)); err != nil {
+			writeFailed()
 			return
 		}
 		flusher.Flush()
@@ -381,9 +382,9 @@ func untilExpiry(ctx context.Context, w http.ResponseWriter, claims jwt.MapClaim
 	}
 }
 
-// expired reports whether live ended at its token's expiry. The time is asked
-// too: a write cut off by the expiry cancels the request, which can end live
-// before its own deadline does.
+// expired reports whether live, or a write under it that failed, ended at its
+// token's expiry. The time is asked too: a write cut off by the expiry cancels
+// the request, which can end live before its own deadline does.
 func expired(live context.Context) bool {
 	if errors.Is(live.Err(), context.DeadlineExceeded) {
 		return true

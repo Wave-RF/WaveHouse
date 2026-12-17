@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -815,6 +816,33 @@ func TestSSE_EndsAtExpiryWithAWriteBlocked(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a blocked write held the stream open past its token's expiry")
 	}
+	closed := logLines(t, logs, "SSE stream closed")
+	require.Len(t, closed, 1)
+	assert.Equal(t, endTokenExpired, closed[0]["end"])
+}
+
+// resumePointCutOff fails the write of a resume point at exp, as a write
+// deadline does one that is blocked.
+type resumePointCutOff struct {
+	*httptest.ResponseRecorder
+	exp time.Time
+}
+
+func (w resumePointCutOff) Write(p []byte) (int, error) {
+	if strings.HasPrefix(string(p), "id: ") {
+		time.Sleep(time.Until(w.exp))
+		return 0, os.ErrDeadlineExceeded
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+// The close line names the expiry for a resume point cut off by it, which is
+// no frame to count, as it does for a frame.
+func TestSSE_ResumePointCutOffByExpiry(t *testing.T) {
+	logs := logtest.Capture(t, slog.LevelInfo)
+	claims, exp := expiringSoon()
+	req := httptest.NewRequestWithContext(auth.WithClaims(context.Background(), claims), http.MethodGet, "/v1/stream?table=clicks", nil)
+	(&StreamHandler{Hub: stream.NewHub(nil, nil, nil)}).Handle(resumePointCutOff{httptest.NewRecorder(), exp}, withTenant(req))
 	closed := logLines(t, logs, "SSE stream closed")
 	require.Len(t, closed, 1)
 	assert.Equal(t, endTokenExpired, closed[0]["end"])
