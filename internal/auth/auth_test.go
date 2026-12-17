@@ -569,6 +569,45 @@ func TestAuthenticator_ReconfigureAudienceAndIssuer(t *testing.T) {
 	assert.Empty(t, role(), "the new issuer applies to the next request")
 }
 
+// TestAuthenticator_ReconfigureKeepsTheFetchedKeySet: a reload that changes
+// the audience, issuer or role claim under the same jwks_url goes on with the
+// set already fetched, so the change applies to the next request and tokens go
+// on validating through a provider outage; only another jwks_url is fetched.
+func TestAuthenticator_ReconfigureKeepsTheFetchedKeySet(t *testing.T) {
+	t.Parallel()
+	srv, priv := jwksServer(t, "k1", 0)
+	a := newAuth(t, Config{}, Wiring{JWKSURL: srv.URL}, nil)
+	tok := bearer(signEdDSA(t, priv, "k1", jwt.MapClaims{"role": "editor", "app_role": "viewer", "aud": "wavehouse", "iss": "https://idp.example"}))
+	roleEventually(t, a, tok, "editor")
+	keys := (*a.verifiers.Load())[tenant.Default].keys
+	srv.Close() // the provider is down from here on
+
+	for _, tt := range []struct {
+		name string
+		w    Wiring
+		role string
+	}{
+		{"audience set", Wiring{JWKSURL: srv.URL, Audience: "wavehouse"}, "editor"},
+		{"issuer set", Wiring{JWKSURL: srv.URL, Audience: "wavehouse", Issuer: "https://idp.example"}, "editor"},
+		{"role claim changed", Wiring{JWKSURL: srv.URL, RoleClaim: "app_role"}, "viewer"},
+		{"audience of another app", Wiring{JWKSURL: srv.URL, Audience: "wiki"}, ""},
+		{"audience dropped again", Wiring{JWKSURL: srv.URL}, "editor"},
+	} {
+		a.Reconfigure(tenant.Default, tt.w)
+		c := serve(t, a, tok)
+		assert.Equal(t, tt.role, c.role, tt.name)
+		if tt.role == "" {
+			assert.ErrorIs(t, c.authErr, errInvalidToken, "refused for its audience, not pending")
+		}
+		assert.Same(t, keys, (*a.verifiers.Load())[tenant.Default].keys, tt.name)
+	}
+
+	other, _ := jwksServer(t, "k2", 0)
+	a.Reconfigure(tenant.Default, Wiring{JWKSURL: other.URL})
+	assert.NotSame(t, keys, (*a.verifiers.Load())[tenant.Default].keys, "another URL is another key set")
+	assert.Empty(t, serve(t, a, tok).role, "and the old set no longer vouches for a token")
+}
+
 // An unreachable JWKS endpoint costs nothing at construction and fails
 // closed: the verifier exists, no token validates — the HMAC secret is not
 // a fallback for a JWKS tenant — and a token of the right family records
