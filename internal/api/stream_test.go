@@ -4,19 +4,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Wave-RF/WaveHouse/internal/auth"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/settings"
 	"github.com/Wave-RF/WaveHouse/internal/stream"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
+	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -536,4 +546,361 @@ func TestSSE_EndsWhenItsTenantIsNoLongerServed(t *testing.T) {
 		assert.Zero(t, hb.Len(), "it never reached the keepalive wheel")
 		assert.Contains(t, w.Body.String(), ": connected", "admitted, then ended")
 	})
+}
+
+// expiringSoon is the claims of a token that expires at the first whole second
+// at least 100 ms from now, the precision jwt reads an exp at, and that time.
+func expiringSoon() (jwt.MapClaims, time.Time) {
+	return expiringAfter(100 * time.Millisecond)
+}
+
+// expiringAfter is expiringSoon with at least d left.
+func expiringAfter(d time.Duration) (jwt.MapClaims, time.Time) {
+	exp := time.Now().Add(d + time.Second).Truncate(time.Second)
+	return jwt.MapClaims{"role": "viewer", "exp": float64(exp.Unix())}, exp
+}
+
+// A stream ends when the token it was opened with expires (#239), whether it is
+// idle, busy or mid-gap-fill, and one whose token has no exp, or that carries
+// no token, does not.
+func TestSSE_EndsWhenItsTokenExpires(t *testing.T) {
+	t.Parallel()
+	topic := mq.Topic{Tenant: tenant.Default, Table: "clicks"}
+	// handle runs the stream in the background; the request is not cancelled
+	// before the test ends, so a stream that ends has ended itself.
+	handle := func(t *testing.T, h *StreamHandler, claims jwt.MapClaims, lastEventID string) (done <-chan struct{}, cancel func()) {
+		t.Helper()
+		ctx, cancelReq := context.WithCancel(context.Background())
+		t.Cleanup(cancelReq)
+		if claims != nil {
+			ctx = auth.WithRole(auth.WithClaims(ctx, claims), "viewer")
+		}
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)
+		if lastEventID != "" {
+			req.Header.Set("Last-Event-ID", lastEventID)
+		}
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			h.Handle(&streamRecorder{ResponseRecorder: httptest.NewRecorder()}, withTenant(req))
+		}()
+		return ended, cancelReq
+	}
+	endsAtExpiry := func(t *testing.T, done <-chan struct{}, exp time.Time) {
+		t.Helper()
+		select {
+		case <-done:
+			assert.False(t, time.Now().Before(exp), "ended before its token expired")
+		case <-time.After(5 * time.Second):
+			t.Fatal("the stream outlived its token")
+		}
+	}
+
+	t.Run("idle", func(t *testing.T) {
+		t.Parallel()
+		hub := stream.NewHub(nil, nil, nil)
+		claims, exp := expiringSoon()
+		done, _ := handle(t, &StreamHandler{Hub: hub}, claims, "")
+		endsAtExpiry(t, done, exp)
+		assert.Zero(t, hub.Len(topic))
+	})
+	t.Run("with events arriving throughout", func(t *testing.T) {
+		t.Parallel()
+		hub := stream.NewHub(nil, nil, nil)
+		claims, exp := expiringSoon()
+		done, _ := handle(t, &StreamHandler{Hub: hub}, claims, "")
+		stop := make(chan struct{})
+		var feed sync.WaitGroup
+		feed.Go(func() {
+			tick := time.NewTicker(time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-tick.C:
+					hub.Broadcast(topic, []byte(clickEvent("2026-11-23T10:00:01Z", 1)))
+				}
+			}
+		})
+		endsAtExpiry(t, done, exp)
+		close(stop)
+		feed.Wait()
+	})
+	t.Run("mid gap-fill", func(t *testing.T) {
+		t.Parallel()
+		replayer := blockingReplayer{started: make(chan struct{})}
+		claims, exp := expiringSoon()
+		done, _ := handle(t, &StreamHandler{Hub: stream.NewHub(nil, nil, nil), Replayer: replayer}, claims, "2026-09-24T00:00:00Z")
+		endsAtExpiry(t, done, exp)
+	})
+	for name, claims := range map[string]jwt.MapClaims{
+		"a token with no exp stays open": {"role": "viewer"},
+		"no token stays open":            nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			done, cancel := handle(t, &StreamHandler{Hub: stream.NewHub(nil, nil, nil)}, claims, "")
+			select {
+			case <-done:
+				t.Fatal("ended with nothing to expire")
+			case <-time.After(200 * time.Millisecond):
+			}
+			cancel()
+			<-done
+		})
+	}
+}
+
+// A token that does not validate is refused with the reason, before the stream
+// opens, though the default_role could have streamed the table (#239). A
+// request with no token is the default_role's, as on every other route.
+func TestSSE_RefusesATokenThatDoesNotValidate(t *testing.T) {
+	t.Parallel()
+	hub := stream.NewHub(nil, nil, nil)
+	ctx := auth.WithAuthError(context.Background(), errors.New("token expired"))
+	w := httptest.NewRecorder()
+	(&StreamHandler{Hub: hub}).Handle(w, withTenant(httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)))
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.JSONEq(t, `{"error":"token expired"}`, w.Body.String())
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"), "not an event stream")
+	assert.Zero(t, hub.Len(mq.Topic{Tenant: tenant.Default, Table: "clicks"}))
+}
+
+// cutReplayer is a gap-fill the stream's end cuts short: it sends one written
+// row, queues a newer live one, and once its context ends offers the next
+// written row, as a broker reply already on its way would be.
+type cutReplayer struct {
+	broadcast func()
+	accepted  chan bool
+}
+
+func (r cutReplayer) ReplaySince(ctx context.Context, _ mq.Topic, _ time.Time, send func([]byte) bool) error {
+	send([]byte(clickEvent("2026-11-23T10:00:01Z", 1)))
+	r.broadcast()
+	<-ctx.Done()
+	r.accepted <- send([]byte(clickEvent("2026-11-23T10:00:02Z", 2)))
+	return ctx.Err()
+}
+
+// A replay the stream's end cuts short writes nothing after it: neither the
+// next replayed row nor a live one already queued, whose id would move the
+// client's resume point past the rows it was never sent. A select picks any
+// ready case, so each end is tried several times.
+func TestSSE_AReplayCutShortIsFollowedByNothing(t *testing.T) {
+	t.Parallel()
+	topic := mq.Topic{Tenant: tenant.Default, Table: "clicks"}
+	for _, end := range []string{endTokenExpired, endShutdown, endEvicted} {
+		for i := range 8 {
+			t.Run(fmt.Sprintf("%s/%d", end, i), func(t *testing.T) {
+				t.Parallel()
+				hub := stream.NewHub(nil, nil, nil)
+				closing := make(chan struct{})
+				replayer := cutReplayer{accepted: make(chan bool, 1), broadcast: func() {
+					hub.Broadcast(topic, []byte(clickEvent("2026-11-23T10:00:09Z", 9)))
+					switch end {
+					case endShutdown:
+						close(closing)
+					case endEvicted:
+						hub.EvictAll()
+					}
+				}}
+				ctx, cancel := context.WithCancel(context.Background())
+				t.Cleanup(cancel)
+				if end == endTokenExpired {
+					claims, _ := expiringSoon()
+					ctx = auth.WithClaims(ctx, claims)
+				}
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)
+				req.Header.Set("Last-Event-ID", "2026-11-23T10:00:00Z")
+				w := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					(&StreamHandler{Hub: hub, Replayer: replayer, Closing: closing}).Handle(w, withTenant(req))
+				}()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the stream did not end")
+				}
+				assert.False(t, <-replayer.accepted, "the replay is told to stop")
+				frames := rowFrames(w.Body.String())
+				assert.Contains(t, frames, "[1]")
+				assert.NotContains(t, frames, "[2]", "a replayed row was written after the end")
+				assert.NotContains(t, frames, "[9]", "a live row was written after a replay cut short")
+				assert.Empty(t, resumePoints(w.Body.String()), "no resume point: the client keeps the one it came with")
+			})
+		}
+	}
+}
+
+// closingOnSchema ends the stream, by a shutdown, as a column announcement is
+// written.
+type closingOnSchema struct {
+	*httptest.ResponseRecorder
+	closing chan struct{}
+	once    sync.Once
+}
+
+func (w *closingOnSchema) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "event: schema") {
+		w.once.Do(func() { close(w.closing) })
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+// A replayed event can be two frames, the column list and then the row: a
+// stream that ends between them does not write the row, nor a resume point
+// after a replay that was whole otherwise.
+func TestSSE_EndsBetweenTheFramesOfAReplayedEvent(t *testing.T) {
+	t.Parallel()
+	w := &closingOnSchema{ResponseRecorder: httptest.NewRecorder(), closing: make(chan struct{})}
+	replayer := scriptedReplayer{events: []string{clickEvent("2026-11-23T10:00:01Z", 1)}, since: make(chan time.Time, 1)}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/stream?table=clicks", nil)
+	req.Header.Set("Last-Event-ID", "2026-11-23T10:00:00Z")
+	(&StreamHandler{Hub: stream.NewHub(nil, nil, nil), Replayer: replayer, Closing: w.closing}).Handle(w, withTenant(req))
+	body := w.Body.String()
+	assert.Contains(t, body, "event: schema")
+	assert.Empty(t, rowFrames(body), "a row was written after the end")
+	assert.Empty(t, resumePoints(body))
+}
+
+// watchedWriter knows how long the write it is in has been going on, and
+// unwraps as the router's response writer wrappers do.
+type watchedWriter struct {
+	http.ResponseWriter
+	since atomic.Int64 // UnixNano; 0 outside a write
+}
+
+func (w *watchedWriter) Write(p []byte) (int, error) {
+	w.since.Store(time.Now().UnixNano())
+	defer w.since.Store(0)
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *watchedWriter) Flush()                      { w.ResponseWriter.(http.Flusher).Flush() }
+func (w *watchedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// blockedFor reports whether a write has been going on for at least d.
+func (w *watchedWriter) blockedFor(d time.Duration) bool {
+	since := w.since.Load()
+	return since != 0 && time.Since(time.Unix(0, since)) >= d
+}
+
+// expiryServer serves h over a real connection, under claims on /v1/stream and
+// through the response writer wrapper the router uses. writer yields the
+// stream's writer as it opens, and ended is closed when its handler returns.
+// /ping answers at once. Each connection's write buffer is small, so a client
+// that does not read soon blocks a write.
+func expiryServer(t *testing.T, h *StreamHandler, claims jwt.MapClaims) (srv *httptest.Server, writer <-chan *watchedWriter, ended <-chan struct{}) {
+	t.Helper()
+	opened, done := make(chan *watchedWriter, 1), make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/stream", func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		ww := &watchedWriter{ResponseWriter: middleware.NewWrapResponseWriter(w, r.ProtoMajor)}
+		opened <- ww
+		h.Handle(ww, withTenant(r.WithContext(auth.WithClaims(r.Context(), claims))))
+	})
+	mux.HandleFunc("/ping", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("pong")) })
+	srv = httptest.NewUnstartedServer(mux)
+	srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		if tcp, ok := c.(*net.TCPConn); ok && state == http.StateNew {
+			_ = tcp.SetWriteBuffer(4 << 10)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv, opened, done
+}
+
+// A client that stopped reading leaves the handler blocked in a write, where it
+// waits on nothing else: the write fails as the token expires, so the stream
+// ends then too.
+func TestSSE_EndsAtExpiryWithAWriteBlocked(t *testing.T) {
+	logs := logtest.Capture(t, slog.LevelInfo)
+	topic := mq.Topic{Tenant: tenant.Default, Table: "clicks"}
+	hub := stream.NewHub(nil, nil, nil)
+	claims, exp := expiringAfter(time.Second)
+	srv, writer, ended := expiryServer(t, &StreamHandler{Hub: hub}, claims)
+
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.(*net.TCPConn).SetReadBuffer(4<<10))
+	_, err = fmt.Fprintf(conn, "GET /v1/stream?table=clicks HTTP/1.1\r\nHost: test\r\n\r\n") // and never reads
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return hub.Len(topic) == 1 }, 5*time.Second, time.Millisecond)
+
+	event := []byte(strings.Replace(clickEvent("2026-11-23T10:00:01Z", 1), "[1]", `["`+strings.Repeat("x", 256<<10)+`"]`, 1))
+	require.Greater(t, len(event), 256<<10, "the row was not padded")
+	w := <-writer
+	require.Eventually(t, func() bool {
+		hub.Broadcast(topic, event)
+		return w.blockedFor(100 * time.Millisecond)
+	}, 5*time.Second, 5*time.Millisecond, "no write blocked")
+	require.True(t, time.Now().Before(exp), "the write blocked too late to show what its token's expiry does")
+	select {
+	case <-ended:
+		assert.False(t, time.Now().Before(exp), "ended before its token expired")
+	case <-time.After(5 * time.Second):
+		t.Fatal("a blocked write held the stream open past its token's expiry")
+	}
+	closed := logLines(t, logs, "SSE stream closed")
+	require.Len(t, closed, 1)
+	assert.Equal(t, endTokenExpired, closed[0]["end"])
+}
+
+// resumePointCutOff fails the write of a resume point at exp, as a write
+// deadline does one that is blocked.
+type resumePointCutOff struct {
+	*httptest.ResponseRecorder
+	exp time.Time
+}
+
+func (w resumePointCutOff) Write(p []byte) (int, error) {
+	if strings.HasPrefix(string(p), "id: ") {
+		time.Sleep(time.Until(w.exp))
+		return 0, os.ErrDeadlineExceeded
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+// The close line names the expiry for a resume point cut off by it, which is
+// no frame to count, as it does for a frame.
+func TestSSE_ResumePointCutOffByExpiry(t *testing.T) {
+	logs := logtest.Capture(t, slog.LevelInfo)
+	claims, exp := expiringSoon()
+	req := httptest.NewRequestWithContext(auth.WithClaims(context.Background(), claims), http.MethodGet, "/v1/stream?table=clicks", nil)
+	(&StreamHandler{Hub: stream.NewHub(nil, nil, nil)}).Handle(resumePointCutOff{httptest.NewRecorder(), exp}, withTenant(req))
+	closed := logLines(t, logs, "SSE stream closed")
+	require.Len(t, closed, 1)
+	assert.Equal(t, endTokenExpired, closed[0]["end"])
+}
+
+// The write deadline a stream sets is its connection's, and goes with the
+// stream: the client reconnects over the same connection, which answers past
+// the old token's expiry.
+func TestSSE_ExpiryLeavesTheConnectionUsable(t *testing.T) {
+	t.Parallel()
+	claims, exp := expiringSoon()
+	srv, _, _ := expiryServer(t, &StreamHandler{Hub: stream.NewHub(nil, nil, nil)}, claims)
+	get := func(path string) (body string, reused bool) {
+		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) { reused = i.Reused }})
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
+		require.NoError(t, err)
+		res, err := srv.Client().Do(req)
+		require.NoError(t, err)
+		defer func() { _ = res.Body.Close() }()
+		b, err := io.ReadAll(res.Body)
+		require.NoError(t, err, "a stream that expired ends cleanly")
+		return string(b), reused
+	}
+	body, _ := get("/v1/stream?table=clicks")
+	assert.Contains(t, body, ": connected")
+	assert.False(t, time.Now().Before(exp))
+	body, reused := get("/ping")
+	assert.Equal(t, "pong", body)
+	assert.True(t, reused, "over the stream's own connection")
 }

@@ -142,7 +142,7 @@ A REST call never throws for anything the server returns: every API error comes 
 | Status | Code | Retryable | Description |
 |--------|------|-----------|-------------|
 | 400 | `HTTP_400` | No | Bad request (validation, missing fields) |
-| 401 | `HTTP_401` | No | A present-but-invalid or expired JWT that a gate then denied. WaveHouse never returns `401` for a *missing* token, which resolves to `default_role`, so a denial is `403` |
+| 401 | `HTTP_401` | No | A present-but-invalid or expired JWT that a gate then denied, or that a [live stream](/sdk/streaming#transport-behavior) was opened with. WaveHouse never returns `401` for a *missing* token, which resolves to `default_role`, so a denial is `403` |
 | 403 | `HTTP_403` | No | Insufficient permissions |
 | 404 | `HTTP_404` | No | Table or pipe not found |
 | 408 | `HTTP_408` | Yes | A request timeout, from something in front |

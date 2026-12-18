@@ -1,11 +1,15 @@
-import type { Policy } from "@wavehouse/sdk";
+import { createClient, type Policy } from "@wavehouse/sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   authClient,
   chQuery,
   dataClient,
+  JWT_SECRET,
+  makeExpiredJWT,
+  makeJWT,
   publicClient,
   testId,
+  WH_URL,
   waitForCondition,
 } from "./helpers.js";
 import { readPolicyFile, setPolicy } from "./settings.js";
@@ -211,7 +215,7 @@ describe("Streaming", () => {
 
     it("streams a column the public role cannot see (Authorization header)", async () => {
       // The end-to-end proof that the credential move works. It has to be a
-      // column `anon` is denied: `/v1/stream` never rejects a bad or missing
+      // column `anon` is denied: `/v1/stream` does not reject a missing
       // token, it answers with whatever `default_role` may see — so a test
       // against a table both roles can read fully would pass just as happily
       // with the header dropped, which is exactly what it is meant to catch.
@@ -271,6 +275,62 @@ describe("Streaming", () => {
         authStream.close();
         anonStream.close();
       }
+    });
+
+    it("ends when its token expires, and goes on under the next one (#239)", async () => {
+      // The first token lasts a few seconds, the rest an hour. The stream has
+      // to come back by itself, as `viewer`: `payload` is a column `anon` is
+      // denied, so a row carrying it proves the new token authenticated.
+      let connects = 0;
+      const wh = createClient({
+        baseURL: WH_URL,
+        auth: () => {
+          connects += 1;
+          const claims = { sub: "test-viewer", role: "viewer", tenant_id: "acme" };
+          return makeJWT(claims, JWT_SECRET, connects === 1 ? 3 : 3600);
+        },
+      });
+      const id = testId();
+      const events: any[] = [];
+      const errors: any[] = [];
+      const stream = wh.from(T.events).stream();
+      let unsub: (() => void) | undefined;
+      try {
+        unsub = stream.subscribe({
+          next: (event) => events.push(event),
+          error: (err) => errors.push(err),
+        });
+        await stream.connected(5_000);
+        await waitForCondition(() => connects >= 2, 10_000);
+
+        // Sent while the stream may still be reconnecting: the resume covers it.
+        const inserted = await dataClient().from(T.events).insert({
+          event_id: id,
+          type: "sse-expiry-test",
+          user_id: "u",
+          payload: '{"secret":"viewer-only"}',
+          source: "web",
+        });
+        expect(inserted.error).toBeNull();
+        await waitForCondition(() => events.some((e) => e.data?.event_id === id), 10_000);
+        expect(events.find((e) => e.data?.event_id === id)?.data.payload).toBe(
+          '{"secret":"viewer-only"}',
+        );
+        expect(connects).toBe(2);
+        expect(errors).toEqual([]);
+      } finally {
+        if (unsub) unsub();
+        stream.close();
+      }
+    });
+
+    it("refuses a token that has expired, rather than stream as the default role (#239)", async () => {
+      // `anon`, the default role here, may stream this table.
+      const url = `${WH_URL}/v1/stream?table=${T.clicks}`;
+      const expired = makeExpiredJWT({ sub: "expired-user", role: "viewer", tenant_id: "acme" });
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${expired}` } });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: "token expired" });
     });
 
     it("applies the role's row filter per subscriber (row-level scoping)", async () => {
