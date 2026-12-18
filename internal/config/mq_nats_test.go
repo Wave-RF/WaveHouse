@@ -48,6 +48,7 @@ func TestLoad_MQNATSFromEnv(t *testing.T) {
 		"WH_MQ_NATS_PARTITIONS":          "4",
 		"WH_MQ_NATS_SHARDS":              "8",
 		"WH_MQ_NATS_INGEST_CONSUMER":     "ingest",
+		"WH_MQ_NATS_DEDUPE_CONSUMER":     "dedupe",
 		"WH_MQ_NATS_HISTORY_STREAM":      "HIST",
 		"WH_MQ_NATS_CONNECT_TIMEOUT":     "2s",
 		"WH_MQ_NATS_PUBLISH_TIMEOUT":     "3s",
@@ -62,7 +63,7 @@ func TestLoad_MQNATSFromEnv(t *testing.T) {
 		User: "wavehouse", PasswordFile: "/var/run/secrets/nats/password",
 		TLS:           MQNATSTLS{CAFile: "/ca.pem", CertFile: "/cert.pem", KeyFile: "/key.pem", ServerName: "nats.internal", HandshakeFirst: true},
 		JSDomain:      "hub",
-		SubjectPrefix: "whprod", Partitions: 4, Shards: 8, IngestConsumer: "ingest", HistoryStream: "HIST",
+		SubjectPrefix: "whprod", Partitions: 4, Shards: 8, IngestConsumer: "ingest", DedupeConsumer: "dedupe", HistoryStream: "HIST",
 		ConnectTimeout: 2 * time.Second, PublishTimeout: 3 * time.Second, TopologyWait: 2 * time.Minute,
 	}, cfg.MQ.NATS)
 	assert.True(t, cfg.Distributed())
@@ -127,7 +128,7 @@ func TestUnboundEnv_KnowsTheMQNATSVariables(t *testing.T) {
 		"WH_MQ_NATS_USER=x", "WH_MQ_NATS_PASSWORD_FILE=x", "WH_MQ_NATS_TLS_CA_FILE=x", "WH_MQ_NATS_TLS_CERT_FILE=x",
 		"WH_MQ_NATS_TLS_KEY_FILE=x", "WH_MQ_NATS_TLS_SERVER_NAME=x", "WH_MQ_NATS_TLS_HANDSHAKE_FIRST=x",
 		"WH_MQ_NATS_JS_DOMAIN=x", "WH_MQ_NATS_SUBJECT_PREFIX=x", "WH_MQ_NATS_PARTITIONS=x",
-		"WH_MQ_NATS_INGEST_CONSUMER=x", "WH_MQ_NATS_HISTORY_STREAM=x", "WH_MQ_NATS_CONNECT_TIMEOUT=x",
+		"WH_MQ_NATS_INGEST_CONSUMER=x", "WH_MQ_NATS_DEDUPE_CONSUMER=x", "WH_MQ_NATS_HISTORY_STREAM=x", "WH_MQ_NATS_CONNECT_TIMEOUT=x",
 		"WH_MQ_NATS_PUBLISH_TIMEOUT=x", "WH_MQ_NATS_TOPOLOGY_WAIT=x",
 	}))
 }
@@ -154,6 +155,8 @@ func TestValidate_MQNATS(t *testing.T) {
 		{"no shards", func(n *MQNATSConfig) { n.Shards = 0 }, "mq.nats.shards (WH_MQ_NATS_SHARDS) must be from 1 to 256, got 0"},
 		{"too many shards", func(n *MQNATSConfig) { n.Shards = 257 }, "must be from 1 to 256, got 257"},
 		{"no ingest consumer", func(n *MQNATSConfig) { n.IngestConsumer = "" }, "mq.nats.ingest_consumer"},
+		{"no dedupe consumer", func(n *MQNATSConfig) { n.DedupeConsumer = "" }, "mq.nats.dedupe_consumer"},
+		{"dedupe consumer is the ingest one", func(n *MQNATSConfig) { n.DedupeConsumer = n.IngestConsumer }, "must differ from mq.nats.ingest_consumer"},
 		{"creds and user", func(n *MQNATSConfig) { n.CredsFile, n.User = "/c", "u" }, "set at most one of creds_file, nkey_seed_file and user"},
 		{"creds and nkey", func(n *MQNATSConfig) { n.CredsFile, n.NKeySeedFile = "/c", "/n" }, "set at most one"},
 		{"password without user", func(n *MQNATSConfig) { n.PasswordFile = "/p" }, "mq.nats.password_file needs mq.nats.user"},

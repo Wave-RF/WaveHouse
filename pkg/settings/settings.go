@@ -171,6 +171,13 @@ type AuthConfig struct {
 	// empty; with both empty no token validates, and every request is the
 	// policy default_role.
 	JWTSecret *string `json:"jwt_secret"`
+	// Audience, when non-empty, must be in a token's aud claim, and Issuer,
+	// when non-empty, must be its iss claim, under either verifier: the
+	// signature says who holds the key, not which application the token was
+	// minted for. A token without the claim is refused too. Empty checks
+	// nothing.
+	Audience *string `json:"audience"`
+	Issuer   *string `json:"issuer"`
 	// RoleClaim is the dot-separated claim path the role is read from.
 	RoleClaim *string `json:"role_claim"`
 }

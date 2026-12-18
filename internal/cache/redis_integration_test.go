@@ -610,11 +610,17 @@ func TestRedis_CloseRetriesASlowFirstReply(t *testing.T) {
 	ctx := context.Background()
 	s := startRedis(t)
 	p := newProxy(t, s.addr, nil)
-	a := open(t, &server{addr: p.addr, mode: cache.RedisStandalone}, uniquePrefix(), func(c *cache.RedisConfig) {
+	deps := []cache.Namespace{{Tenant: "acme", Table: "events"}}
+	// The server's own first answer can be slow on a loaded runner, and the
+	// client under test opens its breaker for an hour on one miss of its
+	// 100 ms: a client with the default timeout takes that answer first.
+	prefix := uniquePrefix()
+	_, _, err := open(t, &server{addr: p.addr, mode: cache.RedisStandalone}, prefix).Lookup(ctx, "acme", "q", deps)
+	require.NoError(t, err)
+	a := open(t, &server{addr: p.addr, mode: cache.RedisStandalone}, prefix, func(c *cache.RedisConfig) {
 		c.Timeout, c.BreakerThreshold, c.BreakerOpenFor = 100*time.Millisecond, 1, time.Hour
 	})
-	deps := []cache.Namespace{{Tenant: "acme", Table: "events"}}
-	_, _, err := a.Lookup(ctx, "acme", "q", deps)
+	_, _, err = a.Lookup(ctx, "acme", "q", deps)
 	require.NoError(t, err)
 
 	const slow = 150 * time.Millisecond // over the op timeout

@@ -418,6 +418,35 @@ func TestNew_NestedOperatorReloadsOneTenant(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, do(http.MethodPost, "/v1/ops/settings/reload?tenant=acme").Code)
 }
 
+// A tenant that verifies against a JWKS URL and names no audience accepts a
+// token its identity provider issued for another application: boot warns, by
+// tenant, and says nothing for one that names it or verifies by HMAC secret
+// (#320).
+func TestNew_JWKSWithoutAnAudienceWarns(t *testing.T) {
+	const warning = "auth.jwks_url is set with no auth.audience"
+	guardGlobals(t)
+	jwks := "http://" + closedAddr(t) + "/jwks.json"
+	block := func(url, secret, audience string) map[string]any {
+		return map[string]any{"auth": map[string]any{"jwks_url": url, "jwt_secret": secret, "audience": audience, "issuer": "", "role_claim": "role"}}
+	}
+	root := writeNestedSettings(t, map[string]map[string]any{
+		"acme":    block(jwks, "", ""),
+		"globex":  block(jwks, "", "wavehouse"),
+		"initech": block("", testJWTSecret, ""),
+	})
+	logs := logtest.Capture(t, slog.LevelWarn)
+	newApp(t, testConfig(t, root), Options{})
+
+	var warned []string
+	for line := range strings.Lines(logs.String()) {
+		if strings.Contains(line, warning) {
+			warned = append(warned, line)
+		}
+	}
+	require.Len(t, warned, 1, "one line, for the one tenant it is true of: %s", logs.String())
+	assert.Contains(t, warned[0], "acme")
+}
+
 // Over a nested directory the operator key is the only credential the ops
 // tree takes, and nothing watches the directory — so booting one without the
 // key leaves SIGHUP as the only reload, and boot says so rather than repeat
@@ -821,7 +850,7 @@ func redisTestConfig(t *testing.T, settingsDir, addr string) *config.Config {
 		Timeout: 100 * time.Millisecond, DialTimeout: 200 * time.Millisecond,
 		MaxValueBytes: 1 << 20, CompressMinBytes: 1 << 10, VersionTTL: time.Hour,
 	}}
-	cfg.Dedupe.Lease, cfg.Dedupe.ReserveConcurrency = 30*time.Second, 64
+	cfg.Dedupe.Lease, cfg.Dedupe.ReserveConcurrency, cfg.Dedupe.Shards = 30*time.Second, 64, 1
 	require.NoError(t, cfg.Validate())
 	return cfg
 }
@@ -1371,7 +1400,7 @@ func signRole(t *testing.T, priv ed25519.PrivateKey, kid, role string) string {
 
 // authPatch is a config.json patch pointing the tenant's verifier at jwksURL.
 func authPatch(jwksURL string) map[string]any {
-	return map[string]any{"auth": map[string]any{"jwks_url": jwksURL, "jwt_secret": testJWTSecret, "role_claim": "role"}}
+	return map[string]any{"auth": map[string]any{"jwks_url": jwksURL, "jwt_secret": testJWTSecret, "audience": "", "issuer": "", "role_claim": "role"}}
 }
 
 // analystPipe gives the settings directory at dir one pipe, `p`, that the

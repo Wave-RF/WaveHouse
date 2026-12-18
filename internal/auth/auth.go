@@ -43,6 +43,11 @@ type Wiring struct {
 	// JWTSecret is the HMAC secret, the verifier when JWKSURL is empty; a
 	// tenant's own, so a reload that rotates it rebuilds the verifier.
 	JWTSecret string
+	// Audience and Issuer, when non-empty, are what a token's aud must
+	// contain and its iss must be, under either verifier; a token without
+	// the claim is refused. Empty checks nothing.
+	Audience  string
+	Issuer    string
 	RoleClaim string // dot-separated claim path, e.g. "role" or "app_metadata.role"
 }
 
@@ -82,8 +87,7 @@ const jwksMaxBytes = 1 << 20
 
 // ErrVerifierPending is the auth error stashed for a token that could not
 // be checked because its tenant's JWKS has not been fetched yet — at boot,
-// or after a reload changed the tenant's jwks_url or role_claim (either
-// rebuilds the verifier, fetch included). Distinct from an invalid
+// or after a reload changed the tenant's jwks_url. Distinct from an invalid
 // token on purpose: the token may well be good, so the tenant route answers
 // 503 + Retry-After (api) rather than evaluate the request under the policy
 // default_role, which could accept its data under a lesser role while
@@ -102,33 +106,54 @@ var (
 )
 
 // verifier is one tenant's immutable JWT verification setup: the key source,
-// the signing-algorithm allowlist pinned to it, and the role claim path. The
-// Authenticator swaps a whole verifier atomically, so a request never sees a
-// JWKS key source paired with the HMAC allowlist.
+// the signing-algorithm allowlist pinned to it, the audience and issuer a token
+// must carry, and the role claim path. The Authenticator swaps a whole verifier
+// atomically, so a request never sees a JWKS key source paired with the HMAC
+// allowlist.
 type verifier struct {
-	secret       string
-	roleClaim    string
-	url          string
-	validMethods []string
-	// jwks is the JWKS key source (fetch); nil until built.
+	secret    string
+	roleClaim string
+	audience  string
+	issuer    string
+	// parseOpts are the checks jwt.Parse makes beside the signature.
+	parseOpts []jwt.ParserOption
+	// keys is the JWKS key source; nil for an HMAC verifier.
+	keys *keySource
+}
+
+// keySource is the key set of one JWKS URL, fetched and refreshed in the
+// background. It depends on nothing else in a tenant's wiring, so a
+// verifier that replaces another under the same URL takes its key source over
+// (Reconfigure), fetched set and all.
+type keySource struct {
+	url string
+	// jwks is the library's key source (fetch); nil until built.
 	jwks atomic.Pointer[keyfunc.Keyfunc]
 	// ready reports that a key set has been fetched at least once: the
 	// library hands back an empty set when the first fetch fails, so the key
 	// source existing is not the signal — a set being stored is
 	// (observedKeys). Until then the verifier is pending.
 	ready atomic.Bool
-	// cancel stops the fetch and the library's refresh goroutine once the
-	// verifier is replaced.
+	// cancel stops the fetch and the library's refresh goroutine once no
+	// verifier uses the source.
 	cancel context.CancelFunc
+}
+
+// url is the JWKS URL the verifier's keys come from, "" for an HMAC one.
+func (v *verifier) url() string {
+	if v.keys == nil {
+		return ""
+	}
+	return v.keys.url
 }
 
 func (v *verifier) keyFunc(t *jwt.Token) (any, error) {
 	// JWKS-or-HMAC, JWKS first: when configured it is the sole verifier; the
 	// HMAC shared secret is reached only when JWKS isn't in play. A key set
 	// not fetched yet fails closed rather than falling to the secret.
-	if v.url != "" {
-		jwks := v.jwks.Load()
-		if jwks == nil || !v.ready.Load() {
+	if v.keys != nil {
+		jwks := v.keys.jwks.Load()
+		if jwks == nil || !v.keys.ready.Load() {
 			return nil, ErrVerifierPending
 		}
 		return (*jwks).Keyfunc(t)
@@ -142,7 +167,9 @@ func (v *verifier) keyFunc(t *jwt.Token) (any, error) {
 	return []byte(v.secret), nil
 }
 
-// newVerifier builds a verifier from one tenant's wiring.
+// newVerifier builds a verifier from one tenant's wiring. keys is the key
+// source of the verifier it replaces, nil for none, and is used again when the
+// JWKS URL is the same.
 // Accepted signing algorithms are restricted to the verifier's family, so
 // jwt.Parse rejects an unexpected alg (including "none") before keyFunc runs
 // — defense-in-depth against alg-confusion and alg:none attacks. With a JWKS
@@ -150,20 +177,43 @@ func (v *verifier) keyFunc(t *jwt.Token) (any, error) {
 // once and pending — a token-bearing request is refused to retry
 // (ErrVerifierPending), never evaluated under the policy default_role —
 // until a fetch succeeds, so neither boot nor a reload waits on the URL.
-func newVerifier(w Wiring) *verifier {
-	v := &verifier{secret: w.secret(), roleClaim: w.roleClaim(), url: w.JWKSURL}
-	if v.url == "" {
-		v.validMethods = hmacMethods
-		return v
+func newVerifier(w Wiring, keys *keySource) *verifier {
+	v := &verifier{secret: w.secret(), roleClaim: w.roleClaim(), audience: w.Audience, issuer: w.Issuer}
+	methods := hmacMethods
+	if w.JWKSURL != "" {
+		methods = asymmetricMethods
+		if keys == nil || keys.url != w.JWKSURL {
+			keys = newKeySource(w.JWKSURL)
+		}
+		v.keys = keys
 	}
-	v.validMethods = asymmetricMethods
+	// WithJSONNumber decodes numeric claims as json.Number instead of float64,
+	// which is exact only to 2^53 — without it a large numeric claim (a
+	// 19-digit tenant id) silently rounds, and two tenants whose ids differ in
+	// the trailing digits can bind the same policy filter value. exp/nbf/iat
+	// validation handles json.Number natively, with one deliberate tightening:
+	// a literal exp of 0, which float64 decoding special-cased as "no expiry",
+	// now reads as the epoch and is expired (see CHANGELOG).
+	v.parseOpts = []jwt.ParserOption{jwt.WithValidMethods(methods), jwt.WithJSONNumber()}
+	// Either option also refuses a token without the claim.
+	if v.audience != "" {
+		v.parseOpts = append(v.parseOpts, jwt.WithAudience(v.audience))
+	}
+	if v.issuer != "" {
+		v.parseOpts = append(v.parseOpts, jwt.WithIssuer(v.issuer))
+	}
+	return v
+}
+
+// newKeySource starts fetching the key set at url.
+func newKeySource(url string) *keySource {
 	ctx, cancel := context.WithCancel(context.Background())
-	v.cancel = cancel
+	k := &keySource{url: url, cancel: cancel}
 	go func() {
 		defer observability.Crash("jwks_fetch")
-		v.fetch(ctx)
+		k.fetch(ctx)
 	}()
-	return v
+	return k
 }
 
 // The library's refresh cadence, as keyfunc.NewDefault sets it: the hourly
@@ -189,18 +239,18 @@ const (
 // doubling to jwksRetryMax. Once ready the library keeps the set fresh on
 // its own — hourly, and on the first unknown key id, rate-limited. The
 // verifier is pending throughout, so no token validates until then.
-func (v *verifier) fetch(ctx context.Context) {
+func (k *keySource) fetch(ctx context.Context) {
 	backoff := jwksRetryMin
 	for {
 		attempt, cancel := context.WithCancel(ctx)
-		if jwks, err := v.build(attempt); err == nil && v.ready.Load() {
-			// The successful attempt lives on with the verifier; its context
-			// ends with the verifier's.
+		if jwks, err := k.build(attempt); err == nil && k.ready.Load() {
+			// The successful attempt lives on with the key source; its
+			// context ends with the source's.
 			context.AfterFunc(ctx, cancel)
-			v.jwks.Store(&jwks)
+			k.jwks.Store(&jwks)
 			return
 		} else if err != nil {
-			slog.Error("jwks key source not created; retrying", "url", v.url, "error", err)
+			slog.Error("jwks key source not created; retrying", "url", k.url, "error", err)
 		}
 		cancel()
 		select {
@@ -216,34 +266,34 @@ func (v *verifier) fetch(ctx context.Context) {
 // is stored through observedKeys. The URL was validated as absolute
 // http(s), so construction itself cannot fail; the first fetch's failure is
 // reported through the error handler, not returned.
-func (v *verifier) build(ctx context.Context) (keyfunc.Keyfunc, error) {
-	remote, err := jwkset.NewStorageFromHTTP(v.url, jwkset.HTTPClientStorageOptions{
+func (k *keySource) build(ctx context.Context) (keyfunc.Keyfunc, error) {
+	remote, err := jwkset.NewStorageFromHTTP(k.url, jwkset.HTTPClientStorageOptions{
 		Client:                    jwksClient,
 		Ctx:                       ctx,
 		NoErrorReturnFirstHTTPReq: true,
 		RefreshInterval:           jwksRefreshInterval,
-		Storage:                   &observedKeys{Storage: jwkset.NewMemoryStorage(), ready: &v.ready},
+		Storage:                   &observedKeys{Storage: jwkset.NewMemoryStorage(), ready: &k.ready},
 		RefreshErrorHandler: func(_ context.Context, err error) {
-			// A replaced verifier's cancelled fetch is not a failure. The
-			// verifier's own context, not the handler's: the library hands
+			// A stopped source's cancelled fetch is not a failure. The
+			// source's own context, not the handler's: the library hands
 			// over the fetch's, already cancelled.
 			if ctx.Err() != nil {
 				return
 			}
 			// Past the first fetch a failed refresh leaves the stored set
 			// in use, so tokens go on validating.
-			if v.ready.Load() {
-				slog.WarnContext(ctx, "jwks refresh failed; the previously fetched key set stays in use", "url", v.url, "error", err)
+			if k.ready.Load() {
+				slog.WarnContext(ctx, "jwks refresh failed; the previously fetched key set stays in use", "url", k.url, "error", err)
 				return
 			}
-			slog.WarnContext(ctx, "jwks refresh failed; no token validates until it succeeds", "url", v.url, "error", err)
+			slog.WarnContext(ctx, "jwks refresh failed; no token validates until it succeeds", "url", k.url, "error", err)
 		},
 	})
 	if err != nil {
 		return nil, err
 	}
 	client, err := jwkset.NewHTTPClient(jwkset.HTTPClientOptions{
-		HTTPURLs:          map[string]jwkset.Storage{v.url: remote},
+		HTTPURLs:          map[string]jwkset.Storage{k.url: remote},
 		RateLimitWaitMax:  jwksRateLimitWaitMax,
 		RefreshUnknownKID: rate.NewLimiter(rate.Every(jwksUnknownKIDEvery), 1),
 	})
@@ -269,10 +319,10 @@ func (k *observedKeys) KeyReplaceAll(ctx context.Context, given []jwkset.JWK) er
 	return nil
 }
 
-// stop ends a replaced verifier's fetch and refresh.
-func (v *verifier) stop() {
-	if v.cancel != nil {
-		v.cancel()
+// stop ends the fetch and refresh; a nil source, an HMAC verifier's, has none.
+func (k *keySource) stop() {
+	if k != nil {
+		k.cancel()
 	}
 }
 
@@ -345,20 +395,28 @@ func NewAuthenticator(cfg Config, tenantOf TenantSource, policies PolicySource) 
 // Reconfigure gives tenant id a verifier built from w, replacing the one it
 // has when w changed — the adopted settings are the authority, so the swap
 // does not depend on a JWKS fetch succeeding (see newVerifier) — and keeping
-// it, refresh and all, when w did not. The replaced verifier's JWKS refresh
-// is stopped.
+// it, refresh and all, when w did not. Under an unchanged JWKS URL the new
+// verifier goes on with the key set the old one fetched, so a changed
+// audience, issuer or role claim applies at once and leaves no token waiting
+// on the provider; under a changed one the old set's refresh is stopped.
 func (a *Authenticator) Reconfigure(id tenant.ID, w Wiring) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	old := (*a.verifiers.Load())[id]
-	if old != nil && old.roleClaim == w.roleClaim() && old.url == w.JWKSURL && old.secret == w.secret() {
+	if old != nil && old.roleClaim == w.roleClaim() && old.url() == w.JWKSURL && old.secret == w.secret() &&
+		old.audience == w.Audience && old.issuer == w.Issuer {
 		return
 	}
-	next := maps.Clone(*a.verifiers.Load())
-	next[id] = newVerifier(w)
-	a.verifiers.Store(&next)
+	var keys *keySource
 	if old != nil {
-		old.stop()
+		keys = old.keys
+	}
+	v := newVerifier(w, keys)
+	next := maps.Clone(*a.verifiers.Load())
+	next[id] = v
+	a.verifiers.Store(&next)
+	if keys != v.keys {
+		keys.stop()
 	}
 }
 
@@ -375,7 +433,7 @@ func (a *Authenticator) Prune(served func(tenant.ID) bool) {
 		if served(id) {
 			next[id] = v
 		} else {
-			v.stop()
+			v.keys.stop()
 		}
 	}
 	if len(next) == len(cur) {
@@ -390,7 +448,7 @@ func (a *Authenticator) Close() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, v := range *a.verifiers.Load() {
-		v.stop()
+		v.keys.stop()
 	}
 	a.verifiers.Store(&map[tenant.ID]*verifier{})
 }
@@ -454,7 +512,9 @@ var operatorKeyRequests, _ = otel.Meter("wavehouse-auth").Int64Counter(
 // configured JWKS is the sole verifier and the HMAC secret is ignored;
 // otherwise the HMAC secret (JWTSecret) is used. Accepted signing algorithms are
 // restricted to the active verifier's family (asymmetric for JWKS, HMAC
-// otherwise) so a token can't force an alg-confusion or alg:none bypass. With
+// otherwise) so a token can't force an alg-confusion or alg:none bypass. Under
+// either verifier, a configured Audience or Issuer must match the token's aud
+// or iss, or the token is invalid like any other that fails to validate. With
 // neither JWKSURL nor JWTSecret configured, no token can validate — keyFunc
 // refuses rather than verify against an empty key, which the library would
 // accept — and every request falls back to the default role, i.e. a pure
@@ -571,15 +631,7 @@ func middleware(current func(context.Context) (tenant.ID, *verifier), operatorKe
 			// default at the end (roleless + recorded error). Ordering it this way
 			// means a future missing return, or a mis-set !ok/!Valid condition,
 			// can never accidentally promote an unverified token to a real role.
-			// WithJSONNumber decodes numeric claims as json.Number instead of
-			// float64, which is exact only to 2^53 — without it a large numeric
-			// claim (a 19-digit tenant id) silently rounds, and two tenants whose
-			// ids differ in the trailing digits can bind the same policy filter
-			// value. exp/nbf/iat validation handles json.Number natively, with
-			// one deliberate tightening: a literal exp of 0, which float64
-			// decoding special-cased as "no expiry", now reads as the epoch and
-			// is expired (see CHANGELOG).
-			token, err := jwt.Parse(tokenStr, v.keyFunc, jwt.WithValidMethods(v.validMethods), jwt.WithJSONNumber())
+			token, err := jwt.Parse(tokenStr, v.keyFunc, v.parseOpts...)
 			if err == nil && token.Valid {
 				if claims, ok := token.Claims.(jwt.MapClaims); ok {
 					ctx := WithClaims(r.Context(), claims)

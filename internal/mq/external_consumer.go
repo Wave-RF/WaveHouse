@@ -61,12 +61,18 @@ func (e *ExternalNATS) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (
 	if _, ok := e.durable(cfg.Durable); !ok {
 		return nil, fmt.Errorf("consumer %q: %w: the ingest durables are %s-<shard>", cfg.Durable, ErrConsumerNotFound, e.topo.IngestConsumer)
 	}
+	return e.createConsumer(ctx, cfg, e.IngestUnits)
+}
+
+// createConsumer is CreateConsumer over the units all lists, the ingest
+// queue's or the dedupe stage's.
+func (e *ExternalNATS) createConsumer(ctx context.Context, cfg ConsumerConfig, all func() (configured, extra []string)) (Consumer, error) {
 	names := cfg.Units
 	if names == nil {
-		configured, extra := e.IngestUnits()
+		configured, extra := all()
 		names = slices.Concat(configured, extra)
 	}
-	c := &externalConsumer{e: e, ctx: ctx, whole: cfg.Units == nil, maxHeld: cfg.MaxHeld, failed: make(chan error, 1), spread: rand.Float64}
+	c := &externalConsumer{e: e, ctx: ctx, whole: cfg.Units == nil, maxHeld: cfg.MaxHeld, holdUntilReleased: cfg.HoldUntilReleased, failed: make(chan error, 1), spread: rand.Float64}
 	for _, name := range names {
 		u, extra, ok := e.unit(name)
 		if !ok {
@@ -121,8 +127,11 @@ type externalConsumer struct {
 	// runs: it takes orphaned units over itself, and releases them on stop.
 	whole   bool
 	maxHeld func() int
-	parts   []*consumerPart
-	failed  chan error
+	// holdUntilReleased keeps a halted unit's pin until Release or Close
+	// (ConsumerConfig.HoldUntilReleased).
+	holdUntilReleased bool
+	parts             []*consumerPart
+	failed            chan error
 	// spread is the share of itself each redelivery delay is lengthened by,
 	// 0 to 1 (redeliveryDelay); random, and a test's to fix.
 	spread func() float64
@@ -476,7 +485,7 @@ func (c *externalConsumer) pause(part *consumerPart, d time.Duration) {
 func (c *externalConsumer) hold(part *consumerPart) {
 	var until time.Time
 	for {
-		if until.IsZero() {
+		if until.IsZero() && !c.holdUntilReleased {
 			select {
 			case <-part.drained:
 				until = time.Now().Add(part.ackWait + renewEvery)

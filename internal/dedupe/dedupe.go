@@ -15,6 +15,10 @@ const DefaultLease = 30 * time.Second
 type Key struct {
 	Table string
 	ID    string
+	// sum stands in for an ID too long to store verbatim: its SHA-256, in
+	// hex, as KeyFromWire read it off a record that carried the sum rather
+	// than the id. The key is the one the id itself makes.
+	sum string
 }
 
 // Status is Reserve's verdict for one key.

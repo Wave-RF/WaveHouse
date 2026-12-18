@@ -172,14 +172,19 @@ var cases = []struct {
 		assert.Equal(t, dedupe.Claimed, reserve(t, d, long, key("e1"))[0].Status)
 	}},
 	{"a commit expires after its retention", func(t *testing.T, s *suite) {
+		// Within its retention a commit is checked on the key kept for long, not
+		// on the brief one: on a real clock a busy machine can take longer than
+		// a brief retention to get from the commit to the next line.
 		d := s.store(t, "acme")
-		c := reserve(t, d, long, key("brief"), key("kept"))
+		ids := []dedupe.Key{key("brief"), key("long"), key("kept")}
+		c := reserve(t, d, long, ids...)
 		require.NoError(t, d.Commit(t.Context(), c[:1], time.Second))
-		require.NoError(t, d.Commit(t.Context(), c[1:], 0))
-		assert.Equal(t, []dedupe.Status{dedupe.Duplicate, dedupe.Duplicate}, statuses(reserve(t, d, long, key("brief"), key("kept"))))
+		require.NoError(t, d.Commit(t.Context(), c[1:2], long))
+		require.NoError(t, d.Commit(t.Context(), c[2:], 0))
+		assert.Equal(t, []dedupe.Status{dedupe.Duplicate, dedupe.Duplicate}, statuses(reserve(t, d, long, ids[1:]...)))
 		s.pass(time.Second)
-		assert.Equal(t, []dedupe.Status{dedupe.Claimed, dedupe.Duplicate}, statuses(reserve(t, d, long, key("brief"), key("kept"))),
-			"retention 0 never expires")
+		assert.Equal(t, []dedupe.Status{dedupe.Claimed, dedupe.Duplicate, dedupe.Duplicate}, statuses(reserve(t, d, long, ids...)),
+			"only the retention that ended expires; 0 never does")
 	}},
 	{"concurrent reserves of one key claim it once", func(t *testing.T, s *suite) {
 		// #390: two requests carrying one id must not both publish, checked

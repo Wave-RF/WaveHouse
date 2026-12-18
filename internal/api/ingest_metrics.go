@@ -13,18 +13,15 @@ import (
 // Results on wavehouse_ingest_records_total: what became of a record the
 // ingest handler read (#896).
 const (
-	resultQueued            = "queued"
-	resultDuplicate         = "duplicate"
-	resultInFlight          = "in_flight"
-	resultInvalidBody       = "invalid_body"
-	resultSchema            = "schema"
-	resultForbidden         = "forbidden"
-	resultMissingID         = "missing_id"
-	resultDedupeUnavailable = "dedupe_unavailable"
-	resultQueueFull         = "queue_full"
-	resultQueueUnavailable  = "queue_unavailable"
-	resultPublishFailed     = "publish_failed"
-	resultRecordsCanceled   = "canceled"
+	resultQueued           = "queued"
+	resultInvalidBody      = "invalid_body"
+	resultSchema           = "schema"
+	resultForbidden        = "forbidden"
+	resultMissingID        = "missing_id"
+	resultQueueFull        = "queue_full"
+	resultQueueUnavailable = "queue_unavailable"
+	resultPublishFailed    = "publish_failed"
+	resultRecordsCanceled  = "canceled"
 )
 
 // ingestRecords counts every record the ingest handler read, by table and
@@ -38,15 +35,15 @@ var ingestRecords, _ = newIngestRecordsCounter(otel.Meter("wavehouse-ingest"))
 func newIngestRecordsCounter(m metric.Meter) (metric.Int64Counter, error) {
 	return m.Int64Counter(
 		"wavehouse_ingest_records_total",
-		metric.WithDescription("Records POST /v1/ingest read, by result: queued, duplicate, in_flight, a rejection (invalid_body, schema, forbidden, missing_id), a failure (dedupe_unavailable, queue_full, queue_unavailable, publish_failed), or canceled when the client went away first"),
+		metric.WithDescription("Records POST /v1/ingest read, by result: queued (on the ingest queue, or on the dedupe stage for a record with a dedupe id), a rejection (invalid_body, schema, forbidden, missing_id), a failure (queue_full, queue_unavailable, publish_failed), or canceled when the client went away first"),
 	)
 }
 
 // countRecords counts recs under their results. A record that was neither
-// rejected, a duplicate nor published takes the result of abort, the
+// rejected nor published takes the result of abort, the
 // whole-request failure that stopped it, or canceled when the client went
 // away first (its request context canceled, not a deadline the server set):
-// that is not the dedupe store's or the queue's failure. A Final abort was
+// that is not the queue's failure. A Final abort was
 // classified when its call failed, so a client that left only after that
 // leaves its Result. With no abort, every such record was published.
 func countRecords(ctx context.Context, table string, recs []pendingRecord, abort *requestAbort) {
@@ -63,8 +60,6 @@ func countRecords(ctx context.Context, table string, recs []pendingRecord, abort
 		switch {
 		case rec.reject != nil:
 			counts[rec.reject.Result]++
-		case rec.duplicate:
-			counts[resultDuplicate]++
 		case rec.queued || abort == nil:
 			counts[resultQueued]++
 		default:

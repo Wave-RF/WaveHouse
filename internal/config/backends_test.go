@@ -32,7 +32,7 @@ func TestLoad_BackendDefaults(t *testing.T) {
 	assert.Equal(t, CacheLocal, cfg.Cache.Backend)
 	assert.Equal(t, DedupePebble, cfg.Dedupe.Backend)
 	assert.Equal(t, Dedupe{
-		Backend: DedupePebble, Lease: 30 * time.Second, ReserveConcurrency: 64,
+		Backend: DedupePebble, Lease: 30 * time.Second, ReserveConcurrency: 64, Shards: 1,
 		DynamoDB: DedupeDynamoDBConfig{Timeout: 250 * time.Millisecond, MaxAttempts: 3, RetryMode: "standard"},
 	}, cfg.Dedupe)
 	assert.Equal(t, CoordLocal, cfg.Coord.Backend)
@@ -172,6 +172,7 @@ func TestLoad_DedupeDynamoDBFromEnv(t *testing.T) {
 		"WH_DEDUPE_BACKEND":               "dynamodb",
 		"WH_DEDUPE_LEASE":                 "45s",
 		"WH_DEDUPE_RESERVE_CONCURRENCY":   "16",
+		"WH_DEDUPE_SHARDS":                "4",
 		"WH_DEDUPE_DYNAMODB_TABLE":        "wavehouse-dedupe-dev",
 		"WH_DEDUPE_DYNAMODB_REGION":       "us-east-2",
 		"WH_DEDUPE_DYNAMODB_ENDPOINT":     "http://localhost:8000",
@@ -185,7 +186,7 @@ func TestLoad_DedupeDynamoDBFromEnv(t *testing.T) {
 	cfg, err := Load("nonexistent.yaml")
 	require.NoError(t, err)
 	assert.Equal(t, Dedupe{
-		Backend: DedupeDynamoDB, Lease: 45 * time.Second, ReserveConcurrency: 16,
+		Backend: DedupeDynamoDB, Lease: 45 * time.Second, ReserveConcurrency: 16, Shards: 4,
 		DynamoDB: DedupeDynamoDBConfig{
 			Table: "wavehouse-dedupe-dev", Region: "us-east-2", Endpoint: "http://localhost:8000",
 			Timeout: time.Second, MaxAttempts: 5, RetryMode: "adaptive", CreateTable: true,
@@ -235,7 +236,7 @@ dedupe:
 func TestUnboundEnv_KnowsTheDedupeVariables(t *testing.T) {
 	t.Parallel()
 	assert.Empty(t, unboundEnv([]string{
-		"WH_DEDUPE_LEASE=30s", "WH_DEDUPE_RESERVE_CONCURRENCY=64",
+		"WH_DEDUPE_LEASE=30s", "WH_DEDUPE_RESERVE_CONCURRENCY=64", "WH_DEDUPE_SHARDS=1",
 		"WH_DEDUPE_DYNAMODB_TABLE=t", "WH_DEDUPE_DYNAMODB_REGION=us-east-1",
 		"WH_DEDUPE_DYNAMODB_ENDPOINT=http://localhost:8000", "WH_DEDUPE_DYNAMODB_TIMEOUT=250ms",
 		"WH_DEDUPE_DYNAMODB_MAX_ATTEMPTS=3", "WH_DEDUPE_DYNAMODB_RETRY_MODE=standard",
@@ -277,6 +278,8 @@ func TestValidate_Dedupe(t *testing.T) {
 		{"negative lease", func(c *Config) { c.Dedupe.Lease = -time.Second }, "dedupe.lease (WH_DEDUPE_LEASE) must be > 0"},
 		{"zero concurrency", func(c *Config) { c.Dedupe.ReserveConcurrency = 0 }, "dedupe.reserve_concurrency (WH_DEDUPE_RESERVE_CONCURRENCY) must be > 0"},
 		{"negative concurrency", func(c *Config) { c.Dedupe.ReserveConcurrency = -1 }, "dedupe.reserve_concurrency"},
+		{"no shard", func(c *Config) { c.Dedupe.Shards = 0 }, "dedupe.shards (WH_DEDUPE_SHARDS) must be 1 to 256"},
+		{"too many shards", func(c *Config) { c.Dedupe.Shards = MaxDedupeShards + 1 }, "dedupe.shards"},
 		{"lease of a minute", func(c *Config) { c.Dedupe.Lease = time.Minute }, "dedupe.lease (WH_DEDUPE_LEASE) 1m0s is over 59s with the embedded mq: lease + ceil(lease) + 1s (2m1s) must fit its 2m0s duplicate window"},
 		{"lease at the old 59.5s cap", func(c *Config) { c.Dedupe.Lease = 59*time.Second + 500*time.Millisecond }, "is over 59s with the embedded mq"},
 		{"lease at the duplicate window", func(c *Config) { c.Dedupe.Lease = 2 * time.Minute }, "is over 59s with the embedded mq"},

@@ -16,7 +16,6 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/Wave-RF/WaveHouse/internal/auth"
-	"github.com/Wave-RF/WaveHouse/internal/dedupe"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
 	"github.com/Wave-RF/WaveHouse/pkg/policy"
@@ -54,16 +53,14 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 	plain := func(t *testing.T, pub *testutil.MockPublisher) *IngestHandler {
 		return NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
 	}
-	deduped := func(dd *testutil.MockDeduplicator, requireID bool) func(*testing.T, *testutil.MockPublisher) *IngestHandler {
+	// deduped has dedupe on, with pub as the dedupe stage: a case's pubErr
+	// then fails the stage, and an id-less record goes to an ingest queue
+	// that takes it.
+	deduped := func(requireID bool) func(*testing.T, *testutil.MockPublisher) *IngestHandler {
 		return func(t *testing.T, pub *testutil.MockPublisher) *IngestHandler {
-			return dedupHandler(t, pub, dd, requireID)
+			return dedupHandler(t, &testutil.MockPublisher{}, pub, requireID)
 		}
 	}
-	held := testutil.NewMockDeduplicator()
-	held.Hold(dedupe.Key{Table: "clicks", ID: "e1"})
-	settling := testutil.NewMockDeduplicator() // its commit cancels the request
-	down := testutil.NewMockDeduplicator()
-	down.Err = fmt.Errorf("%w: throttled", dedupe.ErrUnavailable)
 	writer := func(t *testing.T, pub *testutil.MockPublisher) *IngestHandler {
 		h := plain(t, pub)
 		h.PolicySource = staticPolicy(&policy.Policy{Tables: map[string]policy.TablePolicy{
@@ -80,42 +77,47 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 		after   int // publishes that succeed before pubErr
 		req     func(*testing.T) *http.Request
 		want    map[string]int64
-		// cancelIn cancels the request's context in the failing "publish",
-		// as a client that goes away mid-batch does, or in the "commit" that
-		// settles the window after it.
-		cancelIn string
+		// clientGone cancels the request's context in the failing publish,
+		// as a client that goes away mid-batch does.
+		clientGone bool
 	}{
 		{"queued", plain, nil, 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"})
-		}, map[string]int64{resultQueued: 1}, ""},
+		}, map[string]int64{resultQueued: 1}, false},
 		{"unparsable single", plain, nil, 0, func(t *testing.T) *http.Request {
 			return rawIngestRequest(t, "clicks", "application/json", `{"page":`)
-		}, map[string]int64{resultInvalidBody: 1}, ""},
+		}, map[string]int64{resultInvalidBody: 1}, false},
 		{"schema", plain, nil, 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a", "nope": 1})
-		}, map[string]int64{resultSchema: 1}, ""},
+		}, map[string]int64{resultSchema: 1}, false},
 		{"forbidden column", writer, nil, 0, func(t *testing.T) *http.Request {
 			return asWriter(ingestRequest(t, "clicks", map[string]any{"page": "/a", "button": "b"}))
-		}, map[string]int64{resultForbidden: 1}, ""},
-		{"missing id", deduped(testutil.NewMockDeduplicator(), true), nil, 0, func(t *testing.T) *http.Request {
+		}, map[string]int64{resultForbidden: 1}, false},
+		{"missing id", deduped(true), nil, 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"})
-		}, map[string]int64{resultMissingID: 1}, ""},
-		{"in flight", deduped(held, false), nil, 0, func(t *testing.T) *http.Request {
+		}, map[string]int64{resultMissingID: 1}, false},
+		{"queued on the dedupe stage", deduped(false), nil, 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a", "event_id": "e1"})
-		}, map[string]int64{resultInFlight: 1}, ""},
-		{"dedupe unavailable", deduped(down, false), nil, 0, func(t *testing.T) *http.Request {
-			return ingestRequest(t, "clicks", map[string]any{"page": "/a", "event_id": "e2"})
-		}, map[string]int64{resultDedupeUnavailable: 1}, ""},
+		}, map[string]int64{resultQueued: 1}, false},
+		{"dedupe stage full", deduped(false), fmt.Errorf("%w: maximum bytes exceeded", mq.ErrQueueFull), 0, func(t *testing.T) *http.Request {
+			return ingestRequest(t, "clicks", map[string]any{"page": "/a", "event_id": "e1"})
+		}, map[string]int64{resultQueueFull: 1}, false},
+		{"dedupe stage unavailable", deduped(false), fmt.Errorf("%w: no answer", mq.ErrUnavailable), 0, func(t *testing.T) *http.Request {
+			return ingestRequest(t, "clicks", map[string]any{"page": "/a", "event_id": "e1"})
+		}, map[string]int64{resultQueueUnavailable: 1}, false},
+		{"dedupe stage publish failed mid-batch", deduped(false), errors.New("nats: bad subject"), 1, func(t *testing.T) *http.Request {
+			return ndjsonRequest(t, "clicks", eventLines(t, 3)...)
+		}, map[string]int64{resultQueued: 1, resultPublishFailed: 2}, false},
 		{"queue full", plain, fmt.Errorf("%w: maximum bytes exceeded", mq.ErrQueueFull), 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"})
-		}, map[string]int64{resultQueueFull: 1}, ""},
+		}, map[string]int64{resultQueueFull: 1}, false},
 		{"queue unavailable", plain, fmt.Errorf("%w: no answer", mq.ErrUnavailable), 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"})
-		}, map[string]int64{resultQueueUnavailable: 1}, ""},
+		}, map[string]int64{resultQueueUnavailable: 1}, false},
 		{"publish failed", plain, errors.New("nats: bad subject"), 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"})
-		}, map[string]int64{resultPublishFailed: 1}, ""},
-		{"mixed batch", deduped(testutil.NewMockDeduplicator(), false), nil, 0, func(t *testing.T) *http.Request {
+		}, map[string]int64{resultPublishFailed: 1}, false},
+		{"mixed batch", deduped(false), nil, 0, func(t *testing.T) *http.Request {
 			return ndjsonRequest(t, "clicks",
 				jsonLine(t, map[string]any{"page": "/a", "event_id": "b1"}),
 				jsonLine(t, map[string]any{"page": "/a", "event_id": "b1"}),
@@ -123,36 +125,36 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 				"{ not json",
 				jsonLine(t, map[string]any{"page": "/b"}),
 			)
-		}, map[string]int64{resultQueued: 2, resultDuplicate: 1, resultSchema: 1, resultInvalidBody: 1}, ""},
+		}, map[string]int64{resultQueued: 3, resultSchema: 1, resultInvalidBody: 1}, false},
 		{"batch cut short by a full queue", plain, fmt.Errorf("%w: maximum bytes exceeded", mq.ErrQueueFull), 1, func(t *testing.T) *http.Request {
 			return ndjsonRequest(t, "clicks",
 				jsonLine(t, map[string]any{"page": "/a"}),
 				jsonLine(t, map[string]any{"page": "/b"}),
 				jsonLine(t, map[string]any{"page": "/c"}),
 			)
-		}, map[string]int64{resultQueued: 1, resultQueueFull: 2}, ""},
+		}, map[string]int64{resultQueued: 1, resultQueueFull: 2}, false},
 		{"array that breaks off", plain, nil, 0, func(t *testing.T) *http.Request {
 			return rawIngestRequest(t, "clicks", "application/json", `[{"page":"/a"}, {bad]`)
-		}, map[string]int64{resultInvalidBody: 2}, ""},
+		}, map[string]int64{resultInvalidBody: 2}, false},
 		{"array whose first element breaks it", plain, nil, 0, func(t *testing.T) *http.Request {
 			return rawIngestRequest(t, "clicks", "application/json", `[{bad]`)
-		}, map[string]int64{resultInvalidBody: 1}, ""},
+		}, map[string]int64{resultInvalidBody: 1}, false},
 		{"array cut off before its end", plain, nil, 0, func(t *testing.T) *http.Request {
 			return rawIngestRequest(t, "clicks", "application/json", `[{"page":"/a"}`)
-		}, map[string]int64{resultInvalidBody: 1}, ""},
+		}, map[string]int64{resultInvalidBody: 1}, false},
 		{"client gone before the publish failed", plain, errors.New("nats: connection closed"), 0, func(t *testing.T) *http.Request {
 			c, cancel := context.WithCancel(context.Background())
 			cancel()
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"}).WithContext(c)
-		}, map[string]int64{resultRecordsCanceled: 1}, ""},
+		}, map[string]int64{resultRecordsCanceled: 1}, false},
 		{"deadline passed before the publish failed", plain, errors.New("nats: timeout"), 0, func(t *testing.T) *http.Request {
 			c, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 			t.Cleanup(cancel)
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"}).WithContext(c)
-		}, map[string]int64{resultPublishFailed: 1}, ""},
+		}, map[string]int64{resultPublishFailed: 1}, false},
 		{"unknown table counts nothing", plain, nil, 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "nope", map[string]any{"page": "/a"})
-		}, map[string]int64{}, ""},
+		}, map[string]int64{}, false},
 		{"client gone mid-batch", plain, errors.New("nats: context canceled"), 1, func(t *testing.T) *http.Request {
 			return ndjsonRequest(t, "clicks",
 				jsonLine(t, map[string]any{"page": "/a"}),
@@ -160,27 +162,20 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 				jsonLine(t, map[string]any{"page": "/b"}),
 				jsonLine(t, map[string]any{"page": "/c"}),
 			)
-		}, map[string]int64{resultQueued: 1, resultSchema: 1, resultRecordsCanceled: 2}, "publish"},
+		}, map[string]int64{resultQueued: 1, resultSchema: 1, resultRecordsCanceled: 2}, true},
 		{"client gone as the queue refused", plain, fmt.Errorf("%w: maximum bytes exceeded", mq.ErrQueueFull), 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"})
-		}, map[string]int64{resultRecordsCanceled: 1}, "publish"},
-		{"client gone only after the publish failed", deduped(settling, false), errors.New("nats: bad subject"), 1, func(t *testing.T) *http.Request {
-			return ndjsonRequest(t, "clicks", eventLines(t, 3)...)
-		}, map[string]int64{resultQueued: 1, resultPublishFailed: 2}, "commit"},
+		}, map[string]int64{resultRecordsCanceled: 1}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			before := totals()
 			pub := &testutil.MockPublisher{Err: tt.pubErr, ErrAfter: tt.after}
 			req := tt.req(t)
-			if tt.cancelIn != "" {
+			if tt.clientGone {
 				ctx, cancel := context.WithCancel(req.Context())
 				t.Cleanup(cancel)
-				if tt.cancelIn == "commit" {
-					settling.OnCommit = cancel
-				} else {
-					pub.BeforeErr = cancel
-				}
+				pub.BeforeErr = cancel
 				req = req.WithContext(ctx)
 			}
 			tt.handler(t, pub).Handle(httptest.NewRecorder(), withTenant(req))

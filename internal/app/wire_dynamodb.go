@@ -27,7 +27,8 @@ var errDynamoUnchecked = errors.New("dedupe: dynamodb table not checked yet")
 // wrong key schema, access denied) over a flat directory in which a tenant
 // has dedupe on. Otherwise — a transient failure, a nested directory, or no
 // tenant deduping yet — the process boots with every switched-on store
-// closed, so its ingest fails closed, and the check is retried in the
+// closed, so the records carrying a dedupe id wait on the dedupe stage,
+// and the check is retried in the
 // background, with backoff, until it passes: a remote table's failure is
 // often brief, a nested directory has no watcher to reload it, and a fixed
 // table is picked up without a restart.
@@ -37,7 +38,7 @@ var errDynamoUnchecked = errors.New("dedupe: dynamodb table not checked yet")
 func (a *App) wireDynamoDedupe(ctx context.Context) error {
 	c := a.cfg.Dedupe.DynamoDB
 	d, err := dedupe.NewDynamo(ctx, dedupe.DynamoConfig{
-		Table: c.Table, Region: c.Region, Endpoint: c.Endpoint,
+		Table: c.Table, Shards: a.cfg.Dedupe.Shards, Region: c.Region, Endpoint: c.Endpoint,
 		Timeout: c.Timeout, MaxAttempts: c.MaxAttempts, RetryMode: c.RetryMode,
 		ReserveConcurrency: a.cfg.Dedupe.ReserveConcurrency,
 	})
@@ -113,10 +114,10 @@ func (a *App) wireDynamoDedupe(ctx context.Context) error {
 			return fmt.Errorf("dedupe open: %w", err)
 		}
 		if misconfigured {
-			slog.Error("dedupe: dynamodb table is misconfigured; ingest with dedupe on fails closed until it is fixed",
+			slog.Error("dedupe: dynamodb table is misconfigured; records with a dedupe id wait on the dedupe stage until it is fixed",
 				"table", c.Table, "error", err)
 		} else {
-			slog.Error("dedupe: dynamodb table check failed; ingest with dedupe on fails closed while it is retried",
+			slog.Error("dedupe: dynamodb table check failed; records with a dedupe id wait on the dedupe stage while it is retried",
 				"table", c.Table, "error", err)
 		}
 		a.add(component{name: "dedupe table check", run: func(ctx context.Context) error {
@@ -129,7 +130,7 @@ func (a *App) wireDynamoDedupe(ctx context.Context) error {
 				}
 				if err := check(ctx); err != nil {
 					if ctx.Err() == nil {
-						slog.Error("dedupe: dynamodb table check failed again; ingest with dedupe on still fails closed",
+						slog.Error("dedupe: dynamodb table check failed again; records with a dedupe id still wait on the dedupe stage",
 							"table", c.Table, "error", err)
 					}
 					continue
@@ -155,8 +156,8 @@ func (a *App) anyDedupeEnabled() bool {
 }
 
 // wireDynamoTableMetrics exports the DynamoDB dedupe table check (#883): while
-// it fails, ingest with dedupe on fails closed and sends the table no dedupe
-// request, and the check's own calls are not counted, so
+// it fails, the dedupe worker holds the records carrying a dedupe id and
+// sends the table no dedupe request, and the check's own calls are not counted, so
 // wavehouse_dedupe_dynamodb_requests_total shows nothing. check reports
 // whether the table has passed and when.
 func (a *App) wireDynamoTableMetrics(check func() (ok bool, passed time.Time)) {
@@ -177,7 +178,7 @@ func registerDynamoTableMetrics(meter metric.Meter, check func() (bool, time.Tim
 	var errs [3]error
 	var tableOK, lastSuccess metric.Int64ObservableGauge
 	tableOK, errs[0] = meter.Int64ObservableGauge("wavehouse_dedupe_dynamodb_table_ok",
-		metric.WithDescription("1 once the DynamoDB dedupe table has passed its check, else 0 (not checked yet, or failing and retried); while 0, ingest with dedupe on fails closed"))
+		metric.WithDescription("1 once the DynamoDB dedupe table has passed its check, else 0 (not checked yet, or failing and retried); while 0, records with a dedupe id wait on the dedupe stage"))
 	lastSuccess, errs[1] = meter.Int64ObservableGauge("wavehouse_dedupe_dynamodb_table_check_success_timestamp_seconds",
 		metric.WithDescription("Unix time the DynamoDB dedupe table passed its check; 0 if it has not"))
 	var reg metric.Registration

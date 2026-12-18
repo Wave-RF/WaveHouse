@@ -15,6 +15,7 @@ import (
 // Kinds of publish, the "kind" attribute on an mq.publish span.
 const (
 	publishKindIngest  = "ingest"  // a row onto its tenant's ingest queue
+	publishKindDedupe  = "dedupe"  // a record onto the dedupe stage, ahead of the ingest queue
 	publishKindDLQ     = "dlq"     // a row parked on the dead-letter stream
 	publishKindHistory = "history" // a written batch recorded on the history stream
 )
@@ -51,7 +52,7 @@ func StartPublishBatch(ctx context.Context) (context.Context, func(messages int,
 // records the publish's duration either way (recordPublish).
 func beginPublish(ctx context.Context, kind string) (context.Context, func(attempts int, err error)) {
 	start := time.Now()
-	if batch, ok := ctx.Value(publishBatchKey{}).(*publishBatch); ok && kind == publishKindIngest {
+	if batch, ok := ctx.Value(publishBatchKey{}).(*publishBatch); ok && (kind == publishKindIngest || kind == publishKindDedupe) {
 		return ctx, func(attempts int, err error) {
 			batch.attempts.Add(int64(attempts))
 			recordPublish(ctx, kind, start, err)

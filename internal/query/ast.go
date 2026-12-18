@@ -77,7 +77,7 @@ func (c *Columns) UnmarshalJSON(data []byte) error {
 // Aggregation represents an aggregation function call.
 type Aggregation struct {
 	Fn     string `json:"fn"`     // count, sum, avg, min, max, countDistinct, etc.
-	Column string `json:"column"` // "*" for count(*)
+	Column string `json:"column"` // "*" is all rows under count only; elsewhere the column named "*"
 	Alias  string `json:"alias"`  // result column name
 }
 

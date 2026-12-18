@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,7 +97,7 @@ func openFake(t *testing.T, f *fakeDynamo) (*Dynamo, Deduplicator) {
 func openFakeWith(t *testing.T, f *fakeDynamo, cfg DynamoConfig) (*Dynamo, Deduplicator) {
 	t.Helper()
 	d := newDynamo(f, cfg)
-	d.layout.Store(uint32(layoutPKSK))
+	d.tables[0].layout.Store(uint32(layoutPKSK))
 	d.commitBackoff = func(int) time.Duration { return 0 }
 	m := d.Tenant("acme")
 	require.NoError(t, m.Apply(true))
@@ -403,7 +404,7 @@ func TestDynamo_BreakerShortCircuitsReserve(t *testing.T) {
 	}})
 	now := time.Unix(1_000_000, 0)
 	var clock sync.Mutex
-	d.breaker.now = func() time.Time { clock.Lock(); defer clock.Unlock(); return now }
+	d.tables[0].breaker.now = func() time.Time { clock.Lock(); defer clock.Unlock(); return now }
 	for range breakerTrips {
 		_, err := m.Reserve(t.Context(), keys("a"), time.Minute)
 		require.ErrorIs(t, err, ErrUnavailable)
@@ -467,7 +468,7 @@ func TestDynamo_Check(t *testing.T) {
 		}
 		d := newDynamo(f, DynamoConfig{Table: "dedupe"})
 		err := d.Check(t.Context())
-		return layout(d.layout.Load()), err
+		return layout(d.tables[0].layout.Load()), err
 	}
 	pkOnly := describeTable([]string{"pk:HASH"}, "pk:S")
 	for _, tc := range []struct {
@@ -569,7 +570,7 @@ func TestDynamo_ItemKeyFollowsTheLayout(t *testing.T) {
 					return &dynamodb.DeleteItemOutput{}, nil
 				},
 			}, DynamoConfig{Table: "dedupe"})
-			d.layout.Store(uint32(tc.layout))
+			d.tables[0].layout.Store(uint32(tc.layout))
 			m := d.Tenant("acme")
 			require.NoError(t, m.Apply(true))
 			claims, err := m.Reserve(t.Context(), keys("e1"), time.Minute)
@@ -584,7 +585,10 @@ func TestDynamo_ItemKeyFollowsTheLayout(t *testing.T) {
 func TestDynamo_Config(t *testing.T) {
 	t.Parallel()
 	c := DynamoConfig{}.withDefaults()
-	assert.Equal(t, DynamoConfig{Timeout: 250 * time.Millisecond, MaxAttempts: 3, RetryMode: "standard", ReserveConcurrency: 64}, c)
+	assert.Equal(t, DynamoConfig{Shards: 1, Timeout: 250 * time.Millisecond, MaxAttempts: 3, RetryMode: "standard", ReserveConcurrency: 64}, c)
+	assert.Equal(t, []string{"dedupe"}, DynamoConfig{Table: "dedupe"}.TableNames(), "one shard: the table as named")
+	assert.Equal(t, []string{"dedupe"}, DynamoConfig{Table: "dedupe", Shards: 1}.TableNames())
+	assert.Equal(t, []string{"dedupe-0", "dedupe-1", "dedupe-2"}, DynamoConfig{Table: "dedupe", Shards: 3}.TableNames())
 	for _, mode := range []string{"standard", "adaptive"} {
 		r, err := newRetryer(DynamoConfig{RetryMode: mode, MaxAttempts: 4})
 		require.NoError(t, err)
@@ -701,7 +705,7 @@ func TestDynamo_ThrottledCallEndsOnItsLastAttempt(t *testing.T) {
 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("k", "s", "")),
 		config.WithHTTPClient(h))
 	require.NoError(t, err)
-	d.layout.Store(uint32(layoutPKSK))
+	d.tables[0].layout.Store(uint32(layoutPKSK))
 	m := d.Tenant("acme")
 	require.NoError(t, m.Apply(true))
 	calls := breakerTrips - 1
@@ -717,6 +721,65 @@ func TestDynamo_ThrottledCallEndsOnItsLastAttempt(t *testing.T) {
 	assert.Equal(t, int64(calls*d.cfg.MaxAttempts), h.puts.Load())
 }
 
+// Each shard's table has a client of its own, and so a retryer of its own:
+// the adaptive retryer slows the calls of a client it has seen throttled, and
+// one table's throttling must not slow another table's calls.
+func TestNewDynamo_EachTableHasItsOwnRetryer(t *testing.T) {
+	t.Parallel()
+	d, err := NewDynamo(t.Context(), DynamoConfig{Table: "dedupe", Region: "us-east-1", Shards: 3, RetryMode: "adaptive"})
+	require.NoError(t, err)
+	require.Len(t, d.tables, 3)
+	seen := map[aws.Retryer]bool{}
+	for _, tbl := range d.tables {
+		r := tbl.api.(*dynamodb.Client).Options().Retryer
+		require.NotNil(t, r)
+		assert.False(t, seen[r], "table %s shares a retryer", tbl.name)
+		seen[r] = true
+	}
+}
+
+// The check gives each table a deadline of its own: with many shards, tables
+// that each answer in time are all read, however long they take together.
+func TestDynamo_CheckGivesEachTableItsOwnDeadline(t *testing.T) {
+	t.Parallel()
+	f := &slowDescribe{wait: 60 * time.Millisecond, fakeDynamo: fakeDynamo{ttl: func() (*dynamodb.DescribeTimeToLiveOutput, error) {
+		return &dynamodb.DescribeTimeToLiveOutput{}, nil
+	}}}
+	// A table's deadline is 200ms, and the four tables, read one at a time
+	// here, take 240ms together: read at once they would pass under a
+	// deadline they shared, too.
+	d := newDynamo(f, DynamoConfig{Table: "dedupe", Shards: 4, Timeout: 20 * time.Millisecond, ReserveConcurrency: 1})
+	require.NoError(t, d.Check(t.Context()))
+	assert.NoError(t, d.Tenant("acme").Apply(true))
+}
+
+// Tables that do not answer are waited for together, not in turn: the check
+// of many of them takes about one table's deadline.
+func TestDynamo_CheckWaitsForUnansweringTablesTogether(t *testing.T) {
+	t.Parallel()
+	f := &slowDescribe{wait: time.Hour}
+	d := newDynamo(f, DynamoConfig{Table: "dedupe", Shards: 16, Timeout: 20 * time.Millisecond})
+	start := time.Now()
+	require.Error(t, d.Check(t.Context()))
+	assert.Less(t, time.Since(start), 8*200*time.Millisecond, "sixteen deadlines of 200ms in turn would be 3.2s")
+}
+
+// slowDescribe answers DescribeTable after wait, or with the context's error
+// if that ends first.
+type slowDescribe struct {
+	fakeDynamo
+	wait time.Duration
+}
+
+func (f *slowDescribe) DescribeTable(ctx context.Context, _ *dynamodb.DescribeTableInput, _ ...func(*dynamodb.Options)) (*dynamodb.DescribeTableOutput, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(f.wait):
+		return describeTable([]string{"pk:HASH", "sk:RANGE"}, "pk:S", "sk:S"), nil
+	}
+}
+
 // The idle pool holds a connection for every call one Reserve can have in
 // flight, so a wide Reserve reuses them rather than dial; an HTTP client in
 // extra (TestDynamo_ThrottledCallEndsOnItsLastAttempt's) replaces it.
@@ -725,7 +788,7 @@ func TestNewDynamo_SizesTheIdlePool(t *testing.T) {
 	for _, n := range []int{0, 4, 8, 200} {
 		d, err := NewDynamo(t.Context(), DynamoConfig{Table: "dedupe", Region: "us-east-1", ReserveConcurrency: n})
 		require.NoError(t, err)
-		client, ok := d.api.(*dynamodb.Client).Options().HTTPClient.(*awshttp.BuildableClient)
+		client, ok := d.tables[0].api.(*dynamodb.Client).Options().HTTPClient.(*awshttp.BuildableClient)
 		require.True(t, ok)
 		tr := client.GetTransport()
 		assert.GreaterOrEqual(t, tr.MaxIdleConnsPerHost, d.cfg.ReserveConcurrency, "ReserveConcurrency %d", n)
@@ -907,4 +970,155 @@ func TestDynamo_FailedMultiKeyReserve(t *testing.T) {
 	defer mu.Unlock()
 	assert.ElementsMatch(t, put, released, "exactly the sent puts are released")
 	assert.Less(t, len(put), len(ks), "unsent puts were never sent")
+}
+
+// tablesIn is two of acme's tables that ShardOf places in different shards
+// of n.
+func tablesIn(t *testing.T, n int) (a, b string) {
+	t.Helper()
+	a = "t0"
+	for i := 1; i < 1000; i++ {
+		if b = "t" + strconv.Itoa(i); ShardOf("acme", b, n) != ShardOf("acme", a, n) {
+			return a, b
+		}
+	}
+	t.Fatal("no two tables in different shards")
+	return "", ""
+}
+
+// With more than one shard every call goes to the table of its key's shard:
+// the reserve, the commit's batch (a batch names one table) and the release.
+func TestDynamo_EachShardHasItsTable(t *testing.T) {
+	t.Parallel()
+	const shards = 4
+	a, b := tablesIn(t, shards)
+	want := map[string]string{
+		a: "dedupe-" + strconv.Itoa(ShardOf("acme", a, shards)),
+		b: "dedupe-" + strconv.Itoa(ShardOf("acme", b, shards)),
+	}
+	var mu sync.Mutex
+	puts, batches, dels := map[string]int{}, map[string]int{}, map[string]int{}
+	d := newDynamo(&fakeDynamo{
+		put: func(_ context.Context, in *dynamodb.PutItemInput) (*dynamodb.PutItemOutput, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			puts[*in.TableName]++
+			return &dynamodb.PutItemOutput{}, nil
+		},
+		batch: func(_ context.Context, in *dynamodb.BatchWriteItemInput) (*dynamodb.BatchWriteItemOutput, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, in.RequestItems, 1, "a batch names one table")
+			for name, writes := range in.RequestItems {
+				batches[name] += len(writes)
+			}
+			return &dynamodb.BatchWriteItemOutput{}, nil
+		},
+		del: func(_ context.Context, in *dynamodb.DeleteItemInput) (*dynamodb.DeleteItemOutput, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			dels[*in.TableName]++
+			return &dynamodb.DeleteItemOutput{}, nil
+		},
+	}, DynamoConfig{Table: "dedupe", Shards: shards})
+	m := d.Tenant("acme")
+	require.ErrorIs(t, m.Apply(true), ErrUnavailable, "no table checked yet")
+	for _, tbl := range d.tables[:shards-1] {
+		tbl.layout.Store(uint32(layoutPKSK))
+	}
+	require.ErrorIs(t, m.Apply(true), ErrUnavailable, "one table still unchecked")
+	d.tables[shards-1].layout.Store(uint32(layoutPKSK))
+	require.NoError(t, m.Apply(true))
+	t.Cleanup(func() { _ = m.Close() })
+
+	ks := []Key{{Table: a, ID: "1"}, {Table: a, ID: "2"}, {Table: b, ID: "1"}}
+	claims, err := m.Reserve(t.Context(), ks, time.Minute)
+	require.NoError(t, err)
+	require.NoError(t, m.Commit(t.Context(), claims[:2], time.Hour))
+	require.NoError(t, m.Release(t.Context(), claims[2:]))
+	assert.Equal(t, map[string]int{want[a]: 2, want[b]: 1}, puts)
+	assert.Equal(t, map[string]int{want[a]: 2}, batches)
+	assert.Equal(t, map[string]int{want[b]: 1}, dels)
+}
+
+// A table that keeps failing trips its own breaker and no other's: a slow
+// table holds back its shard alone.
+func TestDynamo_BreakerIsPerTable(t *testing.T) {
+	t.Parallel()
+	const shards = 2
+	a, b := tablesIn(t, shards)
+	bad := "dedupe-" + strconv.Itoa(ShardOf("acme", a, shards))
+	var puts atomic.Int64
+	d := newDynamo(&fakeDynamo{
+		put: func(_ context.Context, in *dynamodb.PutItemInput) (*dynamodb.PutItemOutput, error) {
+			puts.Add(1)
+			if *in.TableName == bad {
+				return nil, apiErr("ProvisionedThroughputExceededException", smithy.FaultServer)
+			}
+			return &dynamodb.PutItemOutput{}, nil
+		},
+	}, DynamoConfig{Table: "dedupe", Shards: shards})
+	for _, tbl := range d.tables {
+		tbl.layout.Store(uint32(layoutPKSK))
+	}
+	m := d.Tenant("acme")
+	require.NoError(t, m.Apply(true))
+	t.Cleanup(func() { _ = m.Close() })
+
+	for range breakerTrips {
+		_, err := m.Reserve(t.Context(), []Key{{Table: a, ID: "x"}}, time.Minute)
+		require.ErrorIs(t, err, ErrUnavailable)
+	}
+	before := puts.Load()
+	_, err := m.Reserve(t.Context(), []Key{{Table: a, ID: "y"}}, time.Minute)
+	require.ErrorIs(t, err, ErrUnavailable)
+	assert.Equal(t, before, puts.Load(), "the failing table's breaker is open: no call is made")
+
+	claims, err := m.Reserve(t.Context(), []Key{{Table: b, ID: "y"}}, time.Minute)
+	require.NoError(t, err, "the other shard's table is not held back")
+	assert.Equal(t, Claimed, claims[0].Status)
+}
+
+// Check reads every shard's table and reports each one that fails; the store
+// opens only once all of them have passed.
+func TestDynamo_CheckReadsEveryTable(t *testing.T) {
+	t.Parallel()
+	var (
+		mu        sync.Mutex // the tables are checked together
+		described []string
+	)
+	missing := "dedupe-1"
+	f := &checkFake{fakeDynamo: fakeDynamo{ttl: func() (*dynamodb.DescribeTimeToLiveOutput, error) {
+		return &dynamodb.DescribeTimeToLiveOutput{}, nil
+	}}}
+	f.describeNamed = func(name string) (*dynamodb.DescribeTableOutput, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		described = append(described, name)
+		if name == missing {
+			return nil, &types.ResourceNotFoundException{Message: aws.String("no such table")}
+		}
+		return describeTable([]string{"pk:HASH", "sk:RANGE"}, "pk:S", "sk:S"), nil
+	}
+	d := newDynamo(f, DynamoConfig{Table: "dedupe", Shards: 3})
+	err := d.Check(t.Context())
+	require.Error(t, err)
+	assert.ElementsMatch(t, []string{"dedupe-0", "dedupe-1", "dedupe-2"}, described, "every table is read whatever another answers")
+	assert.ErrorIs(t, d.Tenant("acme").Apply(true), ErrUnavailable)
+
+	mu.Lock()
+	missing = ""
+	mu.Unlock()
+	require.NoError(t, d.Check(t.Context()))
+	assert.NoError(t, d.Tenant("acme").Apply(true))
+}
+
+// checkFake answers DescribeTable by table name.
+type checkFake struct {
+	fakeDynamo
+	describeNamed func(string) (*dynamodb.DescribeTableOutput, error)
+}
+
+func (f *checkFake) DescribeTable(_ context.Context, in *dynamodb.DescribeTableInput, _ ...func(*dynamodb.Options)) (*dynamodb.DescribeTableOutput, error) {
+	return f.describeNamed(*in.TableName)
 }

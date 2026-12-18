@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Wave-RF/WaveHouse/internal/auth"
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/settings"
@@ -20,6 +22,7 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
 	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -264,6 +267,51 @@ func clicksRegistry(t *testing.T) stream.RegistrySource {
 	return func(tenant.ID) *discovery.SchemaRegistry { return reg }
 }
 
+// unflushable takes every write into a buffer and, once armed, fails the flush
+// that would have sent it, as net/http does for a client that is gone.
+type unflushable struct {
+	*httptest.ResponseRecorder
+	armed atomic.Bool
+}
+
+func (w *unflushable) FlushError() error {
+	if w.armed.Load() {
+		return errors.New("connection reset by peer")
+	}
+	return nil
+}
+
+// A small frame's write only reaches the server's buffer, so it is the flush
+// that fails: the frame is counted dropped and the stream ends, through the
+// router's response writer wrapper, which itself flushes without an error.
+func TestSSE_FlushFailureCountsTheFrameDropped(t *testing.T) {
+	m, dropped := sseMetrics(t)
+	logs := logtest.Capture(t, slog.LevelInfo)
+	hub := stream.NewHub(nil, clicksRegistry(t), m)
+	topic := mq.Topic{Tenant: tenant.Default, Table: "clicks"}
+	w := &unflushable{ResponseRecorder: httptest.NewRecorder()}
+	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		defer close(done)
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)
+		(&StreamHandler{Hub: hub, Metrics: m}).Handle(middleware.NewWrapResponseWriter(w, 1), withTenant(req))
+	}()
+	require.Eventually(t, func() bool { return hub.Len(topic) == 1 }, 5*time.Second, 5*time.Millisecond)
+	w.armed.Store(true)
+	hub.Broadcast(topic, []byte(`{"n":1}`))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a failed flush ends the stream")
+	}
+	assert.Equal(t, map[string]int64{"clicks/" + stream.DropClientGone: 1}, dropped())
+	closed := logLines(t, logs, "SSE stream closed")
+	require.Len(t, closed, 1)
+	assert.Equal(t, endClientGone, closed[0]["end"])
+}
+
 // What a stream the server ends still has queued is counted as
 // stream_closed; what a departed client's has, as client_gone.
 func TestSSE_CloseStreamCountsQueuedFramesByEnd(t *testing.T) {
@@ -273,6 +321,7 @@ func TestSSE_CloseStreamCountsQueuedFramesByEnd(t *testing.T) {
 	}{
 		{endShutdown, stream.DropStreamClosed},
 		{endEvicted, stream.DropStreamClosed},
+		{endTokenExpired, stream.DropStreamClosed},
 		{endClientGone, stream.DropClientGone},
 	}
 	for _, tt := range tests {
@@ -292,6 +341,34 @@ func TestSSE_CloseStreamCountsQueuedFramesByEnd(t *testing.T) {
 			assert.Equal(t, tt.end, closed[0]["end"])
 			assert.Equal(t, "viewer", closed[0]["role"])
 			assert.InDelta(t, 2, closed[0]["frames_discarded"], 0)
+		})
+	}
+}
+
+// A stream its token's expiry ended says so on its close line, and one whose
+// client left first says client_gone, though its token had an expiry too.
+func TestSSE_CloseLineNamesTokenExpiry(t *testing.T) {
+	for _, tt := range []struct {
+		end    string
+		leaves bool
+	}{
+		{endTokenExpired, false},
+		{endClientGone, true},
+	} {
+		t.Run(tt.end, func(t *testing.T) {
+			logs := logtest.Capture(t, slog.LevelInfo)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tt.leaves {
+				cancel()
+			}
+			claims, _ := expiringSoon()
+			ctx = auth.WithClaims(ctx, claims)
+			h := &StreamHandler{Hub: stream.NewHub(nil, nil, nil)}
+			h.Handle(httptest.NewRecorder(), withTenant(httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)))
+			closed := logLines(t, logs, "SSE stream closed")
+			require.Len(t, closed, 1)
+			assert.Equal(t, tt.end, closed[0]["end"])
 		})
 	}
 }

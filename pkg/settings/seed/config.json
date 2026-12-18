@@ -23,6 +23,8 @@
   "auth": {
     "jwks_url": "",
     "jwt_secret": "",
+    "audience": "",
+    "issuer": "",
     "role_claim": "role"
   },
   "dedupe": {
