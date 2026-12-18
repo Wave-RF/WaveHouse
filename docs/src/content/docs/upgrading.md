@@ -41,7 +41,7 @@ The message queue changes shape on both brokers ([The replay history](/ingest-pi
 
 - **ClickHouse:** 0.3.0 is still tested against ClickHouse 26.6, and 26.8's change to how it reads a bare number in a `DateTime64` column is still open ([#536](https://github.com/Wave-RF/WaveHouse/issues/536)), so stay on 26.6.
 - **NATS:** an external NATS (`mq.backend: nats`) still needs 2.14 or later, and 2.15 is still the recommended line.
-- **Go:** building from source or with `go install` needs Go 1.26.12 or later, and on the 1.27 line 1.27.5 or later: 1.27.0 to 1.27.4 build it, but without the fixes for five `net/http` advisories that 1.26.12 and 1.27.5 carry.
+- **Go:** a build from source or with `go install` uses Go 1.26.12 or later; an older Go from 1.21 on downloads that toolchain itself, unless `GOTOOLCHAIN=local`. On the 1.27 line, use 1.27.5 or later: 1.27.0 to 1.27.4 build it, but without the fixes for five standard-library advisories (`net/http`, `net/http/httputil`, `mime/multipart`) that 1.26.12 and 1.27.5 carry.
 
 ## From 0.2.0 to 0.2.1
 
