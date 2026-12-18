@@ -37,6 +37,12 @@ The message queue changes shape on both brokers ([The replay history](/ingest-pi
 8. **Check `/v1/stream` clients that send a token.** The server now ends a stream when its token expires, and refuses an invalid or expired token with `401`, where it used to stream as the `default_role`. Both SDKs reconnect by themselves as long as their token provider returns a fresh token. A browser `EventSource` with a `?token=` reconnects with the expired one and stops at the `401`: open a new one with a fresh token, and the point to resume from as `&since=`, so that nothing is skipped ([`GET /v1/stream`](/api#get-v1stream--server-sent-events-stream)).
 9. **Check raw `/v1/stream` readers.** A replayed row's frame no longer has an `id:` line, and a replay is no longer in `received_timestamp` order: the written rows come first, in the order they were written, then the ones still waiting ([Replay](/api#replay)). A reader that took each row's timestamp from the frame's id, or assumed replayed rows arrive in order, must read `received_timestamp` from the frame's data instead. The stream also sends frames that are an `id:` line with no `data:`, the client's resume point, as it opens and after a replay: a reader that expects every frame to carry data must skip them. `@wavehouse/sdk` 0.3 and the Go SDK deliver replayed rows as before, ignore those frames, and keep their resume point at the last live event. One thing they do differs for a replayed frame: with no id to recognize it by, neither skips a frame it cannot decode unless it is the first after the resume ([Frames that can't be read](/sdk/streaming#frames-that-cant-be-read)).
 
+### Versions
+
+- **ClickHouse:** 0.3.0 is still tested against ClickHouse 26.6, and 26.8's change to how it reads a bare number in a `DateTime64` column is still open ([#536](https://github.com/Wave-RF/WaveHouse/issues/536)), so stay on 26.6.
+- **NATS:** an external NATS (`mq.backend: nats`) still needs 2.14 or later, and 2.15 is still the recommended line.
+- **Go:** building from source or with `go install` needs Go 1.26.12 or later, and on the 1.27 line 1.27.5 or later: 1.27.0 to 1.27.4 build it, but without the fixes for five `net/http` advisories that 1.26.12 and 1.27.5 carry.
+
 ## From 0.2.0 to 0.2.1
 
 0.2.1 is a binary swap: no setting moves, nothing is migrated, and the queue, the settings directory and the dedupe store carry over as they are. `@wavehouse/sdk` stays at 0.2.0, since the wire format did not change. Check these before you roll it out:
