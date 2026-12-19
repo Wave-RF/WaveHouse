@@ -351,10 +351,10 @@ const { data: batch } = await clicks.insert([
   { page: '/home', button: 'cta', score: 42.5 },
   { page: '/about', button: 'nav', score: 3 },
 ]);
-// batch: { ok, total, succeeded, failed, duplicates, results? }
+// batch: { ok, total, succeeded, failed, results? }
 ```
 
-A single object is sent as `application/json`; an **array** is serialized to NDJSON and sent as one `application/x-ndjson` request, so a bad record doesn't fail or hide the rest of the batch. For an array, `data.ok` is `true` only when every record succeeded (`failed === 0`); inspect `failed` and `results` (each `{ index, ok | error }`, with a 1-based `index`) for the rest. The server no longer sets `duplicate` on a record or `duplicates` on a batch, which the SDK still exposes (see **Retries and duplicates** below). The call's `error` is reserved for whole-request failures: the network, an unknown table (`404`), a forbidden insert (`403`), backpressure (`503`). An empty array is a no-op and sends nothing.
+A single object is sent as `application/json`; an **array** is serialized to NDJSON and sent as one `application/x-ndjson` request, so a bad record doesn't fail or hide the rest of the batch. For an array, `data.ok` is `true` only when every record succeeded (`failed === 0`); inspect `failed` and `results` (each `{ index, ok | error }`, with a 1-based `index`) for the rest. Nothing in the result says which records were duplicates (see **Retries and duplicates** below). The call's `error` is reserved for whole-request failures: the network, an unknown table (`404`), a forbidden insert (`403`), backpressure (`503`). An empty array is a no-op and sends nothing.
 
   </TabItem>
   <TabItem label="Go">
@@ -378,7 +378,7 @@ if ie, ok := errors.AsType[*wavehouse.InsertError](err); ok {
 fmt.Println(res.Succeeded, "published")
 ```
 
-`Insert` takes one struct or map, or a slice or array of them, each encoded with `encoding/json`, and **always sends NDJSON**, so one row gets the same `*InsertResult` (`Total`, `Succeeded`, `Failed`, `Duplicates`, `Records`) as a batch; the server no longer sets `Duplicates` (see **Retries and duplicates** below). When the server rejects some records, the call returns the result **and** an `*InsertError` (`Count`, `Failed`), so check both. An empty slice sends nothing. `Insert` belongs on a bare `From(table)`: a query that carries any read state (a `Select`, `Where`, limit, time range…) is an error before anything is sent.
+`Insert` takes one struct or map, or a slice or array of them, each encoded with `encoding/json`, and **always sends NDJSON**, so one row gets the same `*InsertResult` (`Total`, `Succeeded`, `Failed`, `Records`) as a batch. When the server rejects some records, the call returns the result **and** an `*InsertError` (`Count`, `Failed`), so check both. An empty slice sends nothing. `Insert` belongs on a bare `From(table)`: a query that carries any read state (a `Select`, `Where`, limit, time range…) is an error before anything is sent.
 
   </TabItem>
 </Tabs>
