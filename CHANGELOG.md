@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## Unreleased
 
+### Changed
+
+- **The SDK guide covers `@wavehouse/sdk` 0.4.0 and the Go SDK's 0.2.0, and the e2e suite and the docs site use `@wavehouse/sdk` 0.4.0** (`docs/src/content/docs/sdk/{queries,reference,streaming}.mdx`, `docs/src/content/docs/{api,development,upgrading}.md`, `docs/src/content/docs/reverse-proxy.mdx`, `tests/e2e/sdk/package.json`, `docs/package.json`, `pnpm-lock.yaml`): both SDKs take the server's resume point, retry once when a reconnect is refused with `401`, skip an unreadable frame wherever it is in a replay, and no longer have fields for duplicates in an insert result. The Resumption section now also says that a resume can repeat rows received before the resume point, on a table with dedupe on by as long as the dedupe stage was behind.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

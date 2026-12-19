@@ -67,8 +67,8 @@ importers:
         specifier: ^0.3.2
         version: 0.3.2(@astrojs/starlight@0.43.3(@astrojs/markdown-remark@7.4.0(supports-color@10.2.2))(astro@7.5.1(@astrojs/markdown-remark@7.4.0(supports-color@10.2.2))(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))(supports-color@10.2.2)(typescript@6.0.3))(astro@7.5.1(@astrojs/markdown-remark@7.4.0(supports-color@10.2.2))(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
       '@wavehouse/sdk':
-        specifier: ^0.3.0
-        version: 0.3.0
+        specifier: ^0.4.0
+        version: 0.4.0
       astro:
         specifier: ^7.5.1
         version: 7.5.1(@astrojs/markdown-remark@7.4.0(supports-color@10.2.2))(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
@@ -119,8 +119,8 @@ importers:
   tests/e2e/sdk:
     dependencies:
       '@wavehouse/sdk':
-        specifier: 0.3.0
-        version: 0.3.0
+        specifier: 0.4.0
+        version: 0.4.0
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -1744,8 +1744,8 @@ packages:
       starlight-glossary:
         optional: true
 
-  '@wavehouse/sdk@0.3.0':
-    resolution: {integrity: sha512-M+qaKrNdrxE/zF/pw0n8sxEJrz7dkAxPas7pUNAF0hgbJLlTTauE3PpsNLmXjjdIQBC7NinCZ9PnDSoQSischw==}
+  '@wavehouse/sdk@0.4.0':
+    resolution: {integrity: sha512-PHGEMOTqCHuNGxR+x29JtBn3Q3CWS3kB2dNDd2GYnM2ewiQxP6cO+6mjsE3BLqLD9SzJcZctoYd+KcUWpJZ3vQ==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -5435,7 +5435,7 @@ snapshots:
       '@astrojs/starlight': 0.43.3(@astrojs/markdown-remark@7.4.0(supports-color@10.2.2))(astro@7.5.1(@astrojs/markdown-remark@7.4.0(supports-color@10.2.2))(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))(supports-color@10.2.2)(typescript@6.0.3)
       astro: 7.5.1(@astrojs/markdown-remark@7.4.0(supports-color@10.2.2))(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
 
-  '@wavehouse/sdk@0.3.0':
+  '@wavehouse/sdk@0.4.0':
     dependencies:
       eventsource-parser: 3.1.1
 
