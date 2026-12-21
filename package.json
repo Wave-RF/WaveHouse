@@ -15,7 +15,7 @@
     "fix:md": "node scripts/fix-mdx-fences.mjs && (markdownlint-cli2 --fix || true) && markdownlint-cli2 --fix"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
+    "@biomejs/biome": "^2.6.11",
     "markdownlint-cli2": "^0.24.2"
   }
 }
