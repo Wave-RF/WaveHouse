@@ -26,7 +26,7 @@ import (
 // 9 KiB on 26.10. Library builds before 20261105.095805 also declined a call
 // over 10 MiB on a table with a Map, Dynamic, JSON or Object column
 // (ClickHouse's parallel-parsing cut, min_chunk_bytes_for_parallel_parsing);
-// that build accepts it on 26.3, 26.8, 26.9 and 26.10.
+// that build accepts it on 26.3, 26.8 and 26.10.
 type Limits struct {
 	Bytes   int
 	Records int

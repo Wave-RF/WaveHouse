@@ -192,13 +192,15 @@ func (s *Store) ClickHouse() ClickHouse {
 type Auth struct {
 	JWKSURL   string
 	JWTSecret string
+	Audience  string
+	Issuer    string
 	RoleClaim string
 }
 
 // Auth returns the adopted verifier wiring.
 func (s *Store) Auth() Auth {
 	a := s.doc().Config.Auth
-	return Auth{JWKSURL: *a.JWKSURL, JWTSecret: *a.JWTSecret, RoleClaim: *a.RoleClaim}
+	return Auth{JWKSURL: *a.JWKSURL, JWTSecret: *a.JWTSecret, Audience: *a.Audience, Issuer: *a.Issuer, RoleClaim: *a.RoleClaim}
 }
 
 // DLQFor reports whether a poison row for table is parked on the DLQ (true)

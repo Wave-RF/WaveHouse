@@ -477,8 +477,9 @@ func (o *Operator) ApplyShipped(ctx context.Context) error {
 	return m.Create(ctx, o.js)
 }
 
-// DeleteIngestDurables deletes every shard durable of the shipped
-// manifests, as an operator could while WaveHouse consumes them.
+// DeleteIngestDurables deletes every durable of the shipped manifests, the
+// ingest shards' and the dedupe shards', as an operator could while WaveHouse
+// consumes them.
 func (o *Operator) DeleteIngestDurables(ctx context.Context) error {
 	m, err := LoadManifests(ShippedManifests())
 	if err != nil {

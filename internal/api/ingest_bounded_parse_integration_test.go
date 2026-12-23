@@ -44,7 +44,8 @@ func TestIngest_NearCapBodyOnAMapTable(t *testing.T) {
 func TestIngest_NDJSON_ErrorsTruncated(t *testing.T) {
 	t.Parallel()
 	pub := &testutil.MockPublisher{}
-	h := dedupHandler(t, pub, testutil.NewMockDeduplicator(), true)
+	stage := &testutil.MockPublisher{}
+	h := dedupHandler(t, pub, stage, true)
 
 	// Every record lacks the dedupe id the settings require: a per-record
 	// rejection each.
@@ -64,6 +65,7 @@ func TestIngest_NDJSON_ErrorsTruncated(t *testing.T) {
 	// Failed counts everything; the echoed per-record results are capped.
 	assert.Len(t, resp.Results, maxReportedResults)
 	assert.Empty(t, pub.Messages)
+	assert.Empty(t, stage.Messages)
 }
 
 // TestIngest_ParseWindowsPublishInOrder: a body longer than one parse window

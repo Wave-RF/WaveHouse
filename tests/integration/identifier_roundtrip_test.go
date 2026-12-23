@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Wave-RF/WaveHouse/internal/query"
+	"github.com/Wave-RF/WaveHouse/pkg/policy"
 )
 
 // chQuoteIdent quotes a ClickHouse identifier the way the server's backQuote()
@@ -307,4 +308,57 @@ func TestIntegration_StarColumnSemantics(t *testing.T) {
 	defer func() { _ = rows.Close() }()
 	assert.ElementsMatchf(t, []string{"id", "*"}, rows.Columns(),
 		"select_all must return ALL columns, including the one named *")
+}
+
+// TestIntegration_AggregationStarCannotReachDeniedColumn pins #474 by outcome. On
+// a two-column table ClickHouse expands argMax(*) to argMax(secret, ts) and
+// returns the secret's value, and uniq(*) counts across every column, so a bare
+// "*" under those functions read past the role's denied column. Only count takes
+// the all-rows "*"; under any other function it names a column.
+func TestIntegration_AggregationStarCannotReachDeniedColumn(t *testing.T) {
+	perms := &policy.ResolvedPermissions{Allowed: true, Select: &policy.ResolvedSelect{DenyColumns: []string{"secret"}}}
+
+	table := createRawTable(t,
+		fmt.Sprintf("it_aggstar_%d", tableCounter.Add(1)),
+		map[string]string{"secret": "SSN-222", "ts": "2"},
+	)
+	schema := env(t).registry.Get(table)
+	require.NotNil(t, schema)
+
+	// The server does what the issue says: the bare form hands back the secret.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var leaked string
+	require.NoError(t, env(t).chConn.QueryRow(ctx, "SELECT argMax(*) FROM "+chQuoteIdent(table)).Scan(&leaked))
+	require.Equal(t, "SSN-222", leaked, "the fixture must reproduce the read the builder has to refuse")
+
+	for _, fn := range []string{"argMax", "argMin", "uniq", "uniqExact", "countDistinct", "any", "max", "groupArray"} {
+		_, err := query.Build(table, &query.StructuredQuery{
+			Aggregations: []query.Aggregation{{Fn: fn, Column: "*", Alias: "o"}},
+		}, schema, perms, 0, query.DefaultMaxRows)
+		require.Errorf(t, err, "%s(*) must not build for a role denied a column", fn)
+	}
+
+	// count(*) still counts rows.
+	res, err := query.Build(table, &query.StructuredQuery{
+		Aggregations: []query.Aggregation{{Fn: "count", Column: "*", Alias: "n"}},
+	}, schema, perms, 0, query.DefaultMaxRows)
+	require.NoError(t, err)
+	var n uint64
+	require.NoError(t, env(t).chConn.QueryRow(ctx, res.SQL, res.Params...).Scan(&n))
+	assert.Equal(t, uint64(1), n)
+
+	// On a table with a column named "*", max(*) reads that one column and
+	// nothing else: the answer is its value, never the denied column's.
+	starTable := createRawTable(t,
+		fmt.Sprintf("it_aggstar_lit_%d", tableCounter.Add(1)),
+		map[string]string{"*": "star-value", "secret": "zzz-secret"},
+	)
+	starSchema := env(t).registry.Get(starTable)
+	require.NotNil(t, starSchema)
+	res, err = query.Build(starTable, &query.StructuredQuery{
+		Aggregations: []query.Aggregation{{Fn: "max", Column: "*", Alias: "o"}},
+	}, starSchema, perms, 0, query.DefaultMaxRows)
+	require.NoError(t, err)
+	assert.Equalf(t, "star-value", queryOneString(t, res), "max(*) must read the column named *: %s", res.SQL)
 }

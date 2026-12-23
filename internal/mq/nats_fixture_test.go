@@ -133,6 +133,14 @@ func (tp *fixtureTopology) consumer(t *testing.T, stream string) *jetstream.Cons
 	return &tp.Consumers[stream][i]
 }
 
+// dedupeConsumer is dedupe shard 0's durable, to mutate before apply.
+func (tp *fixtureTopology) dedupeConsumer(t *testing.T) *jetstream.ConsumerConfig {
+	t.Helper()
+	i := slices.IndexFunc(tp.Consumers["WH_DEDUPE"], func(c jetstream.ConsumerConfig) bool { return c.Durable == "wh-dedupe-0" })
+	require.GreaterOrEqual(t, i, 0, "no wh-dedupe-0 on WH_DEDUPE")
+	return &tp.Consumers["WH_DEDUPE"][i]
+}
+
 // drop removes the named stream and its consumers.
 func (tp *fixtureTopology) drop(name string) {
 	tp.Streams = slices.DeleteFunc(tp.Streams, func(s jetstream.StreamConfig) bool { return s.Name == name })

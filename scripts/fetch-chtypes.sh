@@ -11,7 +11,7 @@
 #
 # Usage: scripts/fetch-chtypes.sh [<line> ...] [--platform <os-arch>] [--cache <dir>] [--offline] [--prune]
 #        scripts/fetch-chtypes.sh --print-line | --where | --resolve [--platform <os-arch>]
-#   <line>        ClickHouse major.minor line(s), e.g. 26.9. Default: the line
+#   <line>        ClickHouse major.minor line(s), e.g. 26.10. Default: the line
 #                 of the pinned test ClickHouse (chversion.Test in
 #                 internal/chversion/chversion.go).
 #   --platform    os-arch to fetch for (default: $CHTYPES_TARGET, else this

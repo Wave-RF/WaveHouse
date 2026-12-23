@@ -880,3 +880,40 @@ func TestClaims_OwnedGaugeCurrentAfterOneTick(t *testing.T) {
 	require.Eventually(t, func() bool { return f.split("a") }, 5*time.Second, 10*time.Millisecond, "the first tick takes every unit")
 	require.Eventually(t, func() bool { return p.loop.ownedGauge.Load() == 4 }, time.Second, 10*time.Millisecond, "after the first tick alone")
 }
+
+// Two stages claimed through one coordinator keep their memberships apart:
+// a dedupe process and an ingest process each hold slot 0 of their own
+// stage, and each takes every unit of its own queue.
+func TestClaimUnits_AStageHasItsOwnMembership(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "ingest.m3", memberLease(StageIngest, 3))
+	assert.Equal(t, "dedupe.m3", memberLease(StageDedupe, 3))
+
+	c := coord.NewLocal()
+	ingestUnits, dedupeUnits := newFakeShards(4), newFakeShards(2)
+	ingest := startClaims(t, ingestUnits, c, "ingest", ClaimConfig{}, nil)
+
+	q, err := ClaimUnits(&fakeProc{f: dedupeUnits, name: "dedupe"}, c, fastClaims(ClaimConfig{Stage: StageDedupe}))
+	require.NoError(t, err)
+	cons, err := q.CreateConsumer(t.Context(), mq.ConsumerConfig{Durable: DedupeConsumerName})
+	require.NoError(t, err)
+	stop, _, err := cons.Consume(func(m *mq.Message) { _ = m.Ack() }, 100)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	dedupe := cons.(*claimingConsumer).loop.Load()
+
+	require.Eventually(t, func() bool {
+		return ingest.loop.ownedGauge.Load() == 4 && dedupe.ownedGauge.Load() == 2
+	}, 10*time.Second, 5*time.Millisecond, "each stage's one process takes all of its own units")
+	assert.EqualValues(t, 1, ingest.loop.membersGauge.Load(), "the dedupe process is no member of the ingest stage")
+	assert.EqualValues(t, 1, dedupe.membersGauge.Load())
+	noFailure(t, ingest)
+}
+
+func TestClaimUnits_NeedsASharedQueue(t *testing.T) {
+	t.Parallel()
+	_, err := ClaimUnits(plainQueue{}, coord.NewLocal(), ClaimConfig{Stage: StageDedupe})
+	require.ErrorContains(t, err, "sharded queue")
+	_, err = ClaimUnits(&fakeProc{f: newFakeShards(1)}, noObserver{coord.NewLocal()}, ClaimConfig{Stage: StageDedupe})
+	require.ErrorContains(t, err, "observes leases")
+}

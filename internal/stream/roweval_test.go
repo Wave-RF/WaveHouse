@@ -453,7 +453,7 @@ func TestHub_RowFilter_FilterOnAbsentColumnWithholds(t *testing.T) {
 
 // TestHub_RowFilter_DroppedColumnIsCut: an envelope naming a column the table
 // no longer has (dropped since the row was published, or never there) is
-// evaluated on the columns the table still exports, as 0.2.1's stream did, so
+// evaluated on the columns the table still exports, as 0.3.0's stream did, so
 // a column drop does not hide every earlier row from row-filtered subscribers.
 // A predicate over the dropped column is not carried and declines; a list no
 // INSERT could name (a repeated column) is still drift.

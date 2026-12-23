@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -462,6 +463,194 @@ func TestMiddleware_JWKS_TokenAuthenticatesOnceFetched(t *testing.T) {
 	c := serve(t, a, bearer(signEdDSA(t, priv, "k1", jwt.MapClaims{"role": "editor"})))
 	require.True(t, c.hasClaims)
 	assert.NoError(t, c.authErr)
+}
+
+// TestMiddleware_AudienceAndIssuer pins #320: a validly signed token whose aud
+// or iss is not the configured one, or is missing, does not authenticate, under
+// the HMAC secret and under a JWKS alike; an empty Audience or Issuer checks
+// nothing.
+func TestMiddleware_AudienceAndIssuer(t *testing.T) {
+	t.Parallel()
+	const aud, iss = "wavehouse", "https://acme.okta.example"
+	tests := []struct {
+		name             string
+		audience, issuer string
+		claims           jwt.MapClaims
+		ok               bool
+	}{
+		{"nothing configured, token without either", "", "", jwt.MapClaims{}, true},
+		{"nothing configured, token for another app", "", "", jwt.MapClaims{"aud": "wiki", "iss": "https://other.example"}, true},
+		{"audience matches", aud, "", jwt.MapClaims{"aud": aud}, true},
+		{"audience among several", aud, "", jwt.MapClaims{"aud": []string{"wiki", aud}}, true},
+		{"audience of another app", aud, "", jwt.MapClaims{"aud": "wiki"}, false},
+		{"audience differs in case", aud, "", jwt.MapClaims{"aud": "WaveHouse"}, false},
+		{"audience missing", aud, "", jwt.MapClaims{"iss": iss}, false},
+		{"audience empty", aud, "", jwt.MapClaims{"aud": ""}, false},
+		{"audience list empty", aud, "", jwt.MapClaims{"aud": []string{}}, false},
+		{"audience of the wrong type", aud, "", jwt.MapClaims{"aud": 7}, false},
+		{"issuer matches", "", iss, jwt.MapClaims{"iss": iss}, true},
+		{"issuer differs", "", iss, jwt.MapClaims{"iss": "https://other.example"}, false},
+		{"issuer differs by a trailing slash", "", iss, jwt.MapClaims{"iss": iss + "/"}, false},
+		{"issuer missing", "", iss, jwt.MapClaims{"aud": aud}, false},
+		{"both match", aud, iss, jwt.MapClaims{"aud": aud, "iss": iss}, true},
+		{"both configured, issuer wrong", aud, iss, jwt.MapClaims{"aud": aud, "iss": "https://other.example"}, false},
+		{"both configured, audience wrong", aud, iss, jwt.MapClaims{"aud": "wiki", "iss": iss}, false},
+	}
+
+	srv, priv := jwksServer(t, "k1", 0)
+	signHMAC := func(t *testing.T, claims jwt.MapClaims) string {
+		t.Helper()
+		claims["exp"] = jwt.NewNumericDate(time.Now().Add(time.Hour))
+		signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(testutil.TestJWTSecret))
+		require.NoError(t, err)
+		return signed
+	}
+	verifiers := []struct {
+		name   string
+		wiring Wiring
+		sign   func(*testing.T, jwt.MapClaims) string
+	}{
+		{"hmac", Wiring{JWTSecret: testutil.TestJWTSecret}, signHMAC},
+		{"jwks", Wiring{JWKSURL: srv.URL}, func(t *testing.T, claims jwt.MapClaims) string {
+			t.Helper()
+			return signEdDSA(t, priv, "k1", claims)
+		}},
+	}
+	for _, v := range verifiers {
+		for _, tt := range tests {
+			t.Run(v.name+"/"+tt.name, func(t *testing.T) {
+				t.Parallel()
+				w := v.wiring
+				w.RoleClaim, w.Audience, w.Issuer = "role", tt.audience, tt.issuer
+				a := newAuth(t, Config{}, w, nil)
+				claims := maps.Clone(tt.claims)
+				claims["role"] = "editor"
+				tok := v.sign(t, claims)
+				// Past the pending state of a JWKS verifier, so a refusal
+				// below is the claim's.
+				require.Eventually(t, func() bool { return !errors.Is(serve(t, a, bearer(tok)).authErr, ErrVerifierPending) },
+					5*time.Second, 10*time.Millisecond, "the key set was never fetched")
+
+				c := serve(t, a, bearer(tok))
+				if tt.ok {
+					assert.NoError(t, c.authErr)
+					assert.Equal(t, "editor", c.role)
+					return
+				}
+				assert.ErrorIs(t, c.authErr, errInvalidToken)
+				assert.Empty(t, c.role, "a refused token carries no role")
+				assert.False(t, c.hasClaims, "nor its claims")
+			})
+		}
+	}
+}
+
+// TestAuthenticator_ReconfigureAudienceAndIssuer: a reload that changes either
+// rebuilds the verifier, so a token accepted before is refused by the next
+// request; one that changes neither keeps it.
+func TestAuthenticator_ReconfigureAudienceAndIssuer(t *testing.T) {
+	t.Parallel()
+	a := newAuth(t, cfg(), roleClaim(), nil)
+	tok := testutil.MakeJWT(t, map[string]any{"role": "editor", "aud": "wiki", "iss": "https://idp.example"})
+	role := func() string { return serve(t, a, bearer(tok)).role }
+	require.Equal(t, "editor", role())
+
+	w := roleClaim()
+	w.Audience = "wavehouse"
+	a.Reconfigure(tenant.Default, w)
+	assert.Empty(t, role(), "the new audience applies to the next request")
+	before := (*a.verifiers.Load())[tenant.Default]
+	a.Reconfigure(tenant.Default, w)
+	assert.Same(t, before, (*a.verifiers.Load())[tenant.Default], "unchanged wiring keeps the verifier")
+
+	w.Audience, w.Issuer = "wiki", "https://idp.example"
+	a.Reconfigure(tenant.Default, w)
+	assert.Equal(t, "editor", role())
+	w.Issuer = "https://other.example"
+	a.Reconfigure(tenant.Default, w)
+	assert.Empty(t, role(), "the new issuer applies to the next request")
+}
+
+// stopped reports whether the key source tenant id has now has been stopped,
+// whichever verifier holds it later.
+func stopped(a *Authenticator, id tenant.ID) func() bool {
+	k := (*a.verifiers.Load())[id].keys
+	cancel, done := k.cancel, false
+	k.cancel = func() { done = true; cancel() }
+	return func() bool { return done }
+}
+
+// TestAuthenticator_StopsAKeySourceNoVerifierUses: a key source handed on to
+// the next verifier goes on refreshing, and one left behind, by another URL, a
+// switch to the HMAC secret, Prune or Close, is stopped rather than left
+// fetching a URL no tenant names.
+func TestAuthenticator_StopsAKeySourceNoVerifierUses(t *testing.T) {
+	t.Parallel()
+	one, _ := jwksServer(t, "k1", 0)
+	two, _ := jwksServer(t, "k2", 0)
+	a := newAuth(t, Config{}, Wiring{JWKSURL: one.URL}, nil)
+
+	first := stopped(a, tenant.Default)
+	a.Reconfigure(tenant.Default, Wiring{JWKSURL: one.URL, Audience: "wavehouse"})
+	assert.False(t, first(), "handed on under the same URL")
+	a.Reconfigure(tenant.Default, Wiring{JWKSURL: two.URL, Audience: "wavehouse"})
+	assert.True(t, first(), "another URL")
+
+	second := stopped(a, tenant.Default)
+	a.Reconfigure(tenant.Default, Wiring{JWTSecret: testutil.TestJWTSecret})
+	assert.True(t, second(), "a switch to the HMAC secret")
+
+	a.Reconfigure("acme", Wiring{JWKSURL: one.URL})
+	a.Reconfigure("globex", Wiring{JWKSURL: one.URL})
+	acme, globex := stopped(a, "acme"), stopped(a, "globex")
+	a.Prune(func(id tenant.ID) bool { return id != "acme" })
+	assert.True(t, acme(), "a tenant no longer served")
+	assert.False(t, globex(), "another tenant's source, though of the same URL")
+	a.Close()
+	assert.True(t, globex(), "closed")
+}
+
+// TestAuthenticator_ReconfigureKeepsTheFetchedKeySet: a reload that changes
+// the audience, issuer or role claim under the same jwks_url goes on with the
+// set already fetched, so the change applies to the next request and tokens go
+// on validating through a provider outage; only another jwks_url is fetched.
+func TestAuthenticator_ReconfigureKeepsTheFetchedKeySet(t *testing.T) {
+	t.Parallel()
+	srv, priv := jwksServer(t, "k1", 0)
+	a := newAuth(t, Config{}, Wiring{JWKSURL: srv.URL}, nil)
+	tok := bearer(signEdDSA(t, priv, "k1", jwt.MapClaims{"role": "editor", "app_role": "viewer", "aud": "wavehouse", "iss": "https://idp.example"}))
+	roleEventually(t, a, tok, "editor")
+	keys := (*a.verifiers.Load())[tenant.Default].keys
+	srv.Close() // the provider is down from here on
+
+	for _, tt := range []struct {
+		name string
+		w    Wiring
+		role string
+	}{
+		{"audience set", Wiring{JWKSURL: srv.URL, Audience: "wavehouse"}, "editor"},
+		{"issuer set", Wiring{JWKSURL: srv.URL, Audience: "wavehouse", Issuer: "https://idp.example"}, "editor"},
+		{"role claim changed", Wiring{JWKSURL: srv.URL, RoleClaim: "app_role"}, "viewer"},
+		{"audience of another app", Wiring{JWKSURL: srv.URL, Audience: "wiki"}, ""},
+		{"audience dropped again", Wiring{JWKSURL: srv.URL}, "editor"},
+	} {
+		a.Reconfigure(tenant.Default, tt.w)
+		c := serve(t, a, tok)
+		assert.Equal(t, tt.role, c.role, tt.name)
+		if tt.role == "" {
+			assert.ErrorIs(t, c.authErr, errInvalidToken, "refused for its audience, not pending")
+		}
+		assert.Same(t, keys, (*a.verifiers.Load())[tenant.Default].keys, tt.name)
+	}
+
+	other, _ := jwksServer(t, "k2", 0)
+	a.Reconfigure(tenant.Default, Wiring{JWKSURL: other.URL})
+	assert.NotSame(t, keys, (*a.verifiers.Load())[tenant.Default].keys, "another URL is another key set")
+	require.Eventually(t, func() bool { return !errors.Is(serve(t, a, tok).authErr, ErrVerifierPending) },
+		5*time.Second, 10*time.Millisecond, "the other key set was never fetched")
+	c := serve(t, a, tok)
+	assert.ErrorIs(t, c.authErr, errInvalidToken, "the old set no longer vouches for a token")
+	assert.Empty(t, c.role)
 }
 
 // An unreachable JWKS endpoint costs nothing at construction and fails

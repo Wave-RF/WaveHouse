@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Wave-RF/WaveHouse/internal/dedupe"
 	"github.com/Wave-RF/WaveHouse/internal/keyenc"
 	"github.com/Wave-RF/WaveHouse/pkg/shard"
 	"github.com/nats-io/nats.go/jetstream"
@@ -105,6 +106,26 @@ func parseShardDurable(consumerPrefix, name string) (int, bool) {
 	return int(s), err == nil
 }
 
+// natsDedupeSubjects is every subject of the dedupe stream, which holds the
+// dedupe stage: <prefix>.dedupe.<s>.<tenant>.<table>[.<scope>], s the
+// table's dedupe shard.
+func natsDedupeSubjects(prefix string) string { return prefix + ".dedupe.>" }
+
+// natsDedupeShardFilter is every subject of dedupe shard s: what its durable
+// filters on.
+func natsDedupeShardFilter(prefix string, s int) string {
+	return prefix + ".dedupe." + strconv.Itoa(s) + ".>"
+}
+
+// natsDedupeSubject is where topic t's records wait for the dedupe worker
+// among d dedupe shards: the shard the dedupe store keeps the table's ids in
+// (dedupe.ShardOf), so a table's records are checked in order against one
+// table of the store.
+func natsDedupeSubject(prefix string, d int, t Topic) (string, error) {
+	s := dedupe.ShardOf(t.Tenant, t.Table, d)
+	return subject(prefix+".dedupe."+strconv.Itoa(s)+".", t)
+}
+
 // natsHistorySubjects is every subject of the history stream.
 func natsHistorySubjects(prefix string) string { return prefix + ".hist.>" }
 
@@ -151,8 +172,8 @@ func natsDLQSubject(prefix string, t Topic) (string, error) {
 }
 
 // natsTopicKey is the topic key a subject under prefix carries — the
-// partition and shard, the live, the hist or the dlq token stripped — false
-// for a subject of none of those kinds.
+// partition and shard, the dedupe shard, the live, the hist or the dlq token
+// stripped — false for a subject of none of those kinds.
 func natsTopicKey(prefix, subj string) (string, bool) {
 	rest, ok := strings.CutPrefix(subj, prefix+".")
 	if !ok {
@@ -167,11 +188,13 @@ func natsTopicKey(prefix, subj string) (string, bool) {
 	if key, ok := strings.CutPrefix(rest, "live."); ok {
 		return key, key != ""
 	}
-	rest, ok = strings.CutPrefix(rest, "ingest.")
-	if !ok {
+	tokens := 2 // the partition, then the shard
+	if in, ok := strings.CutPrefix(rest, "dedupe."); ok {
+		rest, tokens = in, 1 // the dedupe shard
+	} else if rest, ok = strings.CutPrefix(rest, "ingest."); !ok {
 		return "", false
 	}
-	for range 2 { // the partition, then the shard
+	for range tokens {
 		var n string
 		n, rest, ok = strings.Cut(rest, ".")
 		if !ok {

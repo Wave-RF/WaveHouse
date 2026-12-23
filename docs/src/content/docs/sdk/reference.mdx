@@ -77,7 +77,7 @@ Canceling a call (an aborted signal, a done context) ends a wait at once. In Go 
 
 ### Streams
 
-A stream reconnects on its own schedule rather than this one: without limit, on a jittered backoff, resuming from the last live event it delivered. A retryable answer on a connect (`5xx`, `408` or `429`, unless the body says `retryable: false`) is re-dialed, and its `Retry-After` is honored: TypeScript waits at least that long, clamped to 30 s, and Go waits it, capped at `MaxBackoff`. See [Transport behavior](/sdk/streaming#transport-behavior) for the schedule and what ends a stream.
+A stream reconnects on its own schedule rather than this one: without limit, on a jittered backoff, resuming from its [resume point](/sdk/streaming#resumption). A retryable answer on a connect (`5xx`, `408` or `429`, unless the body says `retryable: false`) is re-dialed, and its `Retry-After` is honored: TypeScript waits at least that long, clamped to 30 s, and Go waits it, capped at `MaxBackoff`. See [Transport behavior](/sdk/streaming#transport-behavior) for the schedule and what ends a stream.
 
 ### Attempt timeouts
 
@@ -142,7 +142,7 @@ A REST call never throws for anything the server returns: every API error comes 
 | Status | Code | Retryable | Description |
 |--------|------|-----------|-------------|
 | 400 | `HTTP_400` | No | Bad request (validation, missing fields) |
-| 401 | `HTTP_401` | No | A present-but-invalid or expired JWT that a gate then denied. WaveHouse never returns `401` for a *missing* token, which resolves to `default_role`, so a denial is `403` |
+| 401 | `HTTP_401` | No | A present-but-invalid or expired JWT that a gate then denied, or that a [live stream](/sdk/streaming#transport-behavior) was opened with. A stream that has been live, and has an `auth` provider or an `options.headers` function to ask again, retries the first one on a reconnect once and reports it as retryable. WaveHouse never returns `401` for a *missing* token, which resolves to `default_role`, so a denial is `403` |
 | 403 | `HTTP_403` | No | Insufficient permissions |
 | 404 | `HTTP_404` | No | Table or pipe not found |
 | 408 | `HTTP_408` | Yes | A request timeout, from something in front |
@@ -155,7 +155,7 @@ A REST call never throws for anything the server returns: every API error comes 
 | 502 | `clickhouse.misconfigured` | No | ClickHouse refused WaveHouse's own credentials or database, a read ran under a `readonly=1` profile and was refused as a write, the route to it is wrong, or a pipe's SQL chooses an output format other than `JSONEachRow`: an operator fix |
 | 502 | `clickhouse.response_too_large` | No | A response over the 64 MiB cap, on any query path (structured query, pipe or raw SQL) |
 | 503 | `clickhouse.unavailable` | Yes | ClickHouse is down, unreachable or overloaded; `Retry-After: 5` |
-| 503 | `HTTP_503` | Yes | Service unavailable: a schema not discovered yet, no ClickHouse connection open, a tenant or table the type layer cannot serve (`ingest validation is unavailable`, `Retry-After: 5`; [causes](/deployment#chtypes-artifacts)), a dedupe store that cannot answer, a token sent while the server's JWKS has not been fetched yet (`Retry-After: 30`), or a record whose dedupe id another request is still publishing. Each `Retry-After` is honored between attempts |
+| 503 | `HTTP_503` | Yes | Service unavailable: a schema not discovered yet, no ClickHouse connection open, a tenant or table the type layer cannot serve (`ingest validation is unavailable`, `Retry-After: 5`; [causes](/deployment#chtypes-artifacts)), a token sent while the server's JWKS has not been fetched yet (`Retry-After: 30`), or queue backpressure on an insert: the ingest queue or, with deduplication on, the dedupe stage is full (`Retry-After: 30`; see the [ingest error table](/api#post-v1ingesttabletable--ingest-data)). Each `Retry-After` is honored between attempts |
 | 3xx (0 in a browser) | `REDIRECT` | No | A redirect not followed, because the request carries a credential ([Redirects](#redirects)) |
 | 2xx | `DECODE_ERROR` | No | A success whose body is not JSON, such as an intermediary's HTML page or a raw SQL `FORMAT` clause. Sent once, never resent |
 | 0 | `NETWORK_ERROR` | Yes | No answer arrived. Retried on reads and ingest; for raw SQL and pipes, see above |
@@ -172,13 +172,13 @@ A stream's codes, on the `error` callback:
 | 0 | `SSE_NETWORK_ERROR` | Yes | The connect failed to reach the server |
 | 0 | `SSE_ATTEMPT_TIMEOUT` | Yes | No response headers within `attemptTimeoutMs` |
 | 0 | `SSE_READ_ERROR` | Yes | The connection was interrupted mid-read |
-| 0 | `SSE_PROTOCOL_ERROR` | Yes | A frame could not be read; the stream reconnects from the last delivered event ([Frames that can't be read](/sdk/streaming#frames-that-cant-be-read)) |
-| 0 | `SSE_FRAME_DROPPED` | No | The same frame failed again and was skipped. **The stream goes on**: this code is the one non-retryable error that doesn't end it |
+| 0 | `SSE_PROTOCOL_ERROR` | Yes | A frame could not be read; the stream reconnects from its resume point ([Frames that can't be read](/sdk/streaming#frames-that-cant-be-read)) |
+| 0 | `SSE_FRAME_DROPPED` | No | A frame failed again at the same place, or its column announcement was skipped, so it was skipped. **The stream goes on**: this code is the one non-retryable error that doesn't end it |
 | 0 | `SSE_PARSE_ERROR` | Yes | The SSE framing itself was malformed. Reported and skipped in place, except a frame over the 16 MiB buffer cap, which reopens the connection |
 | *(response status)* | `SSE_NO_STREAM_BODY` | No | A configured `options.fetch` returned a response with no readable body |
 | *(0 in a browser, the 3xx in Node)* | `SSE_REDIRECT` | No | The stream endpoint redirected while the request carries a credential |
 | *(response status)* | `SSE_BAD_CONTENT_TYPE` | No | A `200` that wasn't `text/event-stream`, usually a gateway's login page |
-| *(response status)* | `HTTP_<status>` or the server's code | `5xx`, `408`, `429`: Yes | The connect was rejected. A retryable one re-dials; any other ends the stream |
+| *(response status)* | `HTTP_<status>` or the server's code | `5xx`, `408`, `429`: Yes, and the first `401` on a reconnect ([When the token expires](/sdk/streaming#transport-behavior)) | The connect was rejected. A retryable one re-dials; any other ends the stream |
 
 On REST, a retryable error has already been retried as far as the call allows by the time you see it, and a non-retryable one is returned on the first attempt. On a stream, a retryable error is reported *before* the transport re-dials, which it does indefinitely, and a non-retryable one is reported once as the stream closes, `SSE_FRAME_DROPPED` excepted.
 

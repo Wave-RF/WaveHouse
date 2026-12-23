@@ -12,8 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Wave-RF/WaveHouse/internal/auth"
-	"github.com/Wave-RF/WaveHouse/internal/dedupe"
-	"github.com/Wave-RF/WaveHouse/internal/settings"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
 	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
 	"github.com/Wave-RF/WaveHouse/internal/typelayer/typelayertest"
@@ -147,53 +145,40 @@ func TestIngest_ParseErrorsPrecedeCheckErrors(t *testing.T) {
 	assert.Empty(t, pub.Messages)
 }
 
-// TestIngest_DedupeMarksOnlyPublishedRecords: dedupe runs AFTER validation, so a
-// record ClickHouse refuses never claims its id — the caller can fix the record
-// and resend it under the same id. Claiming before validation would swallow the
-// corrected retry as a duplicate (or as in flight, for a lease).
+// TestIngest_DedupeMarksOnlyPublishedRecords: the dedupe id is read AFTER
+// validation, so a record ClickHouse refuses never carries its id to the dedupe
+// stage — the caller can fix the record and resend it under the same id. An id
+// sent ahead of validation would be spent, and the corrected retry dropped as a
+// duplicate.
 func TestIngest_DedupeMarksOnlyPublishedRecords(t *testing.T) {
 	t.Parallel()
 	pub := &testutil.MockPublisher{}
-	dedup := testutil.NewMockDeduplicator()
-	h := newTestIngestHandler(t, testRegistry(t), pub)
-	h.Dedup = staticDedup(dedup)
-	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-		return settings.Dedupe{Enabled: true, IDField: "event_id"}
-	}
-	key := dedupe.Key{Table: "clicks", ID: "evt-1"}
+	stage := &testutil.MockPublisher{}
+	h := dedupHandler(t, pub, stage, false)
 
 	// A record ClickHouse refuses (count is not a number), carrying an id.
 	w := httptest.NewRecorder()
 	h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"page": "/a", "event_id": "evt-1", "count": "nope"})))
 	require.Equal(t, http.StatusBadRequest, w.Code, "body=%s", w.Body.String())
-	assert.Empty(t, pub.Messages)
-	assert.Zero(t, dedup.Reserves, "a refused record reserves nothing")
-	assert.False(t, dedup.Pending(key))
-	assert.False(t, dedup.Committed(key))
+	assert.Empty(t, stage.Messages, "a refused record's id never reaches the stage")
 
-	// The same id, corrected: it must publish, not report a duplicate.
+	// The same id, corrected: it is sent now, under that id.
 	w = httptest.NewRecorder()
 	h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"page": "/a", "event_id": "evt-1", "count": 1})))
 	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 	assert.Contains(t, w.Body.String(), `"ok":true`)
-	assert.Len(t, pub.Messages, 1)
+	assert.Equal(t, []string{"evt-1"}, stagedIDs(stage))
 
-	// And only NOW is the id spent.
-	assert.True(t, dedup.Committed(key), "the published record's id is committed")
-
-	// A refused batch claims nothing for any of its records, the good ones
-	// included, so the whole batch can be fixed and resent.
+	// A refused batch sends none of its records, the good ones included, so
+	// the whole batch can be fixed and resent.
 	w = httptest.NewRecorder()
 	h.Handle(w, withTenant(ndjsonRequest(t, "clicks",
 		jsonLine(t, map[string]any{"page": "/c", "event_id": "evt-3"}),
 		jsonLine(t, map[string]any{"page": "/b", "event_id": "evt-2", "count": "nope"}),
 	)))
 	require.Equal(t, http.StatusBadRequest, w.Code, "body=%s", w.Body.String())
-	for _, id := range []string{"evt-2", "evt-3"} {
-		assert.False(t, dedup.Pending(dedupe.Key{Table: "clicks", ID: id}), id)
-		assert.False(t, dedup.Committed(dedupe.Key{Table: "clicks", ID: id}), id)
-	}
-	assert.Len(t, pub.Messages, 1)
+	assert.Equal(t, []string{"evt-1"}, stagedIDs(stage))
+	assert.Empty(t, pub.Messages)
 }
 
 // viewerIngestRequest is ingestRequest with the "viewer" role in context, for

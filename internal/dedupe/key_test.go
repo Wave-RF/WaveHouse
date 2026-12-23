@@ -1,6 +1,7 @@
 package dedupe_test
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -29,5 +30,29 @@ func TestIdempotencyKey(t *testing.T) {
 	for _, k := range others {
 		assert.False(t, seen[k], "collision: %s", k)
 		seen[k] = true
+	}
+}
+
+// ShardOf is routed on by the queue and by the store, in every process, so
+// its values are pinned: a table that moved would leave what the store
+// remembers of its ids behind.
+func TestShardOf(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{-1, 0, 1} {
+		assert.Zero(t, dedupe.ShardOf("acme", "clicks", n))
+	}
+	got := map[string]int{}
+	for _, table := range []string{"clicks", "views", "db.t", ""} {
+		got[table] = dedupe.ShardOf("acme", table, 32)
+	}
+	assert.Equal(t, map[string]int{"clicks": 19, "views": 4, "db.t": 24, "": 16}, got)
+	assert.NotEqual(t, dedupe.ShardOf("acme", "clicks", 32), dedupe.ShardOf("globex", "clicks", 32), "the tenant is part of the key")
+
+	// Growing the count moves a table only into the new shard.
+	for i := range 200 {
+		table := "t" + strconv.Itoa(i)
+		if before, after := dedupe.ShardOf("acme", table, 8), dedupe.ShardOf("acme", table, 9); after != before {
+			assert.Equal(t, 8, after, table)
+		}
 	}
 }

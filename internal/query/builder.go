@@ -181,10 +181,11 @@ func Build(table string, q *StructuredQuery, schema *discovery.TableSchema, perm
 // {Fn:"count", Column:"*", Alias:"n"} → "count(*) AS `n`". The function name was
 // allowlisted by validateAndAuthorizeColumns; the column (unless it is the "*"
 // of count(*)) and the alias are backtick-quoted, so any legal ClickHouse name
-// is safe to emit.
+// is safe to emit. A "*" under any other function is quoted like any column
+// name, so it can never reach ClickHouse as the all-columns expansion (#474).
 func aggregationExpr(a Aggregation) string {
 	arg := a.Column
-	if arg != "*" {
+	if !isCountStar(a) {
 		arg = chsql.QuoteIdent(arg)
 	}
 	expr := fmt.Sprintf("%s(%s)", a.Fn, arg)
@@ -205,8 +206,10 @@ func aggregationExpr(a Aggregation) string {
 // chsql.QuoteIdent when it is emitted — so this pass only rejects names that are
 // unknown, denied, or bind-unsafe (chsql.BindUnsafe). Note "*" in the projection
 // columns is now a literal column name (validated/authorized like any other); the
-// only special "*" is an aggregation's count(*) argument, which is the SQL
-// all-rows token, not a column.
+// only special "*" is the argument of count(*), which is the SQL all-rows token,
+// not a column. Under every other aggregation function "*" is a column name
+// too: ClickHouse would expand a bare argMax(*) or uniq(*) to every column of
+// the table, denied ones included (#474).
 func validateAndAuthorizeColumns(q *StructuredQuery, colSet map[string]bool, perms *policy.ResolvedPermissions) error {
 	authorize := func(col string) error {
 		if !perms.IsColumnAllowed(col, false) {
@@ -227,7 +230,7 @@ func validateAndAuthorizeColumns(q *StructuredQuery, colSet map[string]bool, per
 		}
 	}
 	for _, a := range q.Aggregations {
-		if a.Column != "*" {
+		if !isCountStar(a) {
 			if err := check(a.Column); err != nil {
 				return err
 			}
@@ -475,6 +478,12 @@ func validateColumn(col string, validCols map[string]bool) error {
 		return fmt.Errorf("unsupported column name (contains '?'): %s", col)
 	}
 	return nil
+}
+
+// isCountStar reports whether the aggregation is count(*), the one aggregation
+// whose "*" argument is the all-rows token and names no column.
+func isCountStar(a Aggregation) bool {
+	return a.Column == "*" && strings.EqualFold(a.Fn, "count")
 }
 
 func isValidAggFn(fn string) bool {

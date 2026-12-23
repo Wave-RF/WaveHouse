@@ -25,7 +25,7 @@ const (
 const (
 	DropBufferFull   = "buffer_full"   // the subscriber's queue was full: the client reads slower than events arrive
 	DropClientGone   = "client_gone"   // the client went away (a write failed, or it disconnected) with the frame unwritten
-	DropStreamClosed = "stream_closed" // the server ended the stream (shutdown, or its tenant no longer served) with the frame unwritten
+	DropStreamClosed = "stream_closed" // the server ended the stream (shutdown, its token's expiry, or its tenant no longer served) with the frame unwritten
 )
 
 // Metrics records SSE stream activity: how many streams are open, how long they

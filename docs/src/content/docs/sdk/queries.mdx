@@ -344,7 +344,7 @@ The Go SDK has no pagination yet; it waits for server support ([#452](https://gi
   <TabItem label="TypeScript">
 
 ```ts
-// One row: a JSON request → { ok: true }, or { ok: true, duplicate: true } when dedupe skipped it
+// One row: a JSON request → { ok: true }
 const { data, error } = await clicks.insert({ page: '/home', button: 'cta', score: 42.5 });
 
 // Many rows: one NDJSON request with a per-record summary
@@ -352,10 +352,10 @@ const { data: batch } = await clicks.insert([
   { page: '/home', button: 'cta', score: 42.5 },
   { page: '/about', button: 'nav', score: 3 },
 ]);
-// batch: { ok, total, succeeded, failed, duplicates, results? }
+// batch: { ok, total, succeeded, failed, results? }
 ```
 
-A single object is sent as `application/json`; an **array** is serialized to NDJSON and sent as one `application/x-ndjson` request. A record ClickHouse's parser refuses (a value its column cannot read, an unknown column) refuses the whole request, as a ClickHouse `INSERT` does: the call's `error` has `code` `"clickhouse.rejected"`, a message naming the record (`record 2: …`) and ClickHouse's `exception_code` in `error.details`, and nothing is inserted ([Batch ingest](/api#batch-ingest)). Once the body parses, per-record outcomes (a failed policy `check`, a missing dedupe id, a record the validation engine declined) come back in the result. For an array, `data.ok` is `true` only when every record succeeded (`failed === 0`); inspect `failed` and `results` (each `{ index, ok | duplicate | error }`, with a 1-based `index`) for the rest. The call's `error` is reserved for whole-request failures: the network, a ClickHouse refusal of the body (`400`), an unknown table (`404`), a forbidden insert (`403`), a body the validation engine declined or that took longer than the [time limit](/configuration#ingest-validation) (`422`), backpressure (`503`). An empty array is a no-op and sends nothing. Per-record parse verdicts may return through [Wave-RF/chtypes#497](https://github.com/Wave-RF/chtypes/issues/497).
+A single object is sent as `application/json`; an **array** is serialized to NDJSON and sent as one `application/x-ndjson` request. A record ClickHouse's parser refuses (a value its column cannot read, an unknown column) refuses the whole request, as a ClickHouse `INSERT` does: the call's `error` has `code` `"clickhouse.rejected"`, a message naming the record (`record 2: …`) and ClickHouse's `exception_code` in `error.details`, and nothing is inserted ([Batch ingest](/api#batch-ingest)). Once the body parses, per-record outcomes (a failed policy `check`, a missing dedupe id, a record the validation engine declined) come back in the result. For an array, `data.ok` is `true` only when every record succeeded (`failed === 0`); inspect `failed` and `results` (each `{ index, ok | error }`, with a 1-based `index`) for the rest. Nothing in the result says which records were duplicates (see **Retries and duplicates** below). The call's `error` is reserved for whole-request failures: the network, a ClickHouse refusal of the body (`400`), an unknown table (`404`), a forbidden insert (`403`), a body the validation engine declined or that took longer than the [time limit](/configuration#ingest-validation) (`422`), backpressure (`503`). An empty array is a no-op and sends nothing. Per-record parse verdicts may return through [Wave-RF/chtypes#497](https://github.com/Wave-RF/chtypes/issues/497).
 
   </TabItem>
   <TabItem label="Go">
@@ -378,17 +378,17 @@ if ie, ok := errors.AsType[*wavehouse.InsertError](err); ok {
 } else if err != nil {
     log.Fatal(err)
 }
-fmt.Println(res.Succeeded, "published,", res.Duplicates, "duplicates")
+fmt.Println(res.Succeeded, "published")
 ```
 
-`Insert` takes one struct or map, or a slice or array of them, each encoded with `encoding/json`, and **always sends NDJSON**, so one row gets the same `*InsertResult` (`Total`, `Succeeded`, `Failed`, `Duplicates`, `Records`) as a batch. When the server rejects some records, the call returns the result **and** an `*InsertError` (`Count`, `Failed`), so check both. A record ClickHouse's parser refuses (a value its column cannot read, an unknown column) refuses the whole request instead: the call returns an `*APIError` with `Code` `"clickhouse.rejected"`, a message naming the record (`record 2: …`) and nothing inserted, so a refused record never shows up in `Failed`. An empty slice sends nothing. `Insert` belongs on a bare `From(table)`: a query that carries any read state (a `Select`, `Where`, limit, time range…) is an error before anything is sent.
+`Insert` takes one struct or map, or a slice or array of them, each encoded with `encoding/json`, and **always sends NDJSON**, so one row gets the same `*InsertResult` (`Total`, `Succeeded`, `Failed`, `Records`) as a batch. When the server rejects some records, the call returns the result **and** an `*InsertError` (`Count`, `Failed`), so check both. A record ClickHouse's parser refuses (a value its column cannot read, an unknown column) refuses the whole request instead: the call returns an `*APIError` with `Code` `"clickhouse.rejected"`, a message naming the record (`record 2: …`) and nothing inserted, so a refused record never shows up in `Failed`. An empty slice sends nothing. `Insert` belongs on a bare `From(table)`: a query that carries any read state (a `Select`, `Where`, limit, time range…) is an error before anything is sent.
 
   </TabItem>
 </Tabs>
 
 **The body cap.** One ingest request is bound by the server's 16 MiB [request-body cap](/reverse-proxy#request-body-size-limits). Over it, the TypeScript SDK's request gets a `413` with nothing ingested, and the Go SDK refuses the call before sending it; either way, split the batch. Chunking a large array automatically is tracked in [`wavehouse-sdk-js#11`](https://github.com/Wave-RF/wavehouse-sdk-js/issues/11). The server truncates the per-record list to its first 10,000 entries for a very large batch; the counts stay authoritative.
 
-**Retries and duplicates.** Ingest is retried like a read ([Retries and timeouts](/sdk/reference#retries-and-timeouts)), so it is at-least-once: a retried batch can publish a record twice. Where the server has [deduplication](/settings-directory#deduplication) on and the rows carry its id field, the retry's copy is reported as a duplicate instead.
+**Retries and duplicates.** Ingest is retried like a read ([Retries and timeouts](/sdk/reference#retries-and-timeouts)), so it is at-least-once: a retried batch can publish a record twice. Where the server has [deduplication](/settings-directory#deduplication) on and the rows carry its id field, the server drops the retry's copy instead, for as long as its dedupe store remembers the id ([`dedupe.retention`](/settings-directory#deduplication)). The check is asynchronous: the result confirms that the server accepted the record and counts it as succeeded, and nothing in it says which records were duplicates.
 
 ### Inserting NDJSON you already have
 

@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Wave-RF/WaveHouse/internal/auth"
-	"github.com/Wave-RF/WaveHouse/internal/dedupe"
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/settings"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
@@ -38,17 +37,16 @@ func dedupeIDTables(t testing.TB) *discovery.SchemaRegistry {
 }
 
 // dedupeIDHandler is a handler over dedupeIDTables that dedupes every table
-// on event_id.
-func dedupeIDHandler(t *testing.T, requireID bool) (*IngestHandler, *testutil.MockPublisher, *testutil.MockDeduplicator) {
+// on event_id: a record with an id goes to stage under it, any other to pub.
+func dedupeIDHandler(t *testing.T, requireID bool) (h *IngestHandler, pub, stage *testutil.MockPublisher) {
 	t.Helper()
-	pub := &testutil.MockPublisher{}
-	dd := testutil.NewMockDeduplicator()
-	h := newTestIngestHandler(t, dedupeIDTables(t), pub)
-	h.Dedup = staticDedup(dd)
+	pub, stage = &testutil.MockPublisher{}, &testutil.MockPublisher{}
+	h = newTestIngestHandler(t, dedupeIDTables(t), pub)
+	h.Dedupe = stage
 	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
 		return settings.Dedupe{Enabled: true, IDField: "event_id", RequireID: requireID}
 	}
-	return h, pub, dd
+	return h, pub, stage
 }
 
 func handle(h *IngestHandler, r *http.Request) *httptest.ResponseRecorder {
@@ -72,17 +70,17 @@ var dedupeIDRecommended = []struct {
 }
 
 // TestIngest_DedupeIDNotSentIsMissing: on the recommended id columns, an
-// omitted or null id is missing, so it is published un-deduped (never keyed on
-// a stored value, which would make every later one a duplicate) or refused
-// under require_id, while an id the record does send dedupes across requests,
-// a numeric one included.
+// omitted or null id is missing, so the record is published un-deduped (never
+// keyed on a stored value, which would make every later one a duplicate) or
+// refused under require_id, while an id the record does send is its key on the
+// dedupe stage every time it is sent, a numeric one included.
 func TestIngest_DedupeIDNotSentIsMissing(t *testing.T) {
 	t.Parallel()
 	for _, c := range dedupeIDRecommended {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", c.table, requireID), func(t *testing.T) {
 				t.Parallel()
-				h, pub, dd := dedupeIDHandler(t, requireID)
+				h, pub, stage := dedupeIDHandler(t, requireID)
 
 				lines := []string{`{"page":"/a"}`, `{"page":"/b","event_id":null}`}
 				if c.emptyString {
@@ -98,21 +96,18 @@ func TestIngest_DedupeIDNotSentIsMissing(t *testing.T) {
 					}
 					assert.Empty(t, pub.Messages)
 				} else {
-					assert.Equal(t, len(lines), resp.Succeeded, "none is a duplicate of another")
-					assert.Zero(t, resp.Duplicates)
+					assert.Equal(t, len(lines), resp.Succeeded)
 					assert.Len(t, pub.Messages, len(lines))
 				}
-				assert.False(t, dd.Committed(dedupe.Key{Table: c.table, ID: ""}), "a missing id is never keyed")
-				assert.False(t, dd.Committed(dedupe.Key{Table: c.table, ID: "0"}), "a missing id is never keyed")
+				assert.Empty(t, stage.Messages, "a missing id is never keyed")
 
 				before := len(pub.Messages)
-				for i, wantDuplicates := range []int{0, 1} {
+				for i := range 2 {
 					w = handle(h, ndjsonRequest(t, c.table, fmt.Sprintf(`{"page":"/d","event_id":%s}`, c.id)))
 					require.Equal(t, http.StatusOK, w.Code, "send %d: %s", i+1, w.Body.String())
-					assert.Equal(t, wantDuplicates, decodeBatchResult(t, w).Duplicates, "send %d", i+1)
 				}
-				assert.True(t, dd.Committed(dedupe.Key{Table: c.table, ID: c.key}))
-				assert.Len(t, pub.Messages, before+1, "the repeated id was published once")
+				assert.Equal(t, []string{c.key, c.key}, stagedIDs(stage), "the same id is the same key each time")
+				assert.Len(t, pub.Messages, before, "a record with an id goes to the stage alone")
 			})
 		}
 	}
@@ -126,7 +121,7 @@ func TestIngest_DedupeIDNotSentIsMissingSingleObject(t *testing.T) {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", c.table, requireID), func(t *testing.T) {
 				t.Parallel()
-				h, pub, _ := dedupeIDHandler(t, requireID)
+				h, pub, stage := dedupeIDHandler(t, requireID)
 				bodies := []string{`{"page":"/a"}`, `{"page":"/a","event_id":null}`}
 				if c.emptyString {
 					bodies = append(bodies, `{"page":"/a","event_id":""}`)
@@ -144,6 +139,7 @@ func TestIngest_DedupeIDNotSentIsMissingSingleObject(t *testing.T) {
 					assert.JSONEq(t, `{"ok":true}`, w.Body.String(), body)
 					assert.Len(t, pub.Messages, before+1, body)
 				}
+				assert.Empty(t, stage.Messages, "a missing id is never keyed")
 			})
 		}
 	}
@@ -161,7 +157,7 @@ func TestIngest_DedupeIDTheRoleMayNotWriteIsMissing(t *testing.T) {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", table, requireID), func(t *testing.T) {
 				t.Parallel()
-				h, pub, dd := dedupeIDHandler(t, requireID)
+				h, pub, stage := dedupeIDHandler(t, requireID)
 				h.PolicySource = staticPolicy(&policy.Policy{Tables: map[string]policy.TablePolicy{
 					table: {"writer": {Insert: &policy.InsertPermissions{AllowColumns: []string{"page"}}}},
 				}})
@@ -180,16 +176,14 @@ func TestIngest_DedupeIDTheRoleMayNotWriteIsMissing(t *testing.T) {
 					}
 					assert.Empty(t, pub.Messages)
 				} else {
-					assert.Equal(t, len(lines), resp.Succeeded, "none is a duplicate of another")
-					assert.Zero(t, resp.Duplicates)
+					assert.Equal(t, len(lines), resp.Succeeded)
 					assert.Len(t, pub.Messages, len(lines))
 				}
-				assert.Zero(t, dd.Reserves, "no record is keyed, on the stored value or any other")
 
 				w = send(rawIngestRequest(t, table, "application/json", `{"page":"/c","event_id":"evt-1"}`))
 				require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 				assert.Contains(t, w.Body.String(), `"exception_code":117`)
-				assert.False(t, dd.Committed(dedupe.Key{Table: table, ID: "evt-1"}))
+				assert.Empty(t, stage.Messages, "no record is keyed, on the stored value or any other")
 			})
 		}
 	}
@@ -198,8 +192,9 @@ func TestIngest_DedupeIDTheRoleMayNotWriteIsMissing(t *testing.T) {
 // TestIngest_DedupeIDColumnThatStoresAValueIsKeyedOnIt pins the documented
 // caveat, not a behavior to rely on: WaveHouse does not check the id column, so
 // on one that stores a value for an id the record did not send (a number's 0, a
-// DEFAULT) that value is the key. The first such record is published and the
-// rest are duplicates of it, require_id included, since the id is not missing.
+// DEFAULT) that value is the key. Every such record goes to the dedupe stage
+// under one id, so the worker drops all but the first, require_id included,
+// since the id is not missing.
 // The empty string into a Nullable number is the same on a column that follows
 // the recommendation: the record did send a value, and the column stores 0.
 func TestIngest_DedupeIDColumnThatStoresAValueIsKeyedOnIt(t *testing.T) {
@@ -216,19 +211,15 @@ func TestIngest_DedupeIDColumnThatStoresAValueIsKeyedOnIt(t *testing.T) {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", tt.name, requireID), func(t *testing.T) {
 				t.Parallel()
-				h, pub, dd := dedupeIDHandler(t, requireID)
+				h, pub, stage := dedupeIDHandler(t, requireID)
 
 				w := handle(h, rawIngestRequest(t, tt.table, "application/json", tt.first))
 				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-				assert.Len(t, pub.Messages, 1)
-				assert.True(t, dd.Committed(dedupe.Key{Table: tt.table, ID: tt.key}), "the stored value is the key")
-
 				w = handle(h, ndjsonRequest(t, tt.table, tt.second))
 				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-				resp := decodeBatchResult(t, w)
-				assert.Equal(t, 1, resp.Duplicates, "the second id-less record is answered as a duplicate")
-				assert.Zero(t, resp.Failed)
-				assert.Len(t, pub.Messages, 1, "and not published")
+				assert.Zero(t, decodeBatchResult(t, w).Failed)
+				assert.Equal(t, []string{tt.key, tt.key}, stagedIDs(stage), "the stored value is the key of both")
+				assert.Empty(t, pub.Messages, "neither is taken for a record with no id")
 			})
 		}
 	}

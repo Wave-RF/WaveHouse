@@ -224,7 +224,7 @@ func (c ClickHouse) ChtypesBases() []string {
 }
 
 // Auth holds the platform's own credential. The verifier wiring — `jwks_url`,
-// `jwt_secret`, `role_claim` — is the settings directory's `auth` block
+// `jwt_secret`, `audience`, `issuer`, `role_claim` — is the settings directory's `auth` block
 // (hot-reloadable: a change rebuilds the tenant's verifier; the HMAC secret
 // is a tenant's own, #529). There is no on/off switch: the middleware always
 // runs. A request with no token, or an invalid/expired one, falls back to the
@@ -248,16 +248,22 @@ type Role string
 
 const (
 	// RoleAPI serves the HTTP API and everything that answers it: schema
-	// discovery, the auth verifiers, the dedupe stores, and the SSE hub with
-	// its bridge off the queue and its keepalive wheels. Per process: every
-	// API process runs its own.
+	// discovery, the auth verifiers, and the SSE hub with its bridge off the
+	// queue and its keepalive wheels. Per process: every API process runs
+	// its own.
 	RoleAPI Role = "api"
 	// RoleIngest runs the ingest worker, queue to ClickHouse. Under nats each
 	// shard of the queue is delivered to one ingest process at a time.
 	RoleIngest Role = "ingest"
+	// RoleDedupe runs the dedupe worker, which takes the records of tenants
+	// with dedupe on off the dedupe stage, checks their ids against the
+	// dedupe store (which this role alone opens) and publishes the ones not
+	// seen before to the ingest queue. Under nats each dedupe shard is
+	// delivered to one dedupe process at a time.
+	RoleDedupe Role = "dedupe"
 )
 
-var allRoles = []Role{RoleAPI, RoleIngest}
+var allRoles = []Role{RoleAPI, RoleIngest, RoleDedupe}
 
 // AllRoles is every role, the default: one process runs all the work.
 func AllRoles() []Role { return slices.Clone(allRoles) }
@@ -345,7 +351,7 @@ func defaults() Config {
 			},
 		},
 		Dedupe: Dedupe{
-			Backend: DedupePebble, Lease: 30 * time.Second, ReserveConcurrency: 64,
+			Backend: DedupePebble, Lease: 30 * time.Second, ReserveConcurrency: 64, Shards: 1,
 			DynamoDB: DedupeDynamoDBConfig{Timeout: 250 * time.Millisecond, MaxAttempts: 3, RetryMode: "standard"},
 		},
 		Coord: Coord{Backend: CoordLocal},

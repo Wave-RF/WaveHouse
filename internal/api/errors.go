@@ -77,7 +77,7 @@ func writeUnavailable(w http.ResponseWriter, message, retryAfter string) {
 // pipe's allowed_roles); the gates with no flat role list — the /v1/ops gate
 // and the policy-evaluator paths (ingest, structured query) — pass nil. attrs
 // are gate-specific structured fields appended to the WARN: each gate tags a
-// "gate" (admin / policy / pipe) so a denial is attributable to the check that
+// "gate" (admin / policy / pipe / stream) so a denial is attributable to the check that
 // raised it without parsing the route pattern, and the policy paths add the
 // table + action they evaluated.
 func writeAuthzDenied(w http.ResponseWriter, r *http.Request, role string, allowedRoles []string, attrs ...slog.Attr) {
