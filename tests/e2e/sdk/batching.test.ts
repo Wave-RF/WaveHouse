@@ -2,10 +2,10 @@ import { describe, expect, it } from "vitest";
 import { chQuery, dataClient, testId, waitForCondition } from "./helpers.js";
 import { suiteTables } from "./tables.js";
 
-// These trigger the INGEST WORKER's flush (500 rows or a 5s linger). A body is
-// one type-layer call whatever its size, and the handler's dedupe windows (256
-// records) only pace reserve/publish/commit, so the 500 here is the worker's
-// number and nothing in the handler shares it — a batch of any size comes back
+// These trigger the INGEST WORKER's flush (500 rows or a 5s linger). The
+// handler parses a body in windows of its own and publishes it 256 records at a
+// time, so the 500 here is the worker's number and nothing in the handler shares
+// it — a batch of any size comes back
 // as one contiguous, 1-based result set
 // (TestIngest_LargeBatch_IndicesStayContiguous pins the indexing cheaply).
 describe("Ingest Batching Triggers", () => {

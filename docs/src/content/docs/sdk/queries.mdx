@@ -368,7 +368,7 @@ type click struct {
 }
 res, err := wh.From("clicks").Insert(ctx, []click{{"/home", "cta", 42.5}, {"/about", "nav", 3}})
 // The server answers 200 when it rejects some records after parsing the body
-// (a failed policy check, a dedupe problem): the result comes back with an
+// (a failed policy check, a missing dedupe id): the result comes back with an
 // *InsertError saying which. A body ClickHouse cannot parse is refused whole,
 // as an *APIError with Code "clickhouse.rejected" and nothing inserted.
 if ie, ok := errors.AsType[*wavehouse.InsertError](err); ok {

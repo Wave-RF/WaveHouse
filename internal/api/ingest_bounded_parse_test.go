@@ -116,9 +116,8 @@ func TestIngest_ParseSlotsWaitThenBusy(t *testing.T) {
 }
 
 // TestIngest_ParseSlotWaitDeadline: a request whose deadline passes while it
-// waits for a parse slot is the server's 500, as a deadline during the dedupe
-// reserve is, logged at DEBUG rather than paged at ERROR. Not t.Parallel: it
-// captures the process-wide default logger.
+// waits for a parse slot is the server's 500, logged at DEBUG rather than
+// paged at ERROR. Not t.Parallel: it captures the process-wide default logger.
 func TestIngest_ParseSlotWaitDeadline(t *testing.T) {
 	buf := logtest.Capture(t, slog.LevelDebug)
 	pub := &testutil.MockPublisher{}
