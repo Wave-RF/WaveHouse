@@ -199,6 +199,11 @@ func (c *cursor) next() (int, bool) {
 		// the reader does not read.
 		end = min(len(c.body), c.tried+tailMargin*c.grow)
 	}
+	// A JSON body of exactly a window's records is one window, its closing
+	// newline or `]` included.
+	if rest := c.body[end:]; c.format == FormatJSONEachRow && len(rest) <= 8 && len(bytes.Trim(rest, " \t\r\n]")) == 0 {
+		end = len(c.body)
+	}
 	return end, end >= len(c.body)
 }
 
@@ -587,16 +592,21 @@ func (t *Table) closeAt(c *cursor, res chtypes.BatchResult, lead, j int, chk *ch
 	return b, nil
 }
 
-// ErrBusy is Engine.IngestRole's answer when every parse slot is taken: the
+// ErrBusy is Engine.IngestRole's answer when no parse slot frees in time: the
 // request should be retried shortly, as backpressure, not as an outage.
-var ErrBusy = errors.New("typelayer: every ingest parse slot is in use")
+var ErrBusy = errors.New("typelayer: ingest validation is busy")
 
-// ErrTimeLimit is Engine.IngestRole's answer for a body whose walk passed
-// IngestOptions.TimeLimit: the verdicts of the windows read are dropped, and
-// a retry would take as long.
+// ErrLongBusy is ErrBusy for a body of more than one window, when as many of
+// those as there are parse slots are being read. Each takes seconds, so a
+// retry should wait longer than one after ErrBusy alone.
+var ErrLongBusy = fmt.Errorf("%w with other long bodies", ErrBusy)
+
+// ErrTimeLimit is Engine.IngestRole's answer for a body whose windows took
+// longer than IngestOptions.TimeLimit to parse: the verdicts of the windows
+// read are dropped.
 var ErrTimeLimit = errors.New("typelayer: ingest validation took longer than its time limit")
 
-// parseSlots is how many bodies Engine.IngestRole parses at once when
+// parseSlots is how many windows Engine.IngestRole parses at once when
 // Config.ParseSlots is 0: one per processor, at most eight. A parse is CPU in
 // C, so more than one per processor only queues. Eight default windows in
 // flight come to at most 0.2 GiB on ClickHouse 26.8 and 1.4 GiB on 26.10, and
@@ -604,33 +614,45 @@ var ErrTimeLimit = errors.New("typelayer: ingest validation took longer than its
 // on keeps a window's worth (Limits): measured at 0.45 GiB and 2 to 3 GiB.
 func parseSlots() int { return min(runtime.GOMAXPROCS(0), 8) }
 
-// slotWait is how long IngestRole waits for a parse slot before ErrBusy:
-// about two default windows' parse (some 40 to 55 ms each, measured), so a
-// request that arrives while every slot is busy with a small body or a
-// window's worth is served rather than refused, and one behind long bodies is
-// refused quickly.
+// slotWait is how long IngestRole waits for its first parse slot before
+// ErrBusy, and a long body for its place before ErrLongBusy: about two
+// default windows' parse (some 40 to 55 ms each, measured). A slot is held
+// for one window, so a body waits this long only behind a queue.
 const slotWait = 100 * time.Millisecond
 
-// TakeParseSlot takes one of the slots IngestRole holds for a body's walk,
+// take takes a place in sem, in arrival order: a full channel serves its
+// blocked senders first come, first served, and a new one never passes them.
+// It waits up to wait, then returns busy; a wait of 0 lasts until ctx ends.
+func take(ctx context.Context, sem chan struct{}, wait time.Duration, busy error) error {
+	select {
+	case sem <- struct{}{}:
+		return nil
+	default:
+	}
+	var expired <-chan time.Time
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		expired = timer.C
+	}
+	select {
+	case sem <- struct{}{}:
+		return nil
+	case <-expired:
+		return busy
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// TakeParseSlot takes one of the slots IngestRole holds for each window,
 // waiting up to slotWait for one to free: ErrBusy when none does, the
 // context's error when it ends first. release frees it.
 func (e *Engine) TakeParseSlot(ctx context.Context) (release func(), err error) {
-	release = func() { <-e.slots }
-	select {
-	case e.slots <- struct{}{}:
-		return release, nil
-	default:
+	if err := take(ctx, e.slots, slotWait, ErrBusy); err != nil {
+		return nil, err
 	}
-	timer := time.NewTimer(slotWait)
-	defer timer.Stop()
-	select {
-	case e.slots <- struct{}{}:
-		return release, nil
-	case <-timer.C:
-		return nil, ErrBusy
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return func() { <-e.slots }, nil
 }
 
 // IngestRole parses body as the role's view of table (RoleTable), a window
@@ -639,52 +661,70 @@ func (e *Engine) TakeParseSlot(ctx context.Context) (release func(), err error) 
 // window must come from the one compiled handle the first did: a rebind
 // between two is the table's *Unavailable, retried by the caller.
 //
-// The body holds one of the engine's parse slots for its whole walk, so at
-// most that many windows are in memory at once; with none free within
-// slotWait it returns ErrBusy. A context that ends stops the wait for a slot
-// and the walk between windows; with a slot free at once, the first window
-// runs whatever its state, as one call did. opts.TimeLimit starts once the
-// slot is taken, so it bounds the parse and not the wait, and stops the walk
-// the same way, with ErrTimeLimit rather than the context's error.
+// A parse slot is held for one window and given back, so one-window bodies
+// take turns with long ones instead of waiting for them to end. A body of
+// more than one window also holds one of e.long, of which there are as many
+// as slots, from before its first window to its end: at most that many long
+// bodies hold results between windows or queue for a slot, and one refused
+// has cost no parse. Only the first wait for each can be refused (ErrBusy,
+// ErrLongBusy), so a body that has started is never dropped for load. A
+// context that ends stops a wait and the walk between windows; with a slot
+// free at once, the first window runs whatever its state, as one call did.
+//
+// opts.TimeLimit counts the time inside windows, not the waits, so load alone
+// spends none of it. It is checked between windows.
 func (e *Engine) IngestRole(ctx context.Context, id tenant.ID, table string, shape RoleShape, format Format, opts IngestOptions, body []byte, checks ...Predicate) (Batch, error) {
 	c, err := newCursor(format, opts, body)
 	if err != nil {
 		return Batch{}, err
 	}
-	release, err := e.TakeParseSlot(ctx)
+	long, err := e.isLong(id, table, shape, c)
 	if err != nil {
 		return Batch{}, err
 	}
-	defer release()
-	if opts.TimeLimit > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeoutCause(ctx, opts.TimeLimit, ErrTimeLimit)
-		defer cancel()
+	if long {
+		if err := take(ctx, e.long, slotWait, ErrLongBusy); err != nil {
+			return Batch{}, err
+		}
+		defer func() { <-e.long }()
 	}
 
 	var out Batch
 	var handle *compiled
-	for !c.done {
-		if err := ctx.Err(); err != nil && handle != nil {
-			// The cause tells the limit apart from the caller's own context
-			// ending, which keeps its error.
-			if cause := context.Cause(ctx); errors.Is(cause, ErrTimeLimit) {
-				return Batch{}, cause
-			}
+	var spent time.Duration
+	window := func() (Batch, error) {
+		wait := slotWait
+		if handle != nil {
+			wait = 0
+		}
+		if err := take(ctx, e.slots, wait, ErrBusy); err != nil {
 			return Batch{}, err
 		}
+		defer func() { <-e.slots }()
 		tbl, err := e.RoleTable(id, table, shape)
 		if err != nil {
 			return Batch{}, err
 		}
+		defer tbl.Release()
 		if handle == nil {
 			handle = tbl.c
 		} else if tbl.c != handle {
-			tbl.Release()
 			return Batch{}, &Unavailable{Tenant: id, Table: table, Cause: "the table was recompiled while the request's body was being read"}
 		}
-		w, err := tbl.ingestNext(c, checks)
-		tbl.Release()
+		start := time.Now()
+		defer func() { spent += time.Since(start) }()
+		return tbl.ingestNext(c, checks)
+	}
+	for !c.done {
+		if handle != nil {
+			if err := ctx.Err(); err != nil {
+				return Batch{}, err
+			}
+			if opts.TimeLimit > 0 && spent >= opts.TimeLimit {
+				return Batch{}, ErrTimeLimit
+			}
+		}
+		w, err := window()
 		if err != nil {
 			return Batch{}, err
 		}
@@ -693,4 +733,16 @@ func (e *Engine) IngestRole(ctx context.Context, id tenant.ID, table string, sha
 		}
 	}
 	return out, nil
+}
+
+// isLong reports whether c's body takes more than one window of the table.
+func (e *Engine) isLong(id tenant.ID, table string, shape RoleShape, c *cursor) (bool, error) {
+	tbl, err := e.RoleTable(id, table, shape)
+	if err != nil {
+		return false, err
+	}
+	defer tbl.Release()
+	c.fit(len(tbl.cols))
+	_, last := c.next()
+	return !last, nil
 }

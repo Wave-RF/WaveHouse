@@ -114,8 +114,8 @@ mq:
   #   password_file: ./nats-password
   #   partitions: 4
   #   shards: 8 # must match the generated manifests (default 32)
-# How long an api-role process may spend validating one ingest body, from
-# when it has a parse slot. The body is parsed in windows of up to 4096
+# How long an api-role process may spend validating one ingest body, not
+# counting its waits for a parse slot. The body is parsed in windows of up to 4096
 # records and 20480 values (records times the table's columns), and the
 # limit is checked between them: past it the request is a 422 and nothing
 # is published; a window already running finishes. A tenant may set its own

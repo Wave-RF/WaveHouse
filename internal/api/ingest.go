@@ -190,7 +190,8 @@ type recordReject struct {
 // A body the type layer declined as a whole — a shape chtypes does not
 // support — is a 422: no verdict on the data, and retrying it unchanged gets
 // the same answer. So is a body whose validation ran past its tenant's time
-// limit, which a retry takes as long over.
+// limit: the limit is elapsed time, so a retry passes only on a machine much
+// less busy.
 type requestAbort struct {
 	Status        int
 	Message       string
@@ -434,9 +435,9 @@ func (h *IngestHandler) typesReady(ctx context.Context, id tenant.ID, table stri
 // the same parse. The type layer reads the body a window at a time
 // (typelayer.Engine.IngestRole), every window under the request's one clock,
 // and answers as one call over the body would: a refusal in any window
-// refuses the body, numbered from its first record. A body that cannot get one
-// of the process's parse slots within a short wait is a 503, as other
-// backpressure is.
+// refuses the body, numbered from its first record. A body that cannot start
+// within a short wait, for want of a parse slot or of a long body's place, is
+// a 503, as other backpressure is.
 //
 // The role's view of the table answers column policy and the injected check
 // values inside the parser, so no Go code walks the record's keys. It is held
@@ -492,9 +493,9 @@ func (h *IngestHandler) judge(ctx context.Context, run *ingestRun, shape typelay
 		}
 		if errors.Is(err, typelayer.ErrBusy) {
 			if h.noticeDue("busy:" + id.String()) {
-				slog.WarnContext(ctx, "ingest refused: every parse slot stayed in use", "tenant", id, "table", run.table)
+				slog.WarnContext(ctx, "ingest refused: validation is busy", "tenant", id, "table", run.table, "error", err)
 			}
-			return &requestAbort{Status: http.StatusServiceUnavailable, Message: "ingest validation is busy", RetryAfter: retryAfterBusy}
+			return busyAbort(err)
 		}
 		if errors.Is(err, typelayer.ErrTimeLimit) {
 			// The tenant's table or data is why, so a WARN, not an ERROR.
@@ -547,8 +548,9 @@ func (h *IngestHandler) ingestAs(ctx context.Context, id tenant.ID, table string
 }
 
 // timeLimitAbort is the answer for a body still being read past limit: a 422
-// carrying no Retry-After, since the same body takes as long again. Like a
-// body declined whole, it counts no record.
+// carrying no Retry-After, since the limit is elapsed time: the same body may
+// pass on a less busy machine, but nothing says when. Like a body declined
+// whole, it counts no record.
 func timeLimitAbort(limit time.Duration) *requestAbort {
 	return &requestAbort{
 		Status:  http.StatusUnprocessableEntity,
@@ -557,9 +559,24 @@ func timeLimitAbort(limit time.Duration) *requestAbort {
 }
 
 // retryAfterBusy is the Retry-After for a body that waited for a parse slot
-// and found none: one window takes tens of milliseconds, so a slot frees up
-// soon.
-const retryAfterBusy = "1"
+// and found none: a slot is held for one window, tens of milliseconds, so one
+// frees up soon. retryAfterLongBusy is the one for a body of more than one
+// window that found as many others being read as may be: each keeps its place
+// to its end, measured at about 2.5 s for a 16 MiB body with eight at once.
+const (
+	retryAfterBusy     = "1"
+	retryAfterLongBusy = "5"
+)
+
+// busyAbort is the 503 for a body err (typelayer.ErrBusy) refused before any
+// of it was read.
+func busyAbort(err error) *requestAbort {
+	abort := &requestAbort{Status: http.StatusServiceUnavailable, Message: "ingest validation is busy", RetryAfter: retryAfterBusy}
+	if errors.Is(err, typelayer.ErrLongBusy) {
+		abort.RetryAfter = retryAfterLongBusy
+	}
+	return abort
+}
 
 // writeSingle answers a lone flat JSON object and preserves the GA response
 // contract: 200 {"ok":true}, or the matching non-200 on refusal / permission /

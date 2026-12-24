@@ -604,3 +604,179 @@ func TestIngestRole_TimeLimit(t *testing.T) {
 		})
 	}
 }
+
+// pairBody is n NDJSON records of pairTable.
+func pairBody(n int) []byte {
+	var b strings.Builder
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&b, `{"a":"%d","b":"x"}`+"\n", i)
+	}
+	return []byte(b.String())
+}
+
+// TestIngestRole_LongBodiesGiveSlotsBack: a one-window body is served while a
+// body many times longer than the slot wait is being read on the only slot,
+// and the long one is answered too.
+func TestIngestRole_LongBodiesGiveSlotsBack(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, pairTable())
+	eng.slots, eng.long = make(chan struct{}, 1), make(chan struct{}, 1)
+	ingest := func(body []byte) (int, error) {
+		b, err := eng.IngestRole(context.Background(), tenant.Default, "pair", RoleShape{}, FormatJSONEachRow,
+			IngestOptions{Window: Limits{Bytes: 1 << 30, Records: 2}}, body)
+		return len(b.Rows), err
+	}
+	const records = 10_000
+	long, one := pairBody(records), pairBody(1)
+	var took time.Duration
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		start := time.Now()
+		n, err := ingest(long)
+		took = time.Since(start)
+		assert.NoError(t, err)
+		assert.Equal(t, records, n)
+	}()
+	require.Eventually(t, func() bool { return len(eng.long) == 1 }, 5*time.Second, time.Millisecond)
+	for range 50 {
+		n, err := ingest(one)
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+	}
+	require.Len(t, eng.long, 1, "the long body is still being read")
+	<-done
+	assert.Greater(t, took, 3*slotWait, "too short a body to have kept the others out")
+	assert.Empty(t, eng.slots)
+	assert.Empty(t, eng.long)
+}
+
+// TestCursor_ExactlyFullWindowIsTheLast: a body of exactly a window's records
+// is one window, whatever closes it, and one more record makes it two.
+func TestCursor_ExactlyFullWindowIsTheLast(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		format Format
+		body   string
+		last   bool
+	}{
+		{"ndjson", FormatJSONEachRow, "{}\n{}", true},
+		{"ndjson, newline at the end", FormatJSONEachRow, "{}\n{}\r\n", true},
+		{"array", FormatJSONEachRow, "[{},{}\n]\n", true},
+		{"csv", FormatCSV, "1\n2\n", true},
+		{"tsv", FormatTSV, "1\n2", true},
+		{"ndjson, one more", FormatJSONEachRow, "{}\n{}\n{}", false},
+		{"array, one more", FormatJSONEachRow, "[{},{},{}]", false},
+		{"bytes the reader must judge", FormatJSONEachRow, "{}{}x", false},
+		{"csv, one more", FormatCSV, "1\n2\n\n", false},
+	}
+	for _, tt := range tests {
+		c, err := newCursor(tt.format, IngestOptions{Window: Limits{Bytes: 1 << 20, Records: 2}}, []byte(tt.body))
+		require.NoError(t, err)
+		_, last := c.next()
+		assert.Equal(t, tt.last, last, tt.name)
+	}
+}
+
+// TestIngestRole_LongBodiesAreCounted: with every long body's place taken,
+// another is refused after the wait, while a one-window body is served, and
+// neither keeps a slot. ErrLongBusy is an ErrBusy.
+func TestIngestRole_LongBodiesAreCounted(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, pairTable())
+	for range cap(eng.long) {
+		eng.long <- struct{}{}
+	}
+	t.Cleanup(func() { assert.Empty(t, eng.slots) })
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	tests := []struct {
+		name string
+		ctx  context.Context
+		body []byte
+		want error
+	}{
+		{"long", context.Background(), pairBody(5), ErrLongBusy},
+		{"long, the caller gone", canceled, pairBody(5), context.Canceled},
+		{"one window", context.Background(), pairBody(2), nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			start := time.Now()
+			b, err := eng.IngestRole(tt.ctx, tenant.Default, "pair", RoleShape{}, FormatJSONEachRow,
+				IngestOptions{Window: Limits{Bytes: 1 << 30, Records: 2}}, tt.body)
+			require.ErrorIs(t, err, tt.want)
+			if tt.want == nil {
+				assert.Len(t, b.Rows, 2)
+			}
+			if errors.Is(tt.want, ErrLongBusy) {
+				require.ErrorIs(t, err, ErrBusy)
+				assert.GreaterOrEqual(t, time.Since(start), slotWait)
+			}
+		})
+	}
+}
+
+// TestIngestRole_WaitsBetweenWindows: a body that has started waits for its
+// next slot as long as it takes. The wait is neither refused as busy nor
+// counted against the time limit, and only the caller's context ends it.
+func TestIngestRole_WaitsBetweenWindows(t *testing.T) {
+	t.Parallel()
+	const limit = 500 * time.Millisecond
+	for _, tt := range []struct {
+		name   string
+		cancel bool
+	}{
+		{"until a slot frees", false},
+		{"until the caller goes away", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			eng := testEngine(t, pairTable())
+			eng.slots = make(chan struct{}, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			// The first window waits for this slot. Queueing for the next turn
+			// behind it takes the slot between the body's first windows.
+			eng.slots <- struct{}{}
+			type answer struct {
+				rows int
+				err  error
+			}
+			done := make(chan answer, 1)
+			go func() {
+				b, err := eng.IngestRole(ctx, tenant.Default, "pair", RoleShape{}, FormatJSONEachRow,
+					IngestOptions{Window: Limits{Bytes: 1 << 30, Records: 2}, TimeLimit: limit}, pairBody(50))
+				done <- answer{len(b.Rows), err}
+			}()
+			require.Eventually(t, func() bool { return len(eng.long) == 1 }, 5*time.Second, 100*time.Microsecond)
+			time.Sleep(slotWait / 5) // let the body reach the queue first
+			turn := make(chan error, 1)
+			go func() { turn <- take(context.Background(), eng.slots, 0, nil) }()
+			time.Sleep(slotWait / 5)
+			<-eng.slots
+			require.NoError(t, <-turn)
+			require.Len(t, eng.long, 1, "the body is between two windows")
+
+			if tt.cancel {
+				cancel()
+				got := <-done
+				require.ErrorIs(t, got.err, context.Canceled)
+				assert.Zero(t, got.rows)
+				return
+			}
+			select {
+			case got := <-done:
+				t.Fatalf("answered without a slot: %+v", got)
+			case <-time.After(limit + slotWait):
+			}
+			<-eng.slots
+			got := <-done
+			require.NoError(t, got.err)
+			assert.Equal(t, 50, got.rows)
+		})
+	}
+}

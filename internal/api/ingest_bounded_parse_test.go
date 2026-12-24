@@ -185,6 +185,24 @@ func TestIngest_ParseTimeLimit(t *testing.T) {
 	}
 }
 
+// TestBusyAbort_RetryAfter: the hint is as long as what the body waited for
+// takes to free.
+func TestBusyAbort_RetryAfter(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		err  error
+		want string
+	}{
+		{typelayer.ErrBusy, "1"},
+		{typelayer.ErrLongBusy, "5"},
+	} {
+		abort := busyAbort(tt.err)
+		assert.Equal(t, http.StatusServiceUnavailable, abort.Status)
+		assert.Equal(t, "ingest validation is busy", abort.Message)
+		assert.Equal(t, tt.want, abort.RetryAfter)
+	}
+}
+
 func TestTimeLimitAbort_NamesTheLimit(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
