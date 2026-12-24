@@ -2,6 +2,7 @@ package typelayer
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -363,6 +364,9 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 		if v.Accepted && chk.uniform != "" {
 			v.Line, v.CheckReason, v.Message = nil, chk.uniform, chk.cause
 		}
+		if msg := t.beforeYearOne(v.Line); msg != "" {
+			v = RowVerdict{Declined: true, Message: msg}
+		}
 		out.Rows[i] = v
 	}
 	if ask := c.opts.Unsent; ask != nil {
@@ -371,6 +375,35 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 		}
 	}
 	return out
+}
+
+// yearZero matches a time the export writes in the year 0000. Sent text of the
+// same spelling matches too, in a column that also holds a DateTime64.
+var yearZero = regexp.MustCompile(`"0000-(0[1-9]|1[0-2])-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z"`)
+
+// beforeYearOne is why line, an accepted record's row, is declined when it
+// holds a DateTime64 before the year 1 in UTC, else "": the row's text cannot
+// pass such a time on unchanged. A column the role may not write is not named:
+// its DEFAULT stored the time.
+func (t *Table) beforeYearOne(line []byte) string {
+	if !yearZero.Match(line) {
+		return ""
+	}
+	var cells []json.RawMessage
+	if err := json.Unmarshal(line, &cells); err != nil {
+		return "the row is not one JSON array"
+	}
+	for _, c := range t.c.desc {
+		i := slices.Index(t.WireColumns, c.Name)
+		if i >= 0 && yearZero.Match(cells[i]) && slices.Contains(typeWords.FindAllString(c.Type, -1), "DateTime64") {
+			column := "a column"
+			if slices.Contains(t.writable(), c.Name) {
+				column = fmt.Sprintf("column %q", c.Name)
+			}
+			return column + " holds a time before the year 1 in UTC, which cannot be stored"
+		}
+	}
+	return ""
 }
 
 // callCode names a call error by its class, ClickHouse's code and chtypes'
@@ -584,14 +617,19 @@ func (t *Table) ownNested(msg string) string {
 	if m == nil {
 		return msg
 	}
-	cols := t.inputs
-	if cols == nil {
-		cols = t.WireColumns
-	}
+	cols := t.writable()
 	if slices.Contains(cols, m[1]) && slices.Contains(cols, m[2]) {
 		return msg
 	}
 	return definitionWithheld
+}
+
+// writable is the columns a record of t may write.
+func (t *Table) writable() []string {
+	if t.inputs != nil {
+		return t.inputs
+	}
+	return t.WireColumns
 }
 
 // checkHead is a CHECK violation: the sentence naming the constraint, its

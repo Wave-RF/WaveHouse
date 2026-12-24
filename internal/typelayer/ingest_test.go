@@ -651,3 +651,52 @@ func TestIngest_NestedColumnsCompileAsTheServerStoresThem(t *testing.T) {
 	require.Len(t, batch.Rows, 1)
 	require.True(t, batch.Rows[0].Accepted, batch.Rows[0].Message)
 }
+
+// TestIngest_TimeBeforeYearOneIsDeclined: a DateTime64 the INSERT would not
+// store as the same time is declined, that record alone, and the first one it
+// would, and the same text in any other type, are not.
+func TestIngest_TimeBeforeYearOneIsDeclined(t *testing.T) {
+	t.Parallel()
+	const before, first = `"0001-01-01T00:00:00+09:00"`, `"0001-01-01T00:00:00Z"`
+	eng := testEngine(t, &discovery.TableSchema{Name: "times", Columns: []discovery.Column{
+		{Name: "s", Type: "String", Position: 1},
+		{Name: "at", Type: "Nullable(DateTime64(3))", Position: 2},
+		{Name: "tokyo", Type: "DateTime64(0, 'Asia/Tokyo')", Position: 3},
+		{Name: "list", Type: "Array(DateTime64(3))", Position: 4},
+		{Name: "pair", Type: "Tuple(String, DateTime64(3))", Position: 5},
+		{Name: "keys", Type: "Map(DateTime64(3), UInt8)", Position: 6},
+		{Name: "any", Type: "Dynamic", Position: 7},
+		{Name: "doc", Type: "JSON(at DateTime64(3))", Position: 8},
+		{Name: "seen", Type: "DateTime64(3)", Position: 9, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "parseDateTime64BestEffortOrZero(s)"},
+	}})
+	tbl, err := eng.Table(tenant.Default, "times")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	for _, tc := range []struct{ record, column string }{
+		{`{"at":` + first + `,"list":[` + first + `],"keys":{` + first + `:1}}`, ""},
+		{`{"s":"0000-12-31T15:00:00Z","any":"0000-12-31T15:00:00Z"}`, ""},
+		{`{"doc":{"at":` + first + `,"old":"0000-00-00T00:00:00"},"pair":["0000-00-00T00:00:00Z",` + first + `]}`, ""},
+		{`{"doc":{"at":` + before + `}}`, "doc"},
+		{`{"at":` + before + `}`, "at"},
+		{`{"at":-62135630000}`, "at"},
+		{`{"tokyo":"0001-01-01 00:00:00"}`, "tokyo"},
+		{`{"list":[` + first + `,` + before + `]}`, "list"},
+		{`{"pair":["a",` + before + `]}`, "pair"},
+		{`{"keys":{` + before + `:1}}`, "keys"},
+	} {
+		b, err := tbl.Ingest(FormatJSONEachRow, []byte(tc.record+"\n"+`{"s":"other"}`))
+		require.NoError(t, err)
+		require.Len(t, b.Rows, 2, "%+v", b)
+		assert.True(t, b.Rows[1].Accepted, tc.record)
+		if tc.column == "" {
+			assert.True(t, b.Rows[0].Accepted, "%s: %+v", tc.record, b.Rows[0])
+			continue
+		}
+		assert.Equal(t, RowVerdict{Declined: true, Message: `column "` + tc.column + `" holds a time before the year 1 in UTC, which cannot be stored`}, b.Rows[0], tc.record)
+	}
+
+	b, err := eng.IngestRole(t.Context(), tenant.Default, "times", RoleShape{Columns: []string{"s"}}, FormatJSONEachRow, IngestOptions{}, []byte(`{"s":`+before+`}`))
+	require.NoError(t, err)
+	require.Len(t, b.Rows, 1, "%+v", b)
+	assert.Equal(t, RowVerdict{Declined: true, Message: "a column holds a time before the year 1 in UTC, which cannot be stored"}, b.Rows[0], "a column the role may not write is not named")
+}
