@@ -265,6 +265,15 @@ func sqlString(s string) string {
 //     parameter is capped at 128 KiB, and a subquery's set uses the primary
 //     key, where `c IN arrayMap(…)` read every granule on 26.8.15.10 and was
 //     refused on 24.8.14.39.
+//   - a policy claim's list (chsql.ListParam) is an external table too, read
+//     so that it admits what one parameter per value did: StrictInt over each
+//     element for an integer column, else the table folded back to a constant
+//     array, which ClickHouse converts as it does a literal list. A CAST per
+//     element was wider: it read "2026-06-21 04:00:00" as a Date, and
+//     "20260621" as a DateTime. arrayConcat is there to fold: without it the
+//     subquery is a set of one array. Past 1 MiB of values ClickHouse does not
+//     fold it and refuses the query, or for a String column reads every
+//     granule (all measured on 26.3.60.2, 26.8.34.13 and 26.10.2.103).
 //
 // The rewrite is a left-to-right scan for `?`, which is exact for this SQL and
 // only for this SQL: Build never renders a value or a string literal, and
@@ -316,9 +325,20 @@ func (out *Bound) bind(name string, v any) (string, error) {
 		table := "_" + name
 		out.Tables = append(out.Tables, Table{Name: table, Data: data, Rows: len(val.Values)})
 		return "(SELECT " + val.Conv.element("v") + " FROM " + table + ")", nil
+	case chsql.ListParam:
+		var data []byte
+		for _, s := range val.Values {
+			data = appendRowBinaryString(data, s)
+		}
+		table := "_" + name
+		out.Tables = append(out.Tables, Table{Name: table, Data: data, Rows: len(val.Values)})
+		if it, ok := chsql.IntegerType(val.Type); ok {
+			return "(SELECT " + chsql.StrictInt("v", it) + " FROM " + table + ")", nil
+		}
+		return "arrayConcat((SELECT groupArray(v) FROM " + table + "))", nil
 	case chsql.IntParam:
 		out.Params = append(out.Params, Param{Name: name, Value: chsql.EscapeStringParam(val.Value)})
-		return chsql.StrictInt(name, val.Type), nil
+		return chsql.StrictInt("{"+name+":String}", val.Type), nil
 	case convertedParam:
 		raw, err := chScalarText(val.Value)
 		if err != nil {
@@ -378,8 +398,11 @@ func rowBinaryStrings(vals []any) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		b = binary.AppendUvarint(b, uint64(len(text)))
-		b = append(b, text...)
+		b = appendRowBinaryString(b, text)
 	}
 	return b, nil
+}
+
+func appendRowBinaryString(b []byte, s string) []byte {
+	return append(binary.AppendUvarint(b, uint64(len(s))), s...)
 }

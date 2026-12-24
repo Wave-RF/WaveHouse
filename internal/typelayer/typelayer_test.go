@@ -201,9 +201,8 @@ func TestRender_QuotesIdentifiersAndBindsEveryValue(t *testing.T) {
 	// which always quotes. Every value is a bound {pN:String} parameter, never
 	// text; on an integer column (id is UInt8 here) each one is compared
 	// through the strict cast, element by element.
-	assert.Equal(t, "`name` = {p0:String} AND `id` IN ("+
-		chsql.StrictInt("p1", "UInt8")+", "+chsql.StrictInt("p2", "UInt8")+")", expr)
-	assert.Equal(t, map[string]string{"p0": "acme", "p1": "1", "p2": "7"}, params)
+	assert.Equal(t, "`name` = {p0:String} AND `id` IN arrayMap(x -> "+chsql.StrictInt("x", "UInt8")+", {p1:Array(String)})", expr)
+	assert.Equal(t, map[string]string{"p0": "acme", "p1": "['1','7']"}, params)
 
 	hostile := Predicate{Column: "name", Op: "=", Values: []string{"' OR 1=1 --"}}
 	expr, params = renderExpr(t, tbl, hostile)
@@ -224,11 +223,11 @@ func TestRender_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 
 	for _, op := range []string{"=", "!=", ">", "<"} {
 		expr, params := renderExpr(t, tbl, Predicate{Column: "score", Op: op, Values: []string{"-4"}})
-		assert.Equal(t, "`score` "+op+" "+chsql.StrictInt("p0", "Int32"), expr, "Nullable(Int32) %s", op)
+		assert.Equal(t, "`score` "+op+" "+chsql.StrictInt("{p0:String}", "Int32"), expr, "Nullable(Int32) %s", op)
 		assert.Equal(t, map[string]string{"p0": "-4"}, params)
 
 		expr, _ = renderExpr(t, tbl, Predicate{Column: "id", Op: op, Values: []string{"7"}})
-		assert.Equal(t, "`id` "+op+" "+chsql.StrictInt("p0", "UInt8"), expr, "UInt8 %s", op)
+		assert.Equal(t, "`id` "+op+" "+chsql.StrictInt("{p0:String}", "UInt8"), expr, "UInt8 %s", op)
 
 		for _, col := range []string{"name", "ts", "created"} {
 			expr, _ = renderExpr(t, tbl, Predicate{Column: col, Op: op, Values: []string{"x"}})
@@ -236,14 +235,13 @@ func TestRender_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 		}
 	}
 	expr, params := renderExpr(t, tbl, Predicate{Column: "score", Op: "in", Values: []string{"1", "2", "3"}})
-	assert.Equal(t, "`score` IN ("+chsql.StrictInt("p0", "Int32")+", "+chsql.StrictInt("p1", "Int32")+", "+
-		chsql.StrictInt("p2", "Int32")+")", expr)
-	assert.Equal(t, map[string]string{"p0": "1", "p1": "2", "p2": "3"}, params)
+	assert.Equal(t, "`score` IN arrayMap(x -> "+chsql.StrictInt("x", "Int32")+", {p0:Array(String)})", expr)
+	assert.Equal(t, map[string]string{"p0": "['1','2','3']"}, params)
 
 	// The MATERIALIZED UInt16 column is declared too, so a filter over it is
 	// rendered the same way.
 	expr, _ = renderExpr(t, tbl, Predicate{Column: "id_plus", Op: "=", Values: []string{"8"}})
-	assert.Equal(t, "`id_plus` = "+chsql.StrictInt("p0", "UInt16"), expr)
+	assert.Equal(t, "`id_plus` = "+chsql.StrictInt("{p0:String}", "UInt16"), expr)
 }
 
 // TestRender_QuotesEveryIdentifier: a column whose name is a reserved word is

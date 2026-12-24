@@ -78,6 +78,7 @@ type filterDB struct {
 	t      *testing.T
 	target chconn.Target
 	ch     *chReader
+	perms  *policy.ResolvedPermissions // the role bound queries as, nil for none
 }
 
 func (db *filterDB) exec(sql string) {
@@ -103,7 +104,7 @@ func (db *filterDB) schema(table string) *discovery.TableSchema {
 // bound builds q the way the structured query handler does.
 func (db *filterDB) bound(table string, q query.StructuredQuery) *query.Bound {
 	db.t.Helper()
-	res, err := query.Build(table, &q, db.schema(table), nil, 0, query.DefaultMaxRows)
+	res, err := query.Build(table, &q, db.schema(table), db.perms, 0, query.DefaultMaxRows)
 	require.NoError(db.t, err)
 	b, err := res.Bind()
 	require.NoError(db.t, err)
@@ -157,6 +158,16 @@ func (db *filterDB) granules(table string, filters []query.Filter, tr *query.Tim
 	}
 	db.t.Fatalf("no primary key granules in EXPLAIN of %s", b.SQL)
 	return 0, 0
+}
+
+// as is db for a role whose row filter on table's col is f.
+func (db *filterDB) as(table, col string, f policy.Filter, claims map[string]any) *filterDB {
+	p := &policy.Policy{Tables: map[string]policy.TablePolicy{
+		table: {"r": {Select: &policy.SelectPermissions{Filter: map[string]policy.Filter{col: f}}}},
+	}}
+	scoped := *db
+	scoped.perms = policy.Evaluate(p, "r", table, "select", claims)
+	return &scoped
 }
 
 func filterOn(col, op string, v any) []query.Filter {
@@ -470,29 +481,45 @@ func TestIntegration_NumberFiltersAgainstClickHouse(t *testing.T) {
 	// A caller's number narrows a row filter and never widens it, and a claim
 	// the column cannot hold still matches nothing.
 	for claim, want := range map[string][]int{"5": {5}, "18446744073709551621": {}, "5.0": {}, "-1": {}} {
-		perms := policy.Evaluate(&policy.Policy{Tables: map[string]policy.TablePolicy{
-			"nk": {"r": {Select: &policy.SelectPermissions{Filter: map[string]policy.Filter{"u": {Eq: new(claim)}}}}},
-		}}, "r", "nk", "select", nil)
+		scoped := db.as("nk", "u", policy.Filter{Eq: new(claim)}, nil)
 		for op, all := range map[string]bool{"neq": true, "lt": true, "lte": true, "gt": false, "gte": false, "eq": false} {
-			res, err := query.Build("nk", &query.StructuredQuery{Columns: query.Columns{"id"}, Filters: filterOn("u", op, n("1e30"))}, db.schema("nk"), perms, 0, query.DefaultMaxRows)
+			got, err := scoped.ids("nk", filterOn("u", op, n("1e30")), nil)
 			require.NoError(t, err)
-			b, err := res.Bind()
-			require.NoError(t, err)
-			data, err := db.run(b, b.SQL)
-			require.NoError(t, err)
-			var rows []struct {
-				ID int `json:"id"`
-			}
-			require.NoError(t, json.Unmarshal(data, &rows))
-			got := []int{}
-			for _, r := range rows {
-				got = append(got, r.ID)
-			}
 			admitted := want
 			if !all {
 				admitted = []int{}
 			}
 			assert.Equal(t, admitted, got, "claim %s, u %s 1e30", claim, op)
+		}
+	}
+}
+
+// TestIntegration_ClaimListsUseThePrimaryKey: a policy's _in over a claim's
+// list reads only the granules that hold its values, at sizes ClickHouse
+// takes no parameter per value for.
+func TestIntegration_ClaimListsUseThePrimaryKey(t *testing.T) {
+	t.Parallel()
+	db := &filterDB{t: t, target: startFilterClickHouse(t), ch: newCHReader(readerHTTPClient)}
+	for typ, value := range map[string]string{
+		"UInt64": "toString(number)", "LowCardinality(UInt64)": "toString(number)", "Nullable(Int128)": "toString(number)", "String": "leftPad(toString(number), 9, '0')",
+		"UUID": "concat('00000000-0000-0000-0000-', leftPad(toString(number), 12, '0'))", "DateTime": "toString(toDateTime(1700000000 + number, 'UTC'))", "Decimal(18, 2)": "toString(number)",
+	} {
+		table := "pk_" + strings.ToLower(regexp.MustCompile(`\W+`).ReplaceAllString(typ, "_"))
+		db.exec("CREATE TABLE " + table + " (id UInt32, c " + typ + ") ENGINE = MergeTree ORDER BY c SETTINGS index_granularity = 1000, allow_nullable_key = 1, allow_suspicious_low_cardinality_types = 1")
+		db.exec("INSERT INTO " + table + " SELECT number, " + value + " FROM numbers(200000)")
+		data, err := db.ch.do(t.Context(), db.target, 1, chRequest{sql: "SELECT groupArray(" + value + ") AS vs FROM numbers(10000)", settings: chReadSettings(chQueryLimits{})})
+		require.NoError(t, err)
+		var rows []struct {
+			Vs []any `json:"vs"`
+		}
+		require.NoError(t, json.Unmarshal(data, &rows))
+		for _, n := range []int{1, 900, 1_100, 3_000, 10_000} {
+			scoped := db.as(table, "c", policy.Filter{In: new("{{ jwt.ids }}")}, map[string]any{"ids": rows[0].Vs[:n]})
+			got, err := scoped.ids(table, nil, nil)
+			require.NoError(t, err)
+			assert.Equal(t, idSpan(0, n-1), got, "%s, %d values", typ, n)
+			sel, total := scoped.granules(table, nil, nil)
+			assert.LessOrEqual(t, sel, n/1000+1, "%s, %d values: %d/%d granules", typ, n, sel, total)
 		}
 	}
 }

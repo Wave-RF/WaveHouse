@@ -160,9 +160,9 @@ func unwrap(t, prefix string) (string, bool) {
 }
 
 // StrictInt renders the round-trip strict cast an integer column compares a
-// claim bound as {param:String} against:
+// claim against, the claim being arg, a String expression such as {p0:String}:
 //
-//	if(toString(accurateCastOrNull({p:String}, 'T')) = {p:String}, accurateCastOrNull({p:String}, 'T'), NULL)
+//	if(toString(accurateCastOrNull(arg, 'T')) = arg, accurateCastOrNull(arg, 'T'), NULL)
 //
 // A bare {p:String} wraps a value at or past 2^64 on every integer column (and
 // a 128/256-bit column at its own width), and accurateCastOrNull alone still
@@ -171,9 +171,9 @@ func unwrap(t, prefix string) (string, bool) {
 // admits, while an in-range canonical value compares exactly as before and
 // keeps the primary key in use. Measured identical on ClickHouse 26.6.3.62 and
 // the 26.6/25.8 chtypes artifacts.
-func StrictInt(param string, t IntType) string {
-	cast := "accurateCastOrNull({" + param + ":String}, '" + string(t) + "')"
-	return "if(toString(" + cast + ") = {" + param + ":String}, " + cast + ", NULL)"
+func StrictInt(arg string, t IntType) string {
+	cast := "accurateCastOrNull(" + arg + ", '" + string(t) + "')"
+	return "if(toString(" + cast + ") = " + arg + ", " + cast + ", NULL)"
 }
 
 // IntParam is a positional value the query builder binds through StrictInt
@@ -182,4 +182,55 @@ func StrictInt(param string, t IntType) string {
 type IntParam struct {
 	Value string
 	Type  IntType
+}
+
+// ListParam is a claim's list the query builder binds as one external table
+// instead of a parameter per value, of which ClickHouse takes about 990.
+type ListParam struct {
+	Values []string
+	Type   string // the column's type, one ListType accepts
+}
+
+// listTypes are the types ListType accepts, without their arguments.
+var listTypes = map[string]bool{
+	"String": true, "FixedString": true, "UUID": true, "Enum8": true, "Enum16": true,
+	"Decimal": true, "Float32": true, "Float64": true, "BFloat16": true, "Bool": true,
+	"Date": true, "Date32": true, "DateTime": true, "DateTime64": true, "Time": true, "Time64": true,
+	"IPv4": true, "IPv6": true,
+}
+
+// ListType reports whether a column of colType answers `c IN <Array(String)>`
+// with the rows, or the error, of `c IN ({p0:String}, …)` over the same values,
+// an integer column's values passing through StrictInt either way. Every type
+// named here was measured to, on ClickHouse and the chtypes artifacts of 26.3,
+// 26.8 and 26.10. An Array column was not: it matched `['1']` against [1],
+// which the other form refuses. So any type not named keeps the parameter per
+// value.
+func ListType(colType string) bool {
+	if _, ok := IntegerType(colType); ok {
+		return true
+	}
+	name, _, _ := strings.Cut(BaseType(colType), "(")
+	return listTypes[name]
+}
+
+// quoteElement escapes one string inside an array's text.
+var quoteElement = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+// ArrayParam is values as the text of an Array(String) filter parameter. The
+// chtypes artifact reads it once, as an array, so it takes no
+// EscapeStringParam over the quoting.
+func ArrayParam(values []string) string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, v := range values {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('\'')
+		_, _ = quoteElement.WriteString(&b, v)
+		b.WriteByte('\'')
+	}
+	b.WriteByte(']')
+	return b.String()
 }

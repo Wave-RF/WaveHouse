@@ -1770,12 +1770,14 @@ func TestPredicates_FailsClosedWhereNoRowMayBeAdmitted(t *testing.T) {
 // (nil) every claim is a plain string.
 func TestWhereSQL_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 	t.Parallel()
-	types := map[string]string{"tenant": "Nullable(UInt64)", "org": "String", "n": "Int128"}
+	types := map[string]string{"tenant": "Nullable(UInt64)", "org": "String", "n": "Int128", "s": "LowCardinality(String)", "tags": "Array(UInt8)"}
 	p := &Policy{Tables: map[string]TablePolicy{
 		"t": {"r": {Select: &SelectPermissions{Filter: map[string]Filter{
 			"tenant": {Eq: new("{{ jwt.tenant }}")},
 			"org":    {Neq: new("x")},
 			"n":      {In: new("{{ jwt.ns }}")},
+			"s":      {In: new("{{ jwt.ns }}")},
+			"tags":   {In: new("{{ jwt.ns }}")},
 		}}}},
 	}}
 	claims := map[string]any{"tenant": "18446744073709551621", "ns": []any{"1", "-2"}}
@@ -1793,8 +1795,10 @@ func TestWhereSQL_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 	require.Equal(t, len(params), i, "every ? has exactly one param")
 	assert.Equal(t, []any{chsql.IntParam{Value: "18446744073709551621", Type: "UInt64"}}, byClause["`tenant` = ?"])
 	assert.Equal(t, []any{"x"}, byClause["`org` != ?"])
-	assert.Equal(t, []any{chsql.IntParam{Value: "1", Type: "Int128"}, chsql.IntParam{Value: "-2", Type: "Int128"}},
-		byClause["`n` IN (?,?)"])
+	// An _in list binds whole, but on a type chsql.ListType leaves out.
+	assert.Equal(t, []any{chsql.ListParam{Values: []string{"1", "-2"}, Type: "Int128"}}, byClause["`n` IN ?"])
+	assert.Equal(t, []any{chsql.ListParam{Values: []string{"1", "-2"}, Type: "LowCardinality(String)"}}, byClause["`s` IN ?"])
+	assert.Equal(t, []any{"1", "-2"}, byClause["`tags` IN (?,?)"])
 
 	_, untyped := perms.Select.WhereSQL(nil)
 	for _, v := range untyped {

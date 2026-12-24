@@ -404,8 +404,9 @@ func resolvePredicates(filters map[string]Filter, claims map[string]any) []Predi
 // splice into the builder's WHERE. colType returns a column's ClickHouse type
 // ("" when unknown, or colType nil): a claim compared against an integer
 // column binds as a chsql.IntParam — the strict cast, so a claim that does not
-// fit the column matches nothing instead of wrapping — and every other value
-// binds as a plain string.
+// fit the column matches nothing instead of wrapping — a whole _in list as one
+// chsql.ListParam where chsql.ListType allows it, and every other value as a
+// plain string.
 //
 // A nil receiver panics, deliberately: see ResolvedPermissions.
 func (s *ResolvedSelect) WhereSQL(colType func(column string) string) (string, []any) {
@@ -424,27 +425,31 @@ func predicatesToSQL(preds []Predicate, colType func(string) string) ([]string, 
 		// spaces, keywords) is emitted safely.
 		qcol := chsql.QuoteIdent(p.Column)
 		bind := func(v string) any { return v }
+		typ := ""
 		if colType != nil {
-			if it, ok := chsql.IntegerType(colType(p.Column)); ok {
+			typ = colType(p.Column)
+			if it, ok := chsql.IntegerType(typ); ok {
 				bind = func(v string) any { return chsql.IntParam{Value: v, Type: it} }
 			}
 		}
 		switch p.Op {
 		case "in":
-			if len(p.Values) == 0 {
+			switch {
+			case len(p.Values) == 0:
 				// An empty/unresolvable set fails closed: a row filter scoped to no
 				// values matches no rows, never widening to all of them (the #224
 				// fail-open). `IN ()` is not valid SQL, so emit a constant false.
 				clauses = append(clauses, "1 = 0")
-			} else {
-				// One scalar parameter per element, not one Array(String): the
-				// strict cast applies per element, and `c IN (E(p0), E(p1))` keeps
-				// the primary key where `c IN arrayMap(…)` reads every granule
-				// (measured on 26.6.3.62).
+			case chsql.ListType(typ):
+				clauses = append(clauses, qcol+" IN ?")
+				params = append(params, chsql.ListParam{Values: p.Values, Type: typ})
+			default:
+				// A type ListType leaves out, or an unknown one: ClickHouse converts
+				// each element on its own.
 				placeholders := strings.TrimSuffix(strings.Repeat("?,", len(p.Values)), ",")
 				clauses = append(clauses, fmt.Sprintf("%s IN (%s)", qcol, placeholders))
 				for _, v := range p.Values {
-					params = append(params, bind(v))
+					params = append(params, v)
 				}
 			}
 		default:

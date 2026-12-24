@@ -147,7 +147,7 @@ func TestIntegerType(t *testing.T) {
 
 func TestStrictInt(t *testing.T) {
 	t.Parallel()
-	got := StrictInt("p3", "UInt64")
+	got := StrictInt("{p3:String}", "UInt64")
 	want := "if(toString(accurateCastOrNull({p3:String}, 'UInt64')) = {p3:String}, accurateCastOrNull({p3:String}, 'UInt64'), NULL)"
 	if got != want {
 		t.Errorf("StrictInt = %q\nwant        %q", got, want)
@@ -168,6 +168,34 @@ func TestBaseType(t *testing.T) {
 	} {
 		if got := BaseType(c.in); got != c.want {
 			t.Errorf("BaseType(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestListType(t *testing.T) {
+	t.Parallel()
+	for typ, want := range map[string]bool{
+		"UInt64": true, "Nullable(Int256)": true, "LowCardinality(Nullable(String))": true, "FixedString(3)": true, "Decimal(9, 2)": true,
+		"Enum8('a(' = 1)": true, "DateTime64(3, 'UTC')": true, "SimpleAggregateFunction(max, UUID)": true,
+		"": false, "Array(UInt8)": false, "Map(String, UInt8)": false, "Tuple(UInt8)": false, "Variant(String, UInt8)": false, "Dynamic": false, "JSON": false,
+		"AggregateFunction(sum, UInt64)": false, "SimpleAggregateFunction(groupArrayArray, Array(String))": false,
+	} {
+		if got := ListType(typ); got != want {
+			t.Errorf("ListType(%q) = %v, want %v", typ, got, want)
+		}
+	}
+}
+
+func TestArrayParam(t *testing.T) {
+	t.Parallel()
+	for want, values := range map[string][]string{
+		"[]":                  nil,
+		"['1','']":            {"1", ""},
+		`['O\'Brien','a\\b']`: {"O'Brien", `a\b`},
+		"['a\tb\n']":          {"a\tb\n"},
+	} {
+		if got := ArrayParam(values); got != want {
+			t.Errorf("ArrayParam(%q) = %s, want %s", values, got, want)
 		}
 	}
 }

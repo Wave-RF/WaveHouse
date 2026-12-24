@@ -183,7 +183,7 @@ func TestBuild_NumberFilterCannotWidenThePolicy(t *testing.T) {
 			res, err := Build("clicks", &StructuredQuery{Columns: []string{"page"}, Filters: []Filter{{Column: "count", Op: op, Value: json.Number("1e30")}}}, testSchema(), perms, 0, DefaultMaxRows)
 			require.NoError(t, err)
 			sql, params := bindTexts(t, res)
-			assert.Equal(t, "SELECT `page` FROM `clicks` WHERE (`count` = "+chsql.StrictInt("p0", "UInt64")+") AND `count` "+want+" {p1:String} LIMIT 10000", sql)
+			assert.Equal(t, "SELECT `page` FROM `clicks` WHERE (`count` = "+chsql.StrictInt("{p0:String}", "UInt64")+") AND `count` "+want+" {p1:String} LIMIT 10000", sql)
 			assert.Equal(t, []string{claim, maxUint64}, params)
 		}
 	}
@@ -208,5 +208,27 @@ func TestUnixSeconds(t *testing.T) {
 		b, err := (&BuildResult{SQL: "SELECT ?", Params: []any{conversionFor("DateTime").scalar(in)}}).Bind()
 		require.NoError(t, err)
 		assert.Equal(t, []string{want}, paramValues(b), "%v", in)
+	}
+}
+
+// TestBuild_ClaimListBindsAsOneTable: a policy's _in list is one external
+// table, whatever its length, that admits what a parameter per value did.
+func TestBuild_ClaimListBindsAsOneTable(t *testing.T) {
+	t.Parallel()
+	for col, want := range map[string]string{
+		"count": "(SELECT " + chsql.StrictInt("v", "UInt64") + " FROM _p0)",
+		"page":  "arrayConcat((SELECT groupArray(v) FROM _p0))",
+	} {
+		p := &policy.Policy{Tables: map[string]policy.TablePolicy{
+			"clicks": {"viewer": {Select: &policy.SelectPermissions{Filter: map[string]policy.Filter{col: {In: new("{{ jwt.ids }}")}}}}},
+		}}
+		perms := policy.Evaluate(p, "viewer", "clicks", "select", map[string]any{"ids": []any{"1", "", "1 OR 1=1"}})
+		res, err := Build("clicks", &StructuredQuery{Columns: Columns{"page"}}, testSchema(), perms, 0, DefaultMaxRows)
+		require.NoError(t, err)
+		b, err := res.Bind()
+		require.NoError(t, err)
+		assert.Equal(t, "SELECT `page` FROM `clicks` WHERE (`"+col+"` IN "+want+") LIMIT 10000", b.SQL)
+		assert.Empty(t, b.Params)
+		assert.Equal(t, []Table{{Name: "_p0", Data: []byte("\x011\x00\x081 OR 1=1"), Rows: 3}}, b.Tables)
 	}
 }
