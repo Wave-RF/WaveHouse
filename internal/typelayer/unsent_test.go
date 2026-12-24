@@ -502,21 +502,85 @@ func TestIngest_UnsentColumnBesideADefault(t *testing.T) {
 	}
 }
 
+// TestIngest_UnsentColumnBesideAnEphemeral: an EPHEMERAL column that only the
+// id's DEFAULT reads takes no part once the id has another default, and one
+// that reads a computed column adds no field to a positional line.
+func TestIngest_UnsentColumnBesideAnEphemeral(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(
+		t,
+		&discovery.TableSchema{Name: "hashed", Columns: []discovery.Column{
+			{Name: "a", Type: "String", Position: 1},
+			{Name: "raw", Type: "String", Position: 2, HasDefault: true, DefaultKind: "EPHEMERAL", DefaultExpression: "concat(a, '!')"},
+			{Name: "id", Type: "String", Position: 3, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "hex(MD5(raw))"},
+		}},
+		&discovery.TableSchema{Name: "computed", Columns: []discovery.Column{
+			{Name: "raw", Type: "String", Position: 1, HasDefault: true, DefaultKind: "EPHEMERAL", DefaultExpression: "toString(m)"},
+			{Name: "id", Type: "UInt64", Position: 2},
+			{Name: "s", Type: "String", Position: 3},
+			{Name: "m", Type: "UInt8", Position: 4, HasDefault: true, DefaultKind: "MATERIALIZED", DefaultExpression: "1"},
+		}},
+	)
+	for _, tt := range []struct {
+		table, typ string
+		format     Format
+		body       string
+		want       []bool
+	}{
+		{"hashed", "String", FormatJSONEachRow, `{"a":"x"}` + "\n" + `{"a":"y","raw":"z","id":""}`, []bool{true, false}},
+		{"hashed", "String", FormatCSVWithNames, "a\nx\n", []bool{true}},
+		// A line may end in one comma more than it has fields.
+		{"computed", "UInt64", FormatCSV, ",0,\n0,,\n", []bool{true, false}},
+	} {
+		b, err := eng.IngestRole(t.Context(), tenant.Default, tt.table, RoleShape{}, tt.format, IngestOptions{Unsent: askUnsent("id", tt.typ)}, []byte(tt.body))
+		require.NoError(t, err)
+		require.Nil(t, b.Refused, tt.body)
+		require.Empty(t, b.Declined, tt.body)
+		assert.Equal(t, tt.want, unsentRows(b), tt.body)
+	}
+}
+
 // TestWithoutReaders: an expression goes with what it reads, step by step, and
-// a name inside a longer one isn't that name.
+// a computed column goes whole. A name in a string, or an element's, is no read.
 func TestWithoutReaders(t *testing.T) {
 	t.Parallel()
 	cols := []colDecl{
 		{Name: "id", Type: "String", DefaultKind: "DEFAULT", DefaultExpression: "toString(generateUUIDv4())"},
 		{Name: "u", Type: "UUID", DefaultKind: "DEFAULT", DefaultExpression: "toUUID(id)"},
 		{Name: "v", Type: "String", DefaultKind: "EPHEMERAL", DefaultExpression: "toString(`u`)"},
-		{Name: "width", Type: "UInt8", DefaultKind: "DEFAULT", DefaultExpression: "id2 + 1"},
-		{Name: "id2", Type: "UInt8"},
-		{Name: "day", Type: "Date", DefaultKind: "ALIAS", DefaultExpression: "today()"},
-		{Name: "m", Type: "UInt8", DefaultKind: "MATERIALIZED", DefaultExpression: "width"},
-		{Name: "month", Type: "UInt8", DefaultKind: "DEFAULT", DefaultExpression: "toMonth(day)"},
+		{Name: "w", Type: "String", DefaultKind: "ALIAS", DefaultExpression: "upper(v)"},
+		{Name: "n.id", Type: "Array(String)"},
+		{Name: "n.b", Type: "Array(String)", DefaultKind: "DEFAULT", DefaultExpression: "arrayMap(x -> concat('id', x), n.id)"},
+		{Name: "raw", Type: "String", DefaultKind: "EPHEMERAL"},
+		{Name: "one", Type: "UInt8", DefaultKind: "MATERIALIZED", DefaultExpression: "1"},
+		{Name: "two", Type: "UInt8", DefaultKind: "EPHEMERAL", DefaultExpression: "one + 1"},
 	}
-	plain := func(i int) colDecl { return colDecl{Name: cols[i].Name, Type: cols[i].Type} }
-	assert.Equal(t, []colDecl{cols[0], cols[1], cols[2], cols[3], cols[4], plain(7)}, withoutReaders(cols, ""))
-	assert.Equal(t, []colDecl{cols[0], plain(1), plain(2), cols[3], cols[4], plain(7)}, withoutReaders(cols, "id"))
+	ts := &discovery.TableSchema{Name: "t"}
+	for i, c := range cols {
+		ts.Columns = append(ts.Columns, discovery.Column{
+			Name: c.Name, Type: c.Type, Position: uint64(i + 1), HasDefault: c.DefaultKind != "", DefaultKind: c.DefaultKind, DefaultExpression: c.DefaultExpression,
+		})
+	}
+	tbl, err := testEngine(t, ts).Table(tenant.Default, "t")
+	require.NoError(t, err)
+	defer tbl.Release()
+
+	as := func(i int, kind string) colDecl {
+		c := cols[i]
+		c.DefaultKind = kind
+		if kind == "" {
+			c.DefaultExpression = ""
+		}
+		return c
+	}
+	assert.Equal(
+		t,
+		[]colDecl{cols[0], as(1, ""), as(2, ""), cols[4], cols[5], as(6, ""), cols[7], as(8, "DEFAULT")},
+		withoutReaders(cols, "id", tbl.c.alone.reads),
+	)
+	assert.Equal(
+		t,
+		[]colDecl{as(0, ""), as(1, ""), as(2, ""), cols[4], as(5, ""), as(6, ""), as(8, "")},
+		typesOnly(cols),
+	)
 }

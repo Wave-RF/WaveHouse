@@ -561,6 +561,9 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 		if p.cause == "" {
 			p.c.alone.cols = decl
 			p.c.alone.compile = func(cols []colDecl) (*compiled, string) { return compileColumns(lib, srv, cols) }
+			p.c.alone.reads = func(cols []colDecl, name string) bool {
+				return readBy(lib, srv, cols, name, "DEFAULT", "MATERIALIZED", "ALIAS")
+			}
 			p.wire = wireColumns(p.c.desc)
 			p.inputs = inputColumns(lib, srv, decl, p.wire)
 			if p.cols, p.cause = declaredColumns(lib, p.c.desc, tz); p.cause != "" {

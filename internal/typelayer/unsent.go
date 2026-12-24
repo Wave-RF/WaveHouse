@@ -2,7 +2,6 @@ package typelayer
 
 import (
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -106,19 +105,20 @@ func (t *Table) readAgain(c *cursor, ask *UnsentColumn, n int, win []byte, recor
 	if c.whole {
 		limits = append(limits, chtypes.WithMemoryLimit(wholeMemory))
 	}
-	// The table's columns are asked first, since a CHECK can refuse the value:
-	// with every DEFAULT, which another column left out may need, then without
-	// the ones that read this column, since they can refuse it too. The table
-	// itself is asked where neither has an answer.
-	own := append(t.insertOptions(c.format), limits...)
+	// The column's cell doesn't depend on the others, so any table with the same
+	// columns to read has the answer, if it accepts the window. The table itself
+	// may not, since a CHECK can refuse the value, so it is asked last. The first
+	// table keeps each DEFAULT that doesn't read this column: one left out may
+	// have no other value that fits.
+	listed := slices.Concat(limits, []chtypes.RowsOption{chtypes.WithColumns(t.listedColumns(c.format))})
 	var err error
 	for _, from := range []struct {
 		schema func() *chtypes.Schema
 		insert []chtypes.RowsOption
 	}{
-		{func() *chtypes.Schema { return t.c.alone.schema("") }, own},
-		{func() *chtypes.Schema { return t.c.alone.schema(ask.Name) }, append(limits, chtypes.WithColumns(t.plainColumns(c.format)))},
-		{func() *chtypes.Schema { return t.c.schema }, own},
+		{func() *chtypes.Schema { return t.c.alone.schema(ask.Name) }, listed},
+		{func() *chtypes.Schema { return t.c.alone.schema("") }, listed},
+		{func() *chtypes.Schema { return t.c.schema }, append(t.insertOptions(c.format), limits...)},
 	} {
 		schema := from.schema()
 		if schema == nil {
@@ -141,13 +141,13 @@ func exportedAll(read chtypes.BatchResult, records int) bool {
 	return read.Outcome == chtypes.Accepted && read.ExportDeclined == "" && len(read.Rows) == records
 }
 
-// alone is a table's insertable columns without its CHECKs, its keys and the
-// columns it computes, for markUnsent.
+// alone is a table's columns without its CHECKs and keys, for markUnsent.
 type alone struct {
-	cols    []colDecl // all of the table's
+	cols    []colDecl
 	compile func(cols []colDecl) (*compiled, string)
-	tables  sync.Map // *lazyTable, by schema's argument
-	stored  sync.Map // unlikelyStored's answers, by column
+	reads   func(cols []colDecl, name string) bool // readBy, any kind
+	tables  sync.Map                               // *lazyTable, by schema's argument
+	stored  sync.Map                               // unlikelyStored's answers, by column
 }
 
 type lazyTable struct {
@@ -155,14 +155,20 @@ type lazyTable struct {
 	c    *compiled // nil: it does not compile
 }
 
-// schema is the table of those columns, without the DEFAULTs that read the
-// column named unread, if any; nil when it does not compile. It is compiled
-// when first asked for, on the server handle the table itself compiled on,
-// which outlives it. The caller holds the table's lock.
+// schema is the table of those columns less what reads the one named unread, or
+// of the insertable ones' types only for ""; nil when it does not compile. It is
+// compiled when first asked for, on the server handle the table itself compiled
+// on, which outlives it. The caller holds the table's lock.
 func (a *alone) schema(unread string) *chtypes.Schema {
 	v, _ := a.tables.LoadOrStore(unread, &lazyTable{})
 	l := v.(*lazyTable)
-	l.once.Do(func() { l.c, _ = a.compile(withoutReaders(a.cols, unread)) })
+	l.once.Do(func() {
+		if unread == "" {
+			l.c, _ = a.compile(typesOnly(a.cols))
+		} else {
+			l.c, _ = a.compile(withoutReaders(a.cols, unread, a.reads))
+		}
+	})
 	if l.c == nil {
 		return nil
 	}
@@ -176,9 +182,9 @@ func (a *alone) close() {
 	})
 }
 
-// plainColumns is format's column list where every column is a plain one, the
-// EPHEMERAL ones too.
-func (t *Table) plainColumns(format Format) []string {
+// listedColumns is format's column list, spelled out where a read of the table
+// itself needs none: on alone's tables the EPHEMERAL columns are ordinary ones.
+func (t *Table) listedColumns(format Format) []string {
 	if columns := t.columnList(format); columns != nil {
 		return columns
 	}
@@ -219,32 +225,60 @@ func (t *Table) unlikelyStored(ask *UnsentColumn) (stored [2]string, err error) 
 	return stored, nil
 }
 
-// withoutReaders is cols without the ones the table computes, and without each
-// expression that reads one of those, the column named unread, or a column that
-// lost its own expression this way. A name inside a string counts as read.
-func withoutReaders(cols []colDecl, unread string) []colDecl {
+// typesOnly is cols without their expressions, and without the ones the table
+// computes.
+func typesOnly(cols []colDecl) []colDecl {
 	var out []colDecl
-	var gone []string
-	if unread != "" {
-		gone = append(gone, unread)
-	}
 	for _, c := range cols {
-		if c.DefaultKind == "MATERIALIZED" || c.DefaultKind == "ALIAS" {
-			gone = append(gone, c.Name)
-		} else {
-			out = append(out, c)
-		}
-	}
-	for ; len(gone) > 0; gone = gone[1:] {
-		reads := regexp.MustCompile(`(^|\W)` + regexp.QuoteMeta(gone[0]) + `(\W|$)`)
-		for i, c := range out {
-			if reads.MatchString(c.DefaultExpression) {
-				out[i] = colDecl{Name: c.Name, Type: c.Type}
-				gone = append(gone, c.Name)
-			}
+		if !c.computed() {
+			out = append(out, colDecl{Name: c.Name, Type: c.Type})
 		}
 	}
 	return out
+}
+
+// withoutReaders is cols without each expression that reads the column named
+// unread, or a column that lost its own expression this way. An EPHEMERAL
+// column gets its expression as a DEFAULT, since chtypes declines one that no
+// expression reads.
+func withoutReaders(cols []colDecl, unread string, reads func([]colDecl, string) bool) []colDecl {
+	out := slices.Clone(cols)
+	types := make([]colDecl, len(cols))
+	for i, c := range out {
+		types[i] = colDecl{Name: c.Name, Type: c.Type}
+		if c.DefaultKind == "EPHEMERAL" {
+			out[i].DefaultKind = "DEFAULT"
+			if c.DefaultExpression == "" {
+				out[i] = types[i]
+			}
+		}
+	}
+	gone := []string{unread}
+	// drop takes the readers of name among out[from:to] out, by halves: reads is
+	// a compile, and few columns read another.
+	var drop func(name string, from, to int)
+	drop = func(name string, from, to int) {
+		part := slices.Concat(types[:from], out[from:to], types[to:])
+		switch {
+		case !reads(part, name):
+		case to-from == 1:
+			out[from] = types[from]
+			gone = append(gone, types[from].Name)
+		default:
+			drop(name, from, (from+to)/2)
+			drop(name, (from+to)/2, to)
+		}
+	}
+	for ; len(gone) > 0; gone = gone[1:] {
+		drop(gone[0], 0, len(out))
+	}
+	var kept []colDecl
+	for i, c := range out {
+		if !cols[i].computed() || c.DefaultExpression != "" {
+			kept = append(kept, c)
+		}
+	}
+	return kept
 }
 
 // spelling is how a format writes a value.

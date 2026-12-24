@@ -25,6 +25,9 @@ type colDecl struct {
 	Name, Type, DefaultKind, DefaultExpression string
 }
 
+// computed reports a column the table computes and no INSERT may name.
+func (c colDecl) computed() bool { return c.DefaultKind == "MATERIALIZED" || c.DefaultKind == "ALIAS" }
+
 // declsOf is a table's discovered columns as declarations.
 func declsOf(src []discovery.Column) []colDecl {
 	cols := make([]colDecl, 0, len(src))
