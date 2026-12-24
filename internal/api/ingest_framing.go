@@ -125,7 +125,7 @@ func holdsNull(typ string) bool {
 }
 
 // zeroID reports whether an id's cell could be the zero of a string, an integer
-// or a UUID. A yes for an id that was sent costs a second read of its record and
+// or a UUID. A yes for an id that was sent costs a second read of its window and
 // no more.
 func zeroID(cell []byte) bool {
 	return strings.Trim(strings.ReplaceAll(string(cell), `\u0000`, ""), `"0-`) == ""

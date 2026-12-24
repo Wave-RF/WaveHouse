@@ -97,7 +97,9 @@ func renumber(msg string, base int) string {
 // window's settings, so its names map the fields again), or the `[` of a JSON
 // array, closed by a `]` of our own on every window but the last. A bare body
 // with no header reads later windows with detection off, since only a body's
-// first line can be its header.
+// first line can be its header. The reader also refuses "\r\n" after the first
+// line of a TSV body, so one that turns to it at a later window's first line is
+// refused there, where one call reads it.
 //
 // The table's own definition brings its CHECKs, judged per record, and its
 // engine's insert steps over a block, judged per window: a window they refuse

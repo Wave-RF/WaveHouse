@@ -1,7 +1,7 @@
 package typelayer
 
 import (
-	"regexp"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,15 +18,15 @@ import (
 type UnsentColumn struct {
 	Name, Type string
 	// Read is the column's cell in an exported line, whose cells columns
-	// names, and whether the column could have stored it by itself: only those
-	// records are read a second time to tell.
+	// names, and whether the column could have stored it by itself: a window
+	// without such a record is not read a second time.
 	Read func(columns []string, line []byte) (cell string, ask bool)
 }
 
 // CanAskUnsent reports whether IngestOptions.Unsent can name a column of type
-// typ: any but an aggregate state.
+// typ: any but one holding an aggregate state, which has no text to give.
 func CanAskUnsent(typ string) bool {
-	_, ok := unlikely(typ, asJSON)
+	_, ok := unlikely(typ, asJSON, 0)
 	return ok
 }
 
@@ -35,22 +35,17 @@ type unsentError string
 
 func (e unsentError) Error() string { return string(e) }
 
-// markUnsent sets Unsent on the rows of out, res's records over the bytes win,
-// that did not send ask's column. It reads the records ask picks again with
-// another value for the column's default: one whose cell changes took it. The
-// table's columns alone read them, since a CHECK, or an expression over the
-// column, could refuse the value; the table itself is asked only where they
-// have no answer. So it is one call more, or two, for any number of records.
-func (t *Table) markUnsent(c *cursor, ask *UnsentColumn, win []byte, res chtypes.BatchResult, out Batch) error {
-	var body []byte
-	if c.format != FormatJSONEachRow && len(res.Rows) > 0 && res.Rows[0].InputSpan != nil {
-		body = slices.Clone(win[:res.Rows[0].InputSpan.Off]) // the header, if there is one
-	}
-	settings := c.later
-	if len(body) > 0 && c.off == 0 {
-		settings = c.first // which found that header
-	}
-	var picked []int
+// markUnsent sets Unsent on the rows of out, the first records of the window
+// win, that did not send ask's column. It reads the window again with another
+// value for the column's default than the one the row holds, so a record whose
+// cell changes took the default. Not only the records in question: the same
+// bytes hold the same records, where a few of them on their own can be read as
+// others (a header, a line ending). The table's columns alone read them, since
+// a CHECK, or an expression over the column, could refuse the value; the table
+// itself is asked only where they have no answer. That is one call more, or two
+// where some row already holds the first value.
+func (t *Table) markUnsent(c *cursor, ask *UnsentColumn, win []byte, records int, out Batch) error {
+	var again [2][]int // rows, by which of the two values is the default
 	cells := map[int]string{}
 	for i, v := range out.Rows {
 		if v.Line == nil {
@@ -60,48 +55,71 @@ func (t *Table) markUnsent(c *cursor, ask *UnsentColumn, win []byte, res chtypes
 		if !may {
 			continue
 		}
-		at := res.Rows[i].InputSpan
-		if at == nil || offset(at.Off)+offset(at.Len) > len(win) {
-			return unsentError("a record has no input span")
+		stored, err := t.unlikelyStored(ask)
+		if err != nil {
+			return err
 		}
-		body = append(body, win[at.Off:at.Off+at.Len]...)
-		if body[len(body)-1] != '\n' {
-			body = append(body, '\n')
+		n := 0
+		if cell == stored[0] {
+			n = 1
 		}
-		picked = append(picked, i)
+		if cell == stored[n] {
+			out.Rows[i].Unsent = true // the column holds one value, which identifies nothing
+			continue
+		}
+		again[n] = append(again[n], i)
 		cells[i] = cell
 	}
-	if picked == nil {
-		return nil
+	for n, rows := range again {
+		if rows == nil {
+			continue
+		}
+		read, err := t.readAgain(c, ask, n, win, records)
+		if err != nil {
+			return err
+		}
+		for _, i := range rows {
+			line := span(read, i)
+			if line == nil {
+				return unsentError("the second read exported no bytes for a record")
+			}
+			cell, _ := ask.Read(read.ExportColumns, line)
+			out.Rows[i].Unsent = cell != cells[i]
+		}
 	}
+	return nil
+}
 
-	value, _ := unlikely(ask.Type, spellings[c.format])
+// readAgain is the window win, a number of records, with ask's n-th unlikely
+// value as its column's default.
+func (t *Table) readAgain(c *cursor, ask *UnsentColumn, n int, win []byte, records int) (chtypes.BatchResult, error) {
+	settings := c.first
+	if c.off > 0 {
+		settings = c.later
+	}
+	value, _ := unlikely(ask.Type, spellings[c.format], n)
 	defaults := []chtypes.ColumnDefault{{Name: ask.Name, Value: value}}
 	if t.role != nil {
 		defaults = append(defaults, t.role.columnDefaults(c.format)...)
 	}
-	answered := func(read chtypes.BatchResult, err error) bool {
-		return err == nil && read.Outcome == chtypes.Accepted && read.ExportDeclined == "" && len(read.Rows) == len(picked)
+	var limits []chtypes.RowsOption
+	if c.whole {
+		limits = append(limits, chtypes.WithMemoryLimit(wholeMemory))
 	}
-	read, err := t.readAlone(c.format, body, settings, defaults)
-	if !answered(read, err) {
-		read, err = t.export(c.format, body, settings, append(t.insertOptions(c.format), chtypes.WithColumnDefaults(defaults)), nil)
+	read, err := t.readAlone(c.format, win, settings, append(limits, chtypes.WithColumnDefaults(defaults)))
+	if err == nil && exportedAll(read, records) {
+		return read, nil
 	}
-	switch {
-	case err != nil:
-		return err
-	case !answered(read, nil):
-		return unsentError("the second read gave no verdict")
+	read, err = t.export(c.format, win, settings, append(append(t.insertOptions(c.format), limits...), chtypes.WithColumnDefaults(defaults)), nil)
+	if err == nil && !exportedAll(read, records) {
+		err = unsentError("the second read gave no verdict")
 	}
-	for j, i := range picked {
-		line := span(read, j)
-		if line == nil {
-			return unsentError("the second read exported no bytes for a record")
-		}
-		cell, _ := ask.Read(read.ExportColumns, line)
-		out.Rows[i].Unsent = cell != cells[i]
-	}
-	return nil
+	return read, err
+}
+
+// exportedAll reports whether read accepted and exported all of its records.
+func exportedAll(read chtypes.BatchResult, records int) bool {
+	return read.Outcome == chtypes.Accepted && read.ExportDeclined == "" && len(read.Rows) == records
 }
 
 // alone is a table's insertable columns with their types and nothing else: no
@@ -109,16 +127,17 @@ func (t *Table) markUnsent(c *cursor, ask *UnsentColumn, win []byte, res chtypes
 // handle the table itself compiled on, which outlives it.
 type alone struct {
 	once    sync.Once
-	compile func() (*compiled, string)
+	compile func(only string) (*compiled, string) // one column, or all for ""
 	c       *compiled
 	cause   string
+	stored  sync.Map // unlikelyStored's answers, by column
 }
 
 // readAlone is the one parse on the table's columns alone, with format's column
 // list. The caller holds the table's lock.
-func (t *Table) readAlone(format Format, body []byte, settings map[string]string, defaults []chtypes.ColumnDefault) (chtypes.BatchResult, error) {
+func (t *Table) readAlone(format Format, body []byte, settings map[string]string, insert []chtypes.RowsOption) (chtypes.BatchResult, error) {
 	a := &t.c.alone
-	a.once.Do(func() { a.c, a.cause = a.compile() })
+	a.once.Do(func() { a.c, a.cause = a.compile("") })
 	if a.cause != "" {
 		return chtypes.BatchResult{}, unsentError("the table's columns alone did not compile")
 	}
@@ -126,14 +145,44 @@ func (t *Table) readAlone(format Format, body []byte, settings map[string]string
 	if columns == nil {
 		columns = t.WireColumns // the EPHEMERAL ones are plain columns here
 	}
-	return exportFrom(a.c.schema, format, body, settings, []chtypes.RowsOption{chtypes.WithColumns(columns), chtypes.WithColumnDefaults(defaults)}, nil)
+	return exportFrom(a.c.schema, format, body, settings, append(insert, chtypes.WithColumns(columns)), nil)
 }
 
-// typesOf is cols without what computes a value.
-func typesOf(cols []colDecl) []colDecl {
+// unlikelyStored is how the export writes ask's two unlikely values, read once
+// from a table of that column alone, where no other column has a say. They are
+// the same where the column cannot hold two values.
+func (t *Table) unlikelyStored(ask *UnsentColumn) (stored [2]string, err error) {
+	a := &t.c.alone
+	if known, ok := a.stored.Load(ask.Name); ok {
+		return known.([2]string), nil
+	}
+	column, cause := a.compile(ask.Name)
+	if cause != "" {
+		return stored, unsentError("the column alone did not compile")
+	}
+	defer column.close()
+	settings, _ := parseSettings(FormatJSONEachRow, IngestOptions{})
+	for n := range stored {
+		value, _ := unlikely(ask.Type, asJSON, n)
+		read, err := exportFrom(column.schema, FormatJSONEachRow, []byte(`{}`), settings,
+			[]chtypes.RowsOption{chtypes.WithColumnDefaults([]chtypes.ColumnDefault{{Name: ask.Name, Value: value}})}, nil)
+		if err != nil {
+			return stored, err
+		}
+		if !exportedAll(read, 1) || span(read, 0) == nil {
+			return stored, unsentError("the column alone gave no verdict")
+		}
+		stored[n], _ = ask.Read(read.ExportColumns, span(read, 0))
+	}
+	a.stored.Store(ask.Name, stored)
+	return stored, nil
+}
+
+// typesOf is cols, or the one named only, without what computes a value.
+func typesOf(cols []colDecl, only string) []colDecl {
 	var out []colDecl
 	for _, c := range cols {
-		if c.DefaultKind != "MATERIALIZED" && c.DefaultKind != "ALIAS" {
+		if c.DefaultKind != "MATERIALIZED" && c.DefaultKind != "ALIAS" && (only == "" || c.Name == only) {
 			out = append(out, colDecl{Name: c.Name, Type: c.Type})
 		}
 	}
@@ -160,9 +209,11 @@ var geometry = map[string]string{
 	"Polygon": "Array(Ring)", "MultiLineString": "Array(LineString)", "MultiPolygon": "Array(Polygon)",
 }
 
-// unlikely spells a value of type typ that no column stores by itself: not the
-// type's zero, and not one to expect in a DEFAULT.
-func unlikely(typ string, as spelling) (value string, ok bool) {
+// unlikely spells one of two values of type typ, n 0 or 1, that few columns
+// hold: a record is read again with the one its row does not hold, and the
+// first is not the type's zero, so that is one call for nearly every body. They
+// are the same for a type of one value.
+func unlikely(typ string, as spelling, n int) (value string, ok bool) {
 	base := chsql.BaseType(typ)
 	if shape, ok := geometry[base]; ok {
 		base = shape
@@ -170,15 +221,15 @@ func unlikely(typ string, as spelling) (value string, ok bool) {
 	name, args, _ := strings.Cut(strings.TrimSuffix(base, ")"), "(")
 	switch name {
 	case "Array", "Map", "Tuple":
-		return unlikelyOf(name, typeArgs(args), as)
+		return unlikelyOf(name, typeArgs(args), as, n)
 	case "JSON":
-		return quoteIn(`{"no value":1}`, as, false), true
+		return quoteIn(fmt.Sprintf(`{"no value":%d}`, n+1), as, false), true
 	case "Dynamic":
-		return unlikely("String", as)
+		return unlikely("String", as, n)
 	case "Variant":
-		return unlikely(typeArgs(args)[0], as)
+		return unlikely(typeArgs(args)[0], as, n)
 	}
-	if value, ok = unlikelyScalar(base, name, args); !ok {
+	if value, ok = unlikelyScalar(name, args, n); !ok {
 		return "", false
 	}
 	number := strings.TrimRight(name, "0123456789")
@@ -187,7 +238,7 @@ func unlikely(typ string, as spelling) (value string, ok bool) {
 }
 
 // unlikelyOf is unlikely for a type made of others.
-func unlikelyOf(name string, args []string, as spelling) (string, bool) {
+func unlikelyOf(name string, args []string, as spelling, n int) (string, bool) {
 	inner := as
 	if as == asTSV || as == asCSV && name != "Tuple" {
 		inner = asQuoted
@@ -197,7 +248,7 @@ func unlikelyOf(name string, args []string, as spelling) (string, bool) {
 		if name == "Tuple" {
 			names[i], arg = elementName(arg)
 		}
-		v, ok := unlikely(arg, inner)
+		v, ok := unlikely(arg, inner, n)
 		if !ok {
 			return "", false
 		}
@@ -231,7 +282,7 @@ func quoteIn(value string, as spelling, text bool) string {
 	switch {
 	case as == asTSV && text:
 		return tsvField.Replace(value)
-	case as == asCSV && value != "true":
+	case as == asCSV && value != "true" && value != "false":
 		return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
 	case as == asJSON && text:
 		return jsonString(value)
@@ -241,47 +292,65 @@ func quoteIn(value string, as spelling, text bool) string {
 	return value
 }
 
-// highestElement is the name of an Enum type's last element: ClickHouse writes
-// them in the order of their numbers, and stores the first for a value left out.
-var highestElement = regexp.MustCompile(`'((?:[^'\\]|\\['\\])*)' = -?[0-9]+\)$`)
-
 // unlikelyScalar is unlikely's value for a type that holds no other.
-func unlikelyScalar(base, name, args string) (string, bool) {
+func unlikelyScalar(name, args string, n int) (string, bool) {
 	switch name {
 	case "Bool":
-		return "true", true
+		return strconv.FormatBool(n == 0), true
 	case "String":
-		return "\x01no value\x01", true
+		return fmt.Sprintf("\x01no value %d\x01", n), true
 	case "FixedString":
-		return "\x01", true
+		return "\x01\x02"[n : n+1], true
 	case "Enum8", "Enum16":
-		m := highestElement.FindStringSubmatch(base)
-		if m == nil {
-			return "", false
-		}
-		return strings.NewReplacer(`\'`, `'`, `\\`, `\`).Replace(m[1]), true
+		// ClickHouse writes the elements in the order of their numbers, and
+		// stores the first for a value left out.
+		elements := typeArgs(args)
+		return enumName(elements[max(len(elements)-1-n, 0)])
 	case "UUID":
-		return "00000000-0000-0000-0000-000000000113", true
+		return fmt.Sprintf("00000000-0000-0000-0000-%012d", 113+n), true
 	case "IPv4":
-		return "0.0.0.113", true
+		return fmt.Sprintf("0.0.0.%d", 113+n), true
 	case "IPv6":
-		return "::113", true
+		return fmt.Sprintf("::%d", 113+n), true
 	case "Date", "Date32":
-		return "1970-04-23", true
+		return fmt.Sprintf("1970-04-%d", 23+n), true
 	case "DateTime", "DateTime64":
-		return "1970-04-23 00:00:00", true
+		return fmt.Sprintf("1970-04-%d 00:00:00", 23+n), true
 	case "Time", "Time64":
-		return "00:01:53", true
+		return fmt.Sprintf("00:01:%d", 53+n), true
 	case "Decimal":
-		// Its smallest value: a Decimal(4, 4) cannot hold 1.
+		// Its smallest values: a Decimal(4, 4) cannot hold 1.
 		_, digits, _ := strings.Cut(args, ",")
 		if scale, err := strconv.Atoi(strings.TrimSpace(digits)); err == nil && scale > 0 {
-			return "0." + strings.Repeat("0", scale-1) + "1", true
+			return "0." + strings.Repeat("0", scale-1) + strconv.Itoa(1+n), true
 		}
-		return "1", true
+		return strconv.Itoa(1 + n), true
 	}
 	if number := strings.TrimRight(name, "0123456789"); number == "Int" || number == "UInt" || number == "Float" || number == "BFloat" || strings.HasPrefix(name, "Interval") {
-		return "113", true
+		return strconv.Itoa(113 + n), true
+	}
+	return "", false
+}
+
+// enumName is the name in an Enum type's element, `'name' = 1`, with the
+// escapes ClickHouse writes in a type undone.
+func enumName(element string) (name string, ok bool) {
+	quoted := strings.TrimPrefix(element, `'`)
+	var b strings.Builder
+	for i := 0; i < len(quoted); i++ {
+		switch c := quoted[i]; {
+		case c == '\'':
+			return b.String(), len(quoted) < len(element)
+		case c != '\\':
+			b.WriteByte(c)
+		case i+1 < len(quoted):
+			i++
+			raw, known := map[byte]byte{'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', '0': 0, '\\': '\\', '\'': '\''}[quoted[i]]
+			if !known {
+				return "", false
+			}
+			b.WriteByte(raw)
+		}
 	}
 	return "", false
 }

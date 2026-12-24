@@ -48,6 +48,11 @@ func dedupeIDTables(t testing.TB) *discovery.SchemaRegistry {
 		table("ids_mat", discovery.Column{Type: "String", HasDefault: true, DefaultKind: "MATERIALIZED", DefaultExpression: "lower(page)"}),
 		table("ids_alias", discovery.Column{Type: "String", HasDefault: true, DefaultKind: "ALIAS", DefaultExpression: "lower(page)"}),
 		table("ids_eph", discovery.Column{Type: "String", HasDefault: true, DefaultKind: "EPHEMERAL"}),
+		table("ids_page", discovery.Column{Type: "UInt64", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "toUInt64OrZero(page)"}),
+		table("ids_enumtab", discovery.Column{Type: `Enum8('none' = 0, 'a\tb' = 1)`}),
+		table("ids_sum", discovery.Column{Type: "AggregateFunction(sum, UInt64)"}),
+		table("ids_any", discovery.Column{Type: "AggregateFunction(any, String)"}),
+		table("ids_anydef", discovery.Column{Type: "AggregateFunction(any, String)", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "initializeAggregation('anyState', page)"}),
 		{Name: "ids_none", Columns: []discovery.Column{{Name: "page", Type: "String"}}},
 	})
 }
@@ -141,6 +146,46 @@ func TestIngest_DedupeIDNotSentIsMissing(t *testing.T) {
 				assert.Len(t, pub.Messages, before, "a record with an id goes to the stage alone")
 			})
 		}
+	}
+}
+
+// TestIngest_DedupeIDLeftToAnyDefault: whatever number the DEFAULT gives a
+// record without an id, it is no key, and the same number sent is one.
+func TestIngest_DedupeIDLeftToAnyDefault(t *testing.T) {
+	t.Parallel()
+	h, pub, stage := dedupeIDHandlers(t, dedupeIDTables(t))(false)
+	const pages = 130
+	lines := make([]string, pages, pages+2)
+	for i := range lines {
+		lines[i] = fmt.Sprintf(`{"page":"%d"}`, i)
+	}
+	lines = append(lines, `{"page":"/a","event_id":113}`, `{"page":"/b","event_id":114}`)
+	w := handle(h, ndjsonRequest(t, "ids_page", lines...))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, []string{"113", "114"}, stagedIDs(stage))
+	assert.Len(t, pub.Messages, pages)
+}
+
+// TestIngest_DedupeIDThatCannotBeTold: an aggregate state is no id, and what
+// the column stores for one left out is never taken for it: with a DEFAULT the
+// record is published un-deduped, without one it is refused.
+func TestIngest_DedupeIDThatCannotBeTold(t *testing.T) {
+	t.Parallel()
+	handlers := dedupeIDHandlers(t, dedupeIDTables(t))
+	for table, published := range map[string]int{"ids_sum": 0, "ids_any": 0, "ids_anydef": 2} {
+		t.Run(table, func(t *testing.T) {
+			t.Parallel()
+			h, pub, stage := handlers(false)
+			w := handle(h, ndjsonRequest(t, table, `{"page":"/a"}`, `{"page":"/b"}`))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			resp := decodeBatchResult(t, w)
+			assert.Equal(t, published, resp.Succeeded)
+			assert.Len(t, pub.Messages, published)
+			assert.Empty(t, stage.Messages)
+			if published == 0 {
+				assert.Equal(t, `missing dedupe id field "event_id"`, resultAt(t, resp, 1).Error)
+			}
+		})
 	}
 }
 

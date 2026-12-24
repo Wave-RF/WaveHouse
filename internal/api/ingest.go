@@ -241,8 +241,10 @@ type ingestRun struct {
 	// dedupe is the table's dedupe settings, off where no stage is wired.
 	// idNeeded is whether its id column has nothing to store for "no id": it
 	// holds no NULL and has no DEFAULT, only its type's zero.
+	// idUntold is whether no record can be told to have sent its id.
 	dedupe   settings.Dedupe
 	idNeeded bool
+	idUntold bool
 }
 
 func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
@@ -1100,12 +1102,12 @@ func (h *IngestHandler) prepareVerdict(ctx context.Context, run *ingestRun, i in
 	// where the dedupe worker claims it.
 	if dd := run.dedupe; dd.Enabled {
 		idx := run.idIndex(dd.IDField)
-		if id, ok := eventIDAt(verdict.Line, idx); ok && !verdict.Unsent {
+		if id, ok := eventIDAt(verdict.Line, idx); ok && !verdict.Unsent && !run.idUntold {
 			rec.key = &dedupe.Key{Table: run.table, ID: id}
 			rec.retention = dd.Retention
 		} else {
 			dedupeMissingIDCounter.Add(ctx, 1, observability.MetricAttrs(ctx, attribute.String("table", run.table)))
-			notSent := verdict.Unsent || idx < 0 // and not an empty string
+			notSent := verdict.Unsent || idx < 0 || run.idUntold // and not an empty string
 			if dd.RequireID || notSent && run.idNeeded {
 				slog.WarnContext(ctx, "dedupe id_field missing or null; rejecting", "id_field", dd.IDField, "table", run.table)
 				return pendingRecord{reject: &recordReject{
@@ -1145,9 +1147,11 @@ func (h *IngestHandler) prepareVerdict(ctx context.Context, run *ingestRun, i in
 
 // unsentID sets idNeeded and asks the type layer which records did not send
 // their dedupe id, where the stored id cannot say: the column stores its
-// DEFAULT, or its type's zero, for them. nil when the row says it (a NULL), when
-// the role cannot write the column or its check fills it, and for an aggregate
-// state, which is no id.
+// DEFAULT, or its type's zero, for them. nil when the row says it (a NULL), and
+// when the role cannot write the column or its check fills it. It sets idUntold
+// for a column it cannot ask about (an aggregate state, which is no id): no
+// record there counts as sending one, since a stored value taken for an id would
+// drop other records as its duplicates.
 func (r *ingestRun) unsentID(schema *discovery.TableSchema, shape typelayer.RoleShape) *typelayer.UnsentColumn {
 	col, known := schema.Lookup(r.dedupe.IDField)
 	if !r.dedupe.Enabled || !known {
@@ -1156,8 +1160,10 @@ func (r *ingestRun) unsentID(schema *discovery.TableSchema, shape typelayer.Role
 	hasDefault := col.DefaultKind == "DEFAULT"
 	r.idNeeded = col.DefaultKind == "" && !holdsNull(col.Type)
 	_, filled := shape.Defaults[col.Name]
-	if !hasDefault && !r.idNeeded || filled || !typelayer.CanAskUnsent(col.Type) ||
-		r.writable != nil && !slices.Contains(r.writable, col.Name) {
+	if !hasDefault && !r.idNeeded || filled || r.writable != nil && !slices.Contains(r.writable, col.Name) {
+		return nil
+	}
+	if r.idUntold = !typelayer.CanAskUnsent(col.Type); r.idUntold {
 		return nil
 	}
 	// The usual id types store a zero that zeroID knows, so a record with any

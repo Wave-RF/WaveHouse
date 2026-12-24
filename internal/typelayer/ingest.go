@@ -366,7 +366,7 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 		out.Rows[i] = v
 	}
 	if ask := c.opts.Unsent; ask != nil {
-		if err := t.markUnsent(c, ask, win, res, out); err != nil {
+		if err := t.markUnsent(c, ask, win, len(res.Rows), out); err != nil {
 			return Batch{Declined: fmt.Sprintf("chtypes could not say which records sent %q: %s", ask.Name, callCode(err))}
 		}
 	}

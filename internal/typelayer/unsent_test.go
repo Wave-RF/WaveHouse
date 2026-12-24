@@ -144,6 +144,147 @@ func TestIngest_UnsentColumnWithADefault(t *testing.T) {
 	}
 }
 
+// TestIngest_UnsentColumnWithAnyDefault: a DEFAULT may store any value for an
+// id left out, the ones the second read gives the column included, and a record
+// that sent that value is still told from it.
+func TestIngest_UnsentColumnWithAnyDefault(t *testing.T) {
+	t.Parallel()
+	for typ, expr := range map[string]string{
+		"UInt64":         "n",
+		"Decimal(9, 2)":  "toDecimal32(n - 112, 2) / 100",
+		"Bool":           "n % 2 = 1",
+		"String":         "concat('\\x01no value ', toString(n - 113), '\\x01')",
+		"FixedString(2)": "char(n - 112)",
+		"Date":           "toDate(n - 1)",
+		"IPv4":           "toIPv4(concat('0.0.0.', toString(n)))",
+		"UUID":           "toUUID(concat('00000000-0000-0000-0000-000000000', toString(n)))",
+		"Enum8('zero' = 0, 'one' = 1, 'two' = 2)": "CAST(115 - n, 'Enum8(\\'zero\\' = 0, \\'one\\' = 1, \\'two\\' = 2)')",
+		"LowCardinality(Nullable(String))":        "concat('\\x01no value ', toString(n - 113), '\\x01')",
+		"Array(UInt64)":                           "[n]",
+		"Tuple(a UInt64, b Bool)":                 "tuple(n, n % 2 = 1)",
+	} {
+		t.Run(typ, func(t *testing.T) {
+			t.Parallel()
+			eng := testEngine(t, &discovery.TableSchema{Name: "ids", Columns: []discovery.Column{
+				{Name: "id", Type: typ, Position: 1, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: expr},
+				{Name: "n", Type: "UInt32", Position: 2},
+			}})
+			ask := askUnsent("id", typ)
+			tbl, err := eng.Table(tenant.Default, "ids")
+			require.NoError(t, err)
+			values, err := tbl.unlikelyStored(ask)
+			tbl.Release()
+			require.NoError(t, err)
+			require.NotEqual(t, values[0], values[1])
+
+			left := `{"n":113}` + "\n" + `{"n":114}` + "\n"
+			body := left + `{"n":113,"id":` + values[0] + `}` + "\n" + `{"n":114,"id":` + values[1] + `}` + "\n" + `{"n":113,"id":` + values[1] + `}` + "\n" + left
+			for _, records := range []int{0, 2} {
+				b, err := eng.IngestRole(t.Context(), tenant.Default, "ids", RoleShape{}, FormatJSONEachRow, IngestOptions{Unsent: ask, Window: Limits{Records: records, Bytes: 1 << 20}}, []byte(body))
+				require.NoError(t, err)
+				require.Nil(t, b.Refused, "%+v", b.Refused)
+				require.Empty(t, b.Declined)
+				stored := make([]string, len(b.Rows))
+				for i, r := range b.Rows {
+					stored[i], _ = ask.Read(b.Columns, r.Line)
+				}
+				assert.Equal(t, []string{values[0], values[1]}, stored[:2], "the DEFAULT stores the very values the second read gives")
+				assert.Equal(t, []bool{true, true, false, false, false, true, true}, unsentRows(b))
+			}
+			csv, err := eng.IngestRole(t.Context(), tenant.Default, "ids", RoleShape{}, FormatCSVWithNames, IngestOptions{Unsent: ask}, []byte("n\n113\n114\n115\n"))
+			require.NoError(t, err)
+			require.Empty(t, csv.Declined)
+			assert.Equal(t, []bool{true, true, true}, unsentRows(csv))
+		})
+	}
+}
+
+// TestIngest_UnsentColumnLineEndings: whatever ends a line, the second read has
+// the first one's records: "\n\r", a blank record after it, and "\r\n" in a TSV
+// body, which may have it after any line but its first.
+func TestIngest_UnsentColumnLineEndings(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, &discovery.TableSchema{Name: "ids", Columns: []discovery.Column{
+		{Name: "id", Type: "UInt64", Position: 1, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "length(page)"},
+		{Name: "page", Type: "String", Position: 2},
+	}})
+	for _, tc := range []struct {
+		format Format
+		body   string
+		want   []bool
+	}{
+		{FormatCSVWithNames, "page\r\na\r\n\r\nb\r\n", []bool{true, true, true}},
+		{FormatCSVWithNames, "page\r\na\r\n\r\n", []bool{true, true}},
+		{FormatCSVWithNames, "page\na\n\nb", []bool{true, true, true}},
+		{FormatCSVWithNames, "id,page\n\r5,a\n\r,b\n\r1,c\n\r", []bool{false, true, false}},
+		{FormatCSVWithNames, "id,page\r\n5,a\r\n,b\r\n1,c", []bool{false, true, false}},
+		{FormatTSV, "5\ta\n113\tb\r\n\\N\tc\r\n113\td\r", []bool{false, false, true, false}},
+		{FormatTSV, "5\tx\r", []bool{false}},
+		{FormatTSV, "\ufeff5\ta\n113\tb\r\n", []bool{false, false}},
+		{FormatTSV, "id\tpage\n\\N\ta\n6\tb\r\n", []bool{true, false}},
+		{FormatTSVWithNames, "id\tpage\n5\ta\r\n\\N\tb\r\n", []bool{false, true}},
+	} {
+		b, err := eng.IngestRole(t.Context(), tenant.Default, "ids", RoleShape{}, tc.format, IngestOptions{Unsent: askUnsent("id", "UInt64")}, []byte(tc.body))
+		require.NoError(t, err)
+		require.Empty(t, b.Declined, "%q", tc.body)
+		assert.Equal(t, tc.want, unsentRows(b), "%q", tc.body)
+	}
+}
+
+// TestIngest_UnsentColumnUnderADetectedHeader: a record of type names is one in
+// the second read too, not the detected header's second row.
+func TestIngest_UnsentColumnUnderADetectedHeader(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, &discovery.TableSchema{Name: "ids", Columns: []discovery.Column{
+		{Name: "id", Type: "String", Position: 1, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "toString(generateUUIDv4())"},
+		{Name: "kind", Type: "String", Position: 2},
+	}})
+	check := Predicate{Column: "kind", Op: "!=", Values: []string{"secret"}}
+	for format, body := range map[Format]string{
+		FormatCSV: "id,kind\na,secret\nDate,String\n,x\n",
+		FormatTSV: "id\tkind\na\tsecret\nDate\tString\n\\N\tx\n",
+	} {
+		b, err := eng.IngestRole(t.Context(), tenant.Default, "ids", RoleShape{}, format, IngestOptions{Unsent: askUnsent("id", "String")}, []byte(body), check)
+		require.NoError(t, err)
+		require.Empty(t, b.Declined, "%q", body)
+		require.Equal(t, []bool{false, false, true}, unsentRows(b), "%q: %+v", body, b.Rows)
+		assert.Equal(t, ReasonFilter, b.Rows[0].CheckReason, "%q", body)
+	}
+}
+
+// TestIngest_UnsentColumnOfOneValue: a column that can hold one value only
+// tells no records apart, so none of them counts as sending an id.
+func TestIngest_UnsentColumnOfOneValue(t *testing.T) {
+	t.Parallel()
+	for typ, value := range map[string]string{"Enum8('only' = 0)": `"only"`, "JSON(SKIP REGEXP '.*')": `{"a":1}`} {
+		eng := testEngine(t, &discovery.TableSchema{Name: "ids", Columns: []discovery.Column{{Name: "id", Type: typ, Position: 1}, {Name: "s", Type: "String", Position: 2}}})
+		b, err := eng.IngestRole(t.Context(), tenant.Default, "ids", RoleShape{}, FormatJSONEachRow, IngestOptions{Unsent: askUnsent("id", typ)}, []byte(`{"id":`+value+`}`+"\n"+`{"s":"a"}`))
+		require.NoError(t, err)
+		require.Empty(t, b.Declined, typ)
+		assert.Equal(t, []bool{true, true}, unsentRows(b), typ)
+	}
+}
+
+// TestIngest_UnsentColumnOfAnUncuttableBody: the body read in one call is asked
+// about like any window.
+func TestIngest_UnsentColumnOfAnUncuttableBody(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, &discovery.TableSchema{Name: "ids", Columns: []discovery.Column{
+		{Name: "id", Type: "UInt64", Position: 1}, {Name: "s", Type: "String", Position: 2},
+	}})
+	tbl, err := eng.Table(tenant.Default, "ids")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	c, err := newCursor(FormatCSVWithNames, IngestOptions{Unsent: askUnsent("id", "UInt64")}, []byte("s,id\na,0\nb,\nc,113\n"))
+	require.NoError(t, err)
+	c.whole = true
+	b, err := tbl.ingestNext(c, nil)
+	require.NoError(t, err)
+	assert.True(t, c.done)
+	require.Empty(t, b.Declined)
+	assert.Equal(t, []bool{false, true, false}, unsentRows(b))
+}
+
 // TestIngest_UnsentColumnTheTableRefuses: where a CHECK, or an expression over
 // the column, refuses every value but a proper id, the second read does without
 // them. The constraint stays in force, and so does the role's column list.
@@ -205,7 +346,13 @@ func TestIngest_UnsentColumnAsksTheTable(t *testing.T) {
 	}})
 	tbl, err := eng.Table(tenant.Default, "ids")
 	require.NoError(t, err)
-	tbl.c.alone.compile = func() (*compiled, string) { return nil, "no" }
+	compile := tbl.c.alone.compile
+	tbl.c.alone.compile = func(only string) (*compiled, string) {
+		if only == "" {
+			return nil, "no"
+		}
+		return compile(only)
+	}
 	tbl.Release()
 	b, err := eng.IngestRole(t.Context(), tenant.Default, "ids", RoleShape{}, FormatJSONEachRow, IngestOptions{Unsent: askUnsent("id", "UInt64")}, []byte(`{"id":0}`+"\n"+`{"s":"a"}`))
 	require.NoError(t, err)
@@ -261,6 +408,8 @@ func TestCanAskUnsent(t *testing.T) {
 		{typ: "SimpleAggregateFunction(max, UInt64)", json: "0"},
 		{typ: `Enum8('it\'s, (one)' = 0, 'b\\' = 1)`, json: `"it's, (one)"`, tsv: "it's, (one)"},
 		{typ: "Enum16('a' = 0, 'b' = 300)", json: `"a"`, tsv: "a"},
+		{typ: `Enum8('a' = 0, 'b\tc\n\r\b\f\0' = 1)`, json: `"a"`, tsv: "a"},
+		{typ: `Enum8('b\tc\n\r\b\f\0' = 0, 'a' = 1)`, json: `"b\tc\n\r\b\f\u0000"`, csv: "\"b\tc\n\r\b\f\x00\"", tsv: `b\tc\n\r\b\f\0`},
 		{typ: "Array(UInt8)", json: "[]", csv: `"[]"`},
 		{typ: "Array(Array(Nullable(String)))", json: "[]", csv: `"[]"`},
 		{typ: `Array(Enum8('it\'s' = 0, 'b\\' = 1))`, json: "[]", csv: `"[]"`},
@@ -285,6 +434,10 @@ func TestCanAskUnsent(t *testing.T) {
 		t.Run(c.typ, func(t *testing.T) {
 			t.Parallel()
 			require.True(t, CanAskUnsent(c.typ))
+			for n := range 2 {
+				_, ok := unlikely(c.typ, asJSON, n)
+				require.True(t, ok)
+			}
 			eng := testEngine(t, &discovery.TableSchema{Name: "one", Columns: []discovery.Column{{Name: "id", Type: c.typ, Position: 1}, {Name: "s", Type: "String", Position: 2}}})
 			csv, tsv := cmp.Or(c.csv, c.json), cmp.Or(c.tsv, c.json)
 			if tsv == "-" {
@@ -308,7 +461,7 @@ func TestCanAskUnsent(t *testing.T) {
 			}
 		})
 	}
-	for _, typ := range []string{"AggregateFunction(sum, UInt8)", "Array(AggregateFunction(sum, UInt8))"} {
+	for _, typ := range []string{"AggregateFunction(sum, UInt8)", "Array(AggregateFunction(sum, UInt8))", `Enum8('a\q' = 0)`, `Enum8('a`} {
 		assert.False(t, CanAskUnsent(typ), typ)
 	}
 }
