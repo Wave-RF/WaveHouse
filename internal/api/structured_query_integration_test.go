@@ -467,6 +467,7 @@ func TestIntegration_NumberFiltersAgainstClickHouse(t *testing.T) {
 		{"a day after Date's last", "nk", filterOn("day", "lt", "2160-01-01"), idSpan(0, 39)},
 		{"since the epoch, as a number", "nk", filterOn("ts", "gt", n("0")), idSpan(1, 39)},
 		{"eight digits are seconds, as a number", "nk", filterOn("ts", "eq", n("20000000")), []int{1}},
+		{"eight digits are seconds, as a number in a list", "nk", filterOn("ts", "in", []any{n("20000000")}), []int{1}},
 		{"a sum past the Decimal's digits, below", "ns", filterOn("d", "gt", n("15000000")), []int{1}},
 		{"a sum past the Decimal's digits, above", "ns", filterOn("d", "lt", n("20000000.001")), []int{1, 2}},
 		{"a sum past the Decimal's digits, itself", "ns", filterOn("d", "eq", "19999999.98"), []int{1}},

@@ -216,6 +216,8 @@ func TestUnixSeconds(t *testing.T) {
 		b, err := (&BuildResult{SQL: "SELECT ?", Params: []any{conversionFor("DateTime").scalar(in)}}).Bind()
 		require.NoError(t, err)
 		assert.Equal(t, []string{want}, paramValues(b), "%v", in)
+		c := conversionFor("DateTime")
+		assert.Equal(t, []any{c.scalar(in).(convertedParam).Value}, c.elements([]any{in}), "%v in a list", in)
 	}
 }
 

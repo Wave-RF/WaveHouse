@@ -114,10 +114,16 @@ func (c conversion) compare(op string, v any) (string, any) {
 // its values. accurateCastOrNull refuses 1.0 for an integer, and truncates
 // 1.505 to a Decimal(9, 2)'s 1.50.
 func (c conversion) elements(vals []any) []any {
+	out := make([]any, 0, len(vals))
+	if c.kind == parseTime {
+		for _, v := range vals {
+			out = append(out, unixSeconds(v))
+		}
+		return out
+	}
 	if _, ranged := c.numberRange(); !ranged && !c.isFloat() {
 		return vals
 	}
-	out := make([]any, 0, len(vals))
 	for _, v := range vals {
 		op, val := c.compare("=", v)
 		if op != "=" {
