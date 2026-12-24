@@ -427,6 +427,48 @@ func TestVisible_FailsClosed(t *testing.T) {
 	})
 }
 
+// TestJSONColumnIsNeverCompared: a filter or an insert check on a column that
+// holds JSON is declined whatever its operator, and one on a column beside it
+// is answered as ever.
+func TestJSONColumnIsNeverCompared(t *testing.T) {
+	eng := testEngine(t, &discovery.TableSchema{Name: "docs", Columns: []discovery.Column{
+		{Name: "id", Type: "UInt32", Position: 1},
+		{Name: "doc", Type: "JSON", Position: 2},
+		{Name: "typed", Type: "JSON(max_dynamic_paths=8, a Int64)", Position: 3},
+		{Name: "docs", Type: "Array(JSON)", Position: 4},
+		{Name: "either", Type: "Variant(Int64, JSON)", Position: 5},
+		{Name: "kind", Type: "Enum8('JSON' = 1, 'text' = 2)", Position: 6},
+	}})
+	tbl, err := eng.Table(tenant.Default, "docs")
+	require.NoError(t, err)
+	defer tbl.Release()
+	const line = `[1,{"a":1},{"a":1},[{"a":1}],{"a":1},"JSON"]`
+	row, err := tbl.ParseRow(tbl.WireColumns, []byte(line))
+	require.NoError(t, err)
+	defer row.Close()
+
+	body := []byte(`{"id":1,"doc":{"a":1},"typed":{"a":1},"docs":[{"a":1}],"either":{"a":1},"kind":"JSON"}`)
+	for _, col := range []string{"doc", "typed", "docs", "either"} {
+		for _, op := range []string{"=", "!=", ">", "<", "in"} {
+			for _, v := range []string{`{"a":1}`, `{"a":2}`, `[{"a":1}]`, "x"} {
+				p := Predicate{Column: col, Op: op, Values: []string{v}}
+				ok, reason := row.VisibleWithReason([]Predicate{{Column: "id", Op: "=", Values: []string{"1"}}, p})
+				assert.False(t, ok, "%s %s %s", col, op, v)
+				assert.Equal(t, ReasonDecline, reason, "%s %s %s", col, op, v)
+
+				batch, err := tbl.Ingest(FormatJSONEachRow, body, p)
+				require.NoError(t, err)
+				assert.Equal(t, []string{ReasonDecline}, checkReasons(t, batch), "check %s %s %s", col, op, v)
+			}
+		}
+	}
+
+	assert.True(t, row.Visible([]Predicate{
+		{Column: "id", Op: "=", Values: []string{"1"}},
+		{Column: "kind", Op: "=", Values: []string{"JSON"}},
+	}), "an enum's name is not its type")
+}
+
 func TestVisibleWithReason_LabelsTheCause(t *testing.T) {
 	tbl, row := parsedRow(t)
 

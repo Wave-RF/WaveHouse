@@ -147,7 +147,7 @@ func (r *Row) VisibleWithReason(preds []Predicate) (bool, string) {
 	if len(preds) == 0 {
 		return true, ""
 	}
-	if r.block == nil {
+	if r.block == nil || r.table.comparesWhole(preds) {
 		return false, ReasonDecline
 	}
 	expr, params, ok := r.table.render(preds)
@@ -296,6 +296,13 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 		}
 	}
 	return b.String(), params, true
+}
+
+// comparesWhole reports whether a predicate compares a column that holds JSON.
+// The stream and the insert checks answer no such predicate, whatever its
+// operator: a filter names a column, so it could only compare the whole value.
+func (t *Table) comparesWhole(preds []Predicate) bool {
+	return slices.ContainsFunc(preds, func(p Predicate) bool { return t.cols[p.Column].json })
 }
 
 // filterFor returns the compiled handle for this expression and parameter set,

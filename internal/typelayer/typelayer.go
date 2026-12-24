@@ -23,6 +23,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -874,6 +875,16 @@ type filterColumn struct {
 	ident  string // lib.QuoteIdentifier's spelling
 	claims chsql.ClaimType
 	list   bool // an `in` list binds as one array (chsql.ListType)
+	json   bool // the type is or holds JSON (comparesWhole)
+}
+
+// typeWords matches the words of a type's spelling, each quoted name as one.
+var typeWords = regexp.MustCompile("'(?:[^'\\\\]|\\\\.)*'|`(?:[^`\\\\]|\\\\.)*`|\\w+")
+
+// holdsJSON reports whether a column of colType is JSON or has it inside, as a
+// Variant or an Array may.
+func holdsJSON(colType string) bool {
+	return slices.Contains(typeWords.FindAllString(colType, -1), "JSON")
 }
 
 // declaredColumns maps every column name the compiled schema knows, of every
@@ -891,7 +902,7 @@ func declaredColumns(lib *chtypes.Library, desc []chtypes.Column, tz string) (ma
 		if err != nil {
 			return nil, fmt.Sprintf("cannot quote column %q: %s", c.Name, err)
 		}
-		m[c.Name] = filterColumn{ident: q, claims: chsql.ClaimTypeOf(chsql.WithZone(c.Type, tz)), list: chsql.ListType(c.Type)}
+		m[c.Name] = filterColumn{ident: q, claims: chsql.ClaimTypeOf(chsql.WithZone(c.Type, tz)), list: chsql.ListType(c.Type), json: holdsJSON(c.Type)}
 	}
 	return m, ""
 }

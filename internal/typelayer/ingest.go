@@ -423,6 +423,9 @@ func (t *Table) checkFilter(checks []Predicate) *checkState {
 	if len(checks) == 0 {
 		return &checkState{}
 	}
+	if t.comparesWhole(checks) {
+		return &checkState{uniform: ReasonDecline, cause: "the check compares a JSON column, which no check may"}
+	}
 	expr, params, ok := t.render(checks)
 	if !ok {
 		return &checkState{uniform: ReasonFilter, cause: "the check names an unknown column or operator, or no value its column can hold"}
