@@ -280,7 +280,11 @@ func (t ClaimType) local(text, fraction string) placed {
 		return placed{}
 	}
 	cut, exact := t.cut(fraction)
-	p := placed{value: t.spell(text, cut), exact: exact, ok: true}
+	// 26.3 writes an instant outside 1900 to 2299 in UTC as the nearest one
+	// inside, so a row a check admits for its claim could be stored as another
+	// time. A zone puts part of these two days there, so a claim on one only orders.
+	edge := t.kind == claimDateTime64 && (text < "1900-01-02" || text >= "2299-12-31")
+	p := placed{value: t.spell(text, cut), exact: exact && !edge, ok: true}
 	switch {
 	case day.Year() < 1900:
 		p.side = -1

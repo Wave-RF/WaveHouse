@@ -233,6 +233,7 @@ type place struct {
 
 func isRow(i int) place   { return place{i, i + 1, true} }
 func nearRow(i int) place { return place{i, i + 1, false} } // a digit past the column's scale
+func edgeRow(i int) place { return nearRow(i) }             // on the first or the last day a DateTime64 can hold
 func before(i int) place  { return place{i, i, true} }
 func outside(i int) place { return place{i, i, false} } // before(i), out of the column's range
 
@@ -323,11 +324,18 @@ func TestClaim_ComparesAsTheValueItNames(t *testing.T) {
 			"2026-03-29 01:30:00": isRow(0), "2026-03-29 02:30:00": noPlace, "2026-03-29 03:30:00": isRow(1), "2026-10-25 02:30:00": isRow(2), "2026-10-25T02:30:00+01:00": isRow(3), "1792891800": isRow(3), "2026-10-25 03:00:00": before(4),
 		}},
 		"DateTime64(3, 'UTC')": {[]string{`"1900-01-01 00:00:00"`, `"1900-01-01 12:00:00"`, `"2026-06-21 04:00:00.123"`, `"2299-12-31 23:59:59.999"`}, map[string]place{
-			"1900-01-01 00:00:00": isRow(0), "1900-01-01": isRow(0), "1900-01-01 12:00:00.000": isRow(1), "2299-12-31 23:59:59.999": isRow(3),
+			"1900-01-01 00:00:00": edgeRow(0), "1900-01-01": edgeRow(0), "1900-01-01 12:00:00.000": edgeRow(1), "2299-12-31 23:59:59.999": edgeRow(3),
 			"2026-06-21 04:00:00.123": isRow(2), "2026-06-21 04:00:00.1230": isRow(2), "1782014400.123": isRow(2), "2026-06-21T04:00:00.123Z": isRow(2),
 			"1899-12-31 23:59:59": outside(0), "1899-12-31 12:00:00": outside(0), "1800-01-01 00:00:00": outside(0), "0001-01-01": outside(0), "1800-01-01T00:00:00Z": outside(0),
-			"1900-01-01 00:00:01": before(1), "1970-01-01 00:00:00": before(2), "0000000000": before(2), "1782014400": before(2), "2300-01-01 00:00:00": outside(4), "9999-12-31 23:59:59": outside(4),
+			"1900-01-01 00:00:01": outside(1), "1900-01-02": before(2), "2299-12-30 23:59:59": before(3), "2299-12-31": outside(3), "1970-01-01 00:00:00": before(2), "0000000000": before(2), "1782014400": before(2), "2300-01-01 00:00:00": outside(4), "9999-12-31 23:59:59": outside(4),
 			"2026-06-21 04:00:00.1239": nearRow(2), "1782014400.1239": nearRow(2), "1782014400123": noPlace, " 1782014400123456": noPlace, "1969-12-31T23:59:59Z": noPlace, "": noPlace,
+		}},
+		// 26.3 would store midnight on 1 January as 05:21:10 there, and the year's last hours in Los Angeles as 15:59:59.999.
+		"DateTime64(3, 'Asia/Kolkata')": {[]string{`"1900-01-01 12:00:00"`, `"1900-01-01 18:00:00"`}, map[string]place{
+			"1900-01-01": outside(0), "1900-01-01 00:00:00": outside(0), "1900-01-01 12:00:00": edgeRow(0), "1900-01-01 13:00:00": outside(1), "1900-01-02 00:00:00": before(2),
+		}},
+		"DateTime64(3, 'America/Los_Angeles')": {[]string{`"2299-12-31 06:00:00"`, `"2299-12-31 12:00:00"`}, map[string]place{
+			"2299-12-30 23:59:59.999": before(0), "2299-12-31 11:00:00": outside(1), "2299-12-31 12:00:00": edgeRow(1), "2299-12-31 23:59:59.999": outside(2),
 		}},
 		"DateTime64(9, 'UTC')": {[]string{`"1970-01-01 00:00:00"`, `"2262-04-11 23:47:16.854775807"`}, map[string]place{
 			"1970-01-01 00:00:00": isRow(0), "2262-04-11 23:47:16.854775807": isRow(1), "9223372036.854775807": isRow(1), "2262-04-11 23:47:16.854775806": before(1),
