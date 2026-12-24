@@ -209,6 +209,9 @@ func verdictBool(v chtypes.Verdict) (bool, string) {
 	}
 }
 
+// listItem names one value of an `_in` list inside the lambda that casts it.
+const listItem = "wavehouse_list_item"
+
 // render builds the AND-joined expression and the parameter map.
 //
 // Every value binds as text, a {pN:String} parameter, whatever the column's
@@ -277,8 +280,8 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 				n++
 				params[name] = chsql.ArrayParam(values)
 				arg := "{" + name + ":Array(String)}"
-				if cast := col.claims.Cast("x", true); cast != "x" {
-					arg = "arrayMap(x -> " + cast + ", " + arg + ")"
+				if cast := col.claims.Cast(listItem, true); cast != listItem {
+					arg = "arrayMap(" + listItem + " -> " + cast + ", " + arg + ")"
 				}
 				b.WriteString(" IN " + arg)
 				continue

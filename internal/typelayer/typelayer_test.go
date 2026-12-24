@@ -225,7 +225,7 @@ func TestRender_QuotesIdentifiersAndBindsEveryValue(t *testing.T) {
 	// which always quotes. Every value is a bound {pN:String} parameter, never
 	// text; on an integer column (id is UInt8 here) each one is compared
 	// through the strict cast, element by element.
-	assert.Equal(t, "`name` = {p0:String} AND `id` IN arrayMap(x -> "+chsql.StrictInt("x", "UInt8")+", {p1:Array(String)})", expr)
+	assert.Equal(t, "`name` = {p0:String} AND `id` IN arrayMap("+listItem+" -> "+chsql.StrictInt(listItem, "UInt8")+", {p1:Array(String)})", expr)
 	assert.Equal(t, map[string]string{"p0": "acme", "p1": "['1','7']"}, params)
 
 	hostile := Predicate{Column: "name", Op: "=", Values: []string{"' OR 1=1 --"}}
@@ -261,9 +261,9 @@ func TestRender_BindsThroughTheStrictCast(t *testing.T) {
 		assert.Equal(t, "`name` "+op+" {p0:String}", expr)
 	}
 	expr, _ := renderExpr(t, tbl, Predicate{Column: "created", Op: "in", Values: []string{"2026-06-21 04:00:00"}})
-	assert.Equal(t, "`created` IN arrayMap(x -> "+chsql.ClaimTypeOf("DateTime('UTC')").Cast("x", true)+", {p0:Array(String)})", expr)
+	assert.Equal(t, "`created` IN arrayMap("+listItem+" -> "+chsql.ClaimTypeOf("DateTime('UTC')").Cast(listItem, true)+", {p0:Array(String)})", expr)
 	expr, params := renderExpr(t, tbl, Predicate{Column: "score", Op: "in", Values: []string{"1", "2", "3"}})
-	assert.Equal(t, "`score` IN arrayMap(x -> "+chsql.StrictInt("x", "Int32")+", {p0:Array(String)})", expr)
+	assert.Equal(t, "`score` IN arrayMap("+listItem+" -> "+chsql.StrictInt(listItem, "Int32")+", {p0:Array(String)})", expr)
 	assert.Equal(t, map[string]string{"p0": "['1','2','3']"}, params)
 
 	// The MATERIALIZED UInt16 column is declared too, so a filter over it is
