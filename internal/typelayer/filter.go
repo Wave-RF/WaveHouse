@@ -72,7 +72,7 @@ type filterVerdict struct {
 // ErrColumnsDrift: no INSERT could store that row in this table.
 func (t *Table) ParseRow(columns []string, row []byte) (*Row, error) {
 	if t.c == nil {
-		return nil, &Unavailable{Tenant: t.tenant, Table: t.Name, Cause: t.cause}
+		return nil, t.unavailable()
 	}
 	opts := []chtypes.BlockOption{chtypes.WithSettings(InsertSettings())}
 	if !slices.Equal(columns, t.WireColumns) {
@@ -343,12 +343,21 @@ func (t *Table) filterFor(expr string, params map[string]string) *chtypes.Filter
 }
 
 // compileFilter compiles one filter, nil when it will not compile. It names no
-// zone, so its WHERE runs in the zone of the server the schema compiled on.
+// zone, so its WHERE runs in the zone of the server the schema compiled on. A
+// failure is a WARN, at most one a minute per table: a token's claim can cause
+// one (an empty string against a DateTime64), once for each value it takes.
+// The line has the error's code, not its message, which quotes that value.
 func (t *Table) compileFilter(expr string, params map[string]string) *chtypes.Filter {
 	f, err := t.c.schema.CompileFilter(expr, chtypes.WithFilterParams(params))
 	if err != nil {
-		slog.Error("row filter will not compile; withholding every row for it",
-			"tenant", t.tenant, "table", t.Name, "generation", t.Generation, "expr", expr, "error", err)
+		base := t
+		if t.role != nil {
+			base = t.role.base
+		}
+		if base.notices.Due("filter") {
+			slog.Warn("row filter will not compile; withholding every row for it",
+				"tenant", t.tenant, "table", t.Name, "generation", t.Generation, "expr", expr, "error", callCode(err))
+		}
 		return nil
 	}
 	return f

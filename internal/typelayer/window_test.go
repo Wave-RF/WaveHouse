@@ -719,64 +719,116 @@ func TestIngestRole_LongBodiesAreCounted(t *testing.T) {
 	}
 }
 
+// ingestAnswer is what a body paused by pauseBetweenWindows came to.
+type ingestAnswer struct {
+	rows int
+	err  error
+}
+
+// pauseBetweenWindows starts reading a 50-record body, two records a window,
+// and holds its engine's only parse slot between two of its windows until
+// resume.
+func pauseBetweenWindows(ctx context.Context, t *testing.T, eng *Engine, limit time.Duration) (resume func(), done <-chan ingestAnswer) {
+	t.Helper()
+	eng.slots = make(chan struct{}, 1)
+	// The first window waits for this slot. Queueing for the next turn behind
+	// it takes the slot between the body's first windows.
+	eng.slots <- struct{}{}
+	answers := make(chan ingestAnswer, 1)
+	go func() {
+		b, err := eng.IngestRole(ctx, tenant.Default, "pair", RoleShape{}, FormatJSONEachRow,
+			IngestOptions{Window: Limits{Bytes: 1 << 30, Records: 2}, TimeLimit: limit}, pairBody(50))
+		answers <- ingestAnswer{len(b.Rows), err}
+	}()
+	require.Eventually(t, func() bool { return len(eng.long) == 1 }, 5*time.Second, 100*time.Microsecond)
+	time.Sleep(slotWait / 5) // let the body reach the queue first
+	turn := make(chan error, 1)
+	go func() { turn <- take(ctx, eng.slots, 0, nil) }()
+	time.Sleep(slotWait / 5)
+	<-eng.slots
+	require.NoError(t, <-turn)
+	require.Len(t, eng.long, 1, "the body is between two windows")
+	return func() { <-eng.slots }, answers
+}
+
 // TestIngestRole_WaitsBetweenWindows: a body that has started waits for its
 // next slot as long as it takes. The wait is neither refused as busy nor
 // counted against the time limit, and only the caller's context ends it.
 func TestIngestRole_WaitsBetweenWindows(t *testing.T) {
 	t.Parallel()
 	const limit = 500 * time.Millisecond
-	for _, tt := range []struct {
-		name   string
-		cancel bool
+	t.Run("until a slot frees", func(t *testing.T) {
+		t.Parallel()
+		resume, done := pauseBetweenWindows(context.Background(), t, testEngine(t, pairTable()), limit)
+		select {
+		case got := <-done:
+			t.Fatalf("answered without a slot: %+v", got)
+		case <-time.After(limit + slotWait):
+		}
+		resume()
+		got := <-done
+		require.NoError(t, got.err)
+		assert.Equal(t, 50, got.rows)
+	})
+	t.Run("until the caller goes away", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, done := pauseBetweenWindows(ctx, t, testEngine(t, pairTable()), limit)
+		cancel()
+		got := <-done
+		require.ErrorIs(t, got.err, context.Canceled)
+		assert.Zero(t, got.rows)
+	})
+}
+
+// TestIngestRole_RecompiledBetweenWindows: a schema change between two of a
+// body's windows is ErrRecompiled, not an outage, and the same body is read
+// under the new schema the next time.
+func TestIngestRole_RecompiledBetweenWindows(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, pairTable())
+	resume, done := pauseBetweenWindows(context.Background(), t, eng, 0)
+	changed := pairTable()
+	changed.Columns = append(changed.Columns, discovery.Column{Name: "extra", Type: "String", Position: uint64(len(changed.Columns) + 1)})
+	eng.Bind(tenant.Default, testServerVersion, "UTC", []*discovery.TableSchema{changed})
+	resume()
+	got := <-done
+	require.ErrorIs(t, got.err, ErrRecompiled)
+	assert.False(t, IsUnavailable(got.err))
+	assert.Zero(t, got.rows)
+
+	b, err := eng.IngestRole(context.Background(), tenant.Default, "pair", RoleShape{}, FormatJSONEachRow, IngestOptions{}, pairBody(50))
+	require.NoError(t, err)
+	assert.Len(t, b.Rows, 50)
+	assert.Contains(t, b.Columns, "extra")
+}
+
+// TestCallAnswer: what a parse call chtypes would not run is to the body.
+func TestCallAnswer(t *testing.T) {
+	t.Parallel()
+	call := chtypes.CallError{Message: "no such thing", Reason: "option-not-implemented"}
+	refused, internal := &RoleRefused{Cause: "c"}, &chtypes.InternalError{CallError: call}
+	tests := []struct {
+		name     string
+		err      error
+		declined string
+		want     error // nil: no error
 	}{
-		{"until a slot frees", false},
-		{"until the caller goes away", true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			eng := testEngine(t, pairTable())
-			eng.slots = make(chan struct{}, 1)
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			// The first window waits for this slot. Queueing for the next turn
-			// behind it takes the slot between the body's first windows.
-			eng.slots <- struct{}{}
-			type answer struct {
-				rows int
-				err  error
-			}
-			done := make(chan answer, 1)
-			go func() {
-				b, err := eng.IngestRole(ctx, tenant.Default, "pair", RoleShape{}, FormatJSONEachRow,
-					IngestOptions{Window: Limits{Bytes: 1 << 30, Records: 2}, TimeLimit: limit}, pairBody(50))
-				done <- answer{len(b.Rows), err}
-			}()
-			require.Eventually(t, func() bool { return len(eng.long) == 1 }, 5*time.Second, 100*time.Microsecond)
-			time.Sleep(slotWait / 5) // let the body reach the queue first
-			turn := make(chan error, 1)
-			go func() { turn <- take(context.Background(), eng.slots, 0, nil) }()
-			time.Sleep(slotWait / 5)
-			<-eng.slots
-			require.NoError(t, <-turn)
-			require.Len(t, eng.long, 1, "the body is between two windows")
-
-			if tt.cancel {
-				cancel()
-				got := <-done
-				require.ErrorIs(t, got.err, context.Canceled)
-				assert.Zero(t, got.rows)
-				return
-			}
-			select {
-			case got := <-done:
-				t.Fatalf("answered without a slot: %+v", got)
-			case <-time.After(limit + slotWait):
-			}
-			<-eng.slots
-			got := <-done
-			require.NoError(t, got.err)
-			assert.Equal(t, 50, got.rows)
-		})
+		{"unsupported is a decline", &chtypes.UnsupportedError{CallError: call}, "no such thing (reason option-not-implemented)", nil},
+		{"a schema error is a refused call", &chtypes.SchemaError{CallError: call}, "", ErrCallRefused},
+		{"a usage error is a refused call", &chtypes.UsageError{CallError: call}, "", ErrCallRefused},
+		{"a role's refusal stays one", refused, "", refused},
+		{"a library fault stays one", internal, "", internal},
+	}
+	for _, tt := range tests {
+		b, err := callAnswer(tt.err)
+		assert.Equal(t, tt.declined, b.Declined, tt.name)
+		if tt.want == nil {
+			require.NoError(t, err, tt.name)
+			continue
+		}
+		require.ErrorIs(t, err, tt.want, tt.name)
+		require.ErrorIs(t, err, tt.err, "%s: the cause is kept", tt.name)
 	}
 }

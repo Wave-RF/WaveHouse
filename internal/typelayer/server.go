@@ -27,25 +27,29 @@ import (
 // why the tenant cannot be served: no loadable artifact for the line (the
 // SDK's own message, with its CHTYPES_ARTIFACT_* code), or a fetch that failed
 // or a cache chtypes cannot use, unwritable or unreadable after boot
-// (fetchCause). A failed fetch is retried by the tenant's next Bind.
-func (e *Engine) openLine(serverVersion string) (*chtypes.Library, string) {
+// (fetchCause). The tenant's next Bind tries again. standing is
+// Unavailable.Standing: with autofetch off nothing installs a line but an
+// operator, and with it on the registry may answer that chtypes publishes no
+// such line, which is not a fetch that failed.
+func (e *Engine) openLine(serverVersion string) (lib *chtypes.Library, cause string, standing bool) {
 	line := versionLine(serverVersion)
 	if lib, ok := e.libs.Load(line); ok {
-		return lib.(*chtypes.Library), ""
+		return lib.(*chtypes.Library), "", false
 	}
 	missing := installedCause(e.reg, line)
 	if missing != "" && !e.autoFetch {
-		return nil, missing
+		return nil, missing, true
 	}
 	lib, err := e.open(e.ctx, line)
 	if err != nil {
+		cause = err.Error()
 		if missing != "" && installedCause(e.reg, line) != "" {
-			return nil, fetchCause(line, err)
+			cause = fetchCause(line, err)
 		}
-		return nil, err.Error()
+		return nil, cause, !e.autoFetch || errors.Is(err, chtypes.ErrArtifactUnpublished)
 	}
 	e.libs.Store(line, lib)
-	return lib, ""
+	return lib, "", false
 }
 
 // newServer describes the tenant's server to lib: its zone, and nothing else.

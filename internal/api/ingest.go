@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Wave-RF/WaveHouse/internal/auth"
@@ -86,12 +85,10 @@ type IngestHandler struct {
 	// window overrides ingestWindow when > 0, for tests and benchmarks.
 	window int
 
-	// noticeMu guards noticeLast, the last time each rate-limited notice was
-	// logged. A tenant or table the type layer cannot serve, or a policy whose
-	// injected literal will not compile, is a standing condition: one line per
-	// request would bury the rest of the log under it.
-	noticeMu   sync.Mutex
-	noticeLast map[string]time.Time
+	// notices rate-limits the lines a standing condition (a table the type
+	// layer cannot serve, a policy it cannot enforce) or a client repeating one
+	// body would otherwise write per request.
+	notices observability.Notices
 }
 
 // DedupePublisher is the part of the dedupe stage the handler uses.
@@ -114,6 +111,7 @@ func zeroIngestCounters() {
 		resultQueued, resultInvalidBody, resultDeclined, resultForbidden,
 		resultMissingID, resultQueueFull, resultQueueUnavailable,
 		resultPublishFailed, resultRecordsCanceled))...)
+	observability.ZeroCounter(ingestRefusals, carries, observability.LabelSets(observability.Values("reason", refusalReasons...))...)
 	observability.ZeroCounter(dedupeMissingIDCounter, carries)
 }
 
@@ -172,7 +170,7 @@ type recordReject struct {
 // broker (503, mq.ErrUnavailable), a publish/marshal failure (500), a type
 // layer that cannot judge the tenant's table (503).
 //
-// Three are not, and retrying any of them unchanged cannot help:
+// Four are not, and retrying any of them unchanged cannot help:
 //   - An insert grant that resolved for the other operation is a 403 and a
 //     caller/config bug. It aborts rather than rejecting per record because the
 //     grant is resolved ONCE per request, so it is true for every record or
@@ -184,8 +182,11 @@ type recordReject struct {
 //     the format does not allow, a header-format header naming a column the
 //     table or the role lacks or one twice. The message names the record the
 //     reader failed on. Nothing is published, records before it included.
-//   - A role whose insert shape cannot be enforced on the table is a 500
-//     marked not retryable (see roleRefusedAbort).
+//   - A role whose insert shape cannot be enforced on the table, or a parse
+//     call chtypes refuses, is a 500 marked not retryable (see
+//     roleRefusedAbort).
+//   - A type layer outage only an operator can end is a 503 marked not
+//     retryable (see unavailableAbort).
 //
 // A body the type layer declined as a whole — a shape chtypes does not
 // support — is a 422: no verdict on the data, and retrying it unchanged gets
@@ -202,6 +203,7 @@ type requestAbort struct {
 	// SDK retries every 5xx unless the body says otherwise.
 	Retryable *bool
 	Result    string // the result on wavehouse_ingest_records_total of each record it refuses
+	Refusal   string // the reason on wavehouse_ingest_refusals_total, when no record is counted
 	// Final marks a Result already decided with the client's state when the
 	// call failed, which countRecords keeps rather than reading the context
 	// again (#947).
@@ -287,6 +289,7 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		claims, _ := auth.ClaimsFromContext(ctx)
 		perms = policy.Evaluate(p, role, table, "insert", claims)
 		if !perms.Allowed {
+			countRefusal(ctx, table, refusalForbidden)
 			writeAuthzDenied(w, r, role, nil,
 				slog.String("gate", "policy"),
 				slog.String("table", table),
@@ -334,6 +337,7 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			slog.WarnContext(ctx, "ingest content-type not declared or not supported",
 				"content_types", decls, "table", table)
 		}
+		countRefusal(ctx, table, refusalContentType)
 		writeJSONError(w, http.StatusUnsupportedMediaType, contentTypeMessage(decls, conflicting))
 		return
 	}
@@ -343,7 +347,7 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	// the answer, so there is no reason to buffer up to 16 MiB of it. The handle
 	// is not held across the read — a slow upload must not hold off a rebind.
 	if abort := h.typesReady(ctx, store.Tenant(), table); abort != nil {
-		writeAbort(ctx, w, abort)
+		refuse(ctx, w, table, abort)
 		return
 	}
 
@@ -363,8 +367,10 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	defer putBodyBuffer(body)
 	if _, err := body.ReadFrom(r.Body); err != nil {
 		if writeMaxBytesError(w, err, reqCap) {
+			countRefusal(ctx, table, refusalTooLarge)
 			return
 		}
+		countRefusal(ctx, table, refusalUnreadable)
 		slog.WarnContext(ctx, "ingest body read failed", "error", err, "table", table)
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
@@ -376,8 +382,7 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	// to decide, and it decides the response shape, never the format.
 	first, ok := firstNonSpace(body.Bytes())
 	if !ok {
-		slog.WarnContext(ctx, "empty ingest body", "table", table, "format", format.String())
-		writeJSONError(w, http.StatusBadRequest, emptyBodyMessage(format))
+		writeEmptyBody(ctx, w, table, format)
 		return
 	}
 	// A JSON array goes to ClickHouse's reader as sent: it reads the array
@@ -392,7 +397,7 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	guard := h.policyCheckGuard(ctx, table, role, schema, perms)
 	shape, preds, checkColumns, abort := h.insertShape(ctx, table, role, schema, perms, guard)
 	if abort != nil {
-		writeAbort(ctx, w, abort)
+		refuse(ctx, w, table, abort)
 		return
 	}
 
@@ -401,7 +406,7 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		checkColumns: checkColumns, checkGuard: guard,
 	}
 	if abort := h.judge(ctx, run, shape, format, body.Bytes(), preds); abort != nil {
-		writeAbort(ctx, w, abort)
+		refuse(ctx, w, table, abort)
 		return
 	}
 
@@ -409,7 +414,30 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		h.writeBatch(ctx, w, run)
 		return
 	}
+	if run.records == 0 {
+		// `;`, which ClickHouse's reader takes as the end of the data: an
+		// INSERT of no rows, which is no record to answer for either.
+		writeEmptyBody(ctx, w, table, format)
+		return
+	}
 	h.writeSingle(ctx, w, run)
+}
+
+// writeEmptyBody answers a request whose body holds no record.
+func writeEmptyBody(ctx context.Context, w http.ResponseWriter, table string, format IngestFormat) {
+	slog.WarnContext(ctx, "empty ingest body", "table", table, "format", format.String())
+	countRefusal(ctx, table, refusalEmpty)
+	writeJSONError(w, http.StatusBadRequest, emptyBodyMessage(format))
+}
+
+// refuse answers a request refused before any of its records was published,
+// counting it on wavehouse_ingest_refusals_total unless its records were
+// counted (abort.Refusal).
+func refuse(ctx context.Context, w http.ResponseWriter, table string, abort *requestAbort) {
+	if abort.Refusal != "" {
+		countRefusal(ctx, table, abort.Refusal)
+	}
+	writeAbort(ctx, w, abort)
 }
 
 // typesReady answers whether the type layer can judge table for tenant id now,
@@ -420,7 +448,7 @@ func (h *IngestHandler) typesReady(ctx context.Context, id tenant.ID, table stri
 		// cannot mean "accept anything" — the same fail-closed direction the
 		// stream's row evaluator takes.
 		h.logUnavailable(ctx, id, table, "no type layer is wired")
-		return unavailableAbort()
+		return unavailableAbort(true)
 	}
 	tbl, err := h.Types.Table(id, table)
 	if err != nil {
@@ -453,16 +481,14 @@ func (h *IngestHandler) typesReady(ctx context.Context, id tenant.ID, table stri
 // refusal of the role's shape is a standing condition of its policy and the
 // table's schema, not an outage (roleRefusedAbort).
 //
-// A Go-level failure is an unavailable handle (the type layer's outage, a
-// 503 the caller can retry unchanged) or ours, and neither is the caller's
-// record to fix. A body ClickHouse refused is the caller's to fix, and is a
-// 400 with its code and the record it failed on; a body chtypes declined, or
-// one still being read past the tenant's time limit, is a 422.
+// A Go-level failure is not the caller's record to fix (engineAbort). A body
+// ClickHouse refused is, and is a 400 with its code and the record it failed
+// on; a body chtypes declined is a 422.
 func (h *IngestHandler) judge(ctx context.Context, run *ingestRun, shape typelayer.RoleShape, format IngestFormat, body []byte, preds []policy.Predicate) *requestAbort {
 	id := run.store.Tenant()
 	if h.Types == nil {
 		h.logUnavailable(ctx, id, run.table, "no type layer is wired")
-		return unavailableAbort()
+		return unavailableAbort(true)
 	}
 	opts := format.options()
 	opts.Now = run.now
@@ -474,49 +500,14 @@ func (h *IngestHandler) judge(ctx context.Context, run *ingestRun, shape typelay
 		cause := err
 		batch, err = h.ingestAs(ctx, id, run.table, typelayer.RoleShape{Columns: shape.Columns}, format, opts, body, preds)
 		// A bare shape refused too was never the defaults' fault; that refusal stands.
-		if _, still := errors.AsType[*typelayer.RoleRefused](err); !still && h.noticeDue("inject:"+id.String()+"/"+run.table) {
+		if _, still := errors.AsType[*typelayer.RoleRefused](err); !still && h.notices.Due("inject:"+id.String()+"/"+run.table) {
 			slog.WarnContext(ctx, "the role's insert check values cannot be used as column defaults; "+
 				"serving it without them, so records omitting those columns fail the check",
 				"tenant", id, "table", run.table, "columns", slices.Sorted(maps.Keys(shape.Defaults)), "cause", cause.Error())
 		}
 	}
 	if err != nil {
-		if refused, ok := errors.AsType[*typelayer.RoleRefused](err); ok {
-			if h.noticeDue("refused:" + id.String() + "/" + run.table) {
-				slog.ErrorContext(ctx, "ingest refused: the role's insert permissions cannot be enforced on this table",
-					"tenant", id, "table", run.table, "cause", refused.Cause)
-			}
-			return roleRefusedAbort()
-		}
-		if typelayer.IsUnavailable(err) {
-			return h.typesFailed(ctx, id, run.table, err)
-		}
-		if errors.Is(err, typelayer.ErrBusy) {
-			if h.noticeDue("busy:" + id.String()) {
-				slog.WarnContext(ctx, "ingest refused: validation is busy", "tenant", id, "table", run.table, "error", err)
-			}
-			return busyAbort(err)
-		}
-		if errors.Is(err, typelayer.ErrTimeLimit) {
-			// The tenant's table or data is why, so a WARN, not an ERROR.
-			if h.noticeDue("time limit:" + id.String() + "/" + run.table) {
-				slog.WarnContext(ctx, "ingest refused: validating the body took longer than its time limit",
-					"tenant", id, "table", run.table, "limit", opts.TimeLimit)
-			}
-			return timeLimitAbort(opts.TimeLimit)
-		}
-		if clientGone(ctx) {
-			return clientClosedAbort()
-		}
-		if ctx.Err() != nil {
-			// The request's deadline passed, waiting for a parse slot or
-			// between windows. The deadline is the server's, so the request
-			// counts as its failure, but not as the engine's: no ERROR.
-			slog.DebugContext(ctx, "record validation stopped: request context ended", "error", err, "table", run.table)
-			return &requestAbort{Status: http.StatusInternalServerError, Message: "validation failed"}
-		}
-		slog.ErrorContext(ctx, "record validation failed", "error", err, "table", run.table)
-		return &requestAbort{Status: http.StatusInternalServerError, Message: "validation failed"}
+		return h.engineAbort(ctx, id, run.table, opts.TimeLimit, err)
 	}
 	if r := batch.Refused; r != nil {
 		slog.WarnContext(ctx, "ingest body refused by the parser", "error", r.Message,
@@ -530,15 +521,79 @@ func (h *IngestHandler) judge(ctx context.Context, run *ingestRun, shape typelay
 		return &requestAbort{Status: http.StatusBadRequest, Message: msg, Code: codeCHRejected, ExceptionCode: r.Code}
 	}
 	if batch.Declined != "" {
-		// Not a verdict on the data, so not a 400; nothing is published.
-		slog.ErrorContext(ctx, "validation engine declined the body", "reason", batch.Declined, "table", run.table)
-		return &requestAbort{Status: http.StatusUnprocessableEntity, Message: "validation engine declined: " + batch.Declined}
+		// Not a verdict on the data, so not a 400; nothing is published. The
+		// client's body is why, so a WARN.
+		if h.notices.Due("declined body:" + id.String() + "/" + run.table) {
+			slog.WarnContext(ctx, "validation engine declined the body", "tenant", id, "table", run.table, "reason", batch.Declined)
+		}
+		return &requestAbort{
+			Status: http.StatusUnprocessableEntity, Message: "validation engine declined: " + batch.Declined,
+			Refusal: refusalDeclined,
+		}
 	}
 	run.batch = batch
 	run.wire = batch.Columns
 	// The record count is chtypes' own: a blank NDJSON line is nothing.
 	run.records = len(batch.Rows)
 	return nil
+}
+
+// engineAbort is the answer for a body the type layer returned err for: no
+// verdict on the data, whatever the cause. Each line is rate-limited, since a
+// client can send the same body again at once. ERROR is for the engine's or the
+// policy's own fault; what a client or load brings about is a WARN.
+func (h *IngestHandler) engineAbort(ctx context.Context, id tenant.ID, table string, limit time.Duration, err error) *requestAbort {
+	key := id.String() + "/" + table
+	if refused, ok := errors.AsType[*typelayer.RoleRefused](err); ok {
+		if h.notices.Due("refused:" + key) {
+			slog.ErrorContext(ctx, "ingest refused: the role's insert permissions cannot be enforced on this table",
+				"tenant", id, "table", table, "cause", refused.Cause)
+		}
+		return roleRefusedAbort()
+	}
+	switch {
+	case typelayer.IsUnavailable(err):
+		return h.typesFailed(ctx, id, table, err)
+	case errors.Is(err, typelayer.ErrRecompiled):
+		// A schema change, not an outage: the retry reads the new schema.
+		if h.notices.Due("recompiled:" + key) {
+			slog.WarnContext(ctx, "ingest refused: the table was recompiled while the body was being read", "tenant", id, "table", table)
+		}
+		return unavailableAbort(false)
+	case errors.Is(err, typelayer.ErrBusy):
+		if h.notices.Due("busy:" + id.String()) {
+			slog.WarnContext(ctx, "ingest refused: validation is busy", "tenant", id, "table", table, "error", err)
+		}
+		return busyAbort(err)
+	case errors.Is(err, typelayer.ErrTimeLimit):
+		if h.notices.Due("time limit:" + key) {
+			slog.WarnContext(ctx, "ingest refused: validating the body took longer than its time limit",
+				"tenant", id, "table", table, "limit", limit.String())
+		}
+		return timeLimitAbort(limit)
+	case clientGone(ctx):
+		return clientClosedAbort()
+	case ctx.Err() != nil:
+		// The request's deadline passed, waiting for a parse slot or between
+		// windows. The deadline is the server's, so the request counts as its
+		// failure, but not as the engine's: no ERROR.
+		slog.DebugContext(ctx, "record validation stopped: request context ended", "error", err, "table", table)
+		return validationFailedAbort()
+	}
+	if h.notices.Due("failed:" + key) {
+		slog.ErrorContext(ctx, "record validation failed", "tenant", id, "table", table, "error", err)
+	}
+	abort := validationFailedAbort()
+	if errors.Is(err, typelayer.ErrCallRefused) {
+		// Refused for the policy, the schema or the build, none of which a
+		// retry changes.
+		abort.Retryable = new(false)
+	}
+	return abort
+}
+
+func validationFailedAbort() *requestAbort {
+	return &requestAbort{Status: http.StatusInternalServerError, Message: "validation failed", Refusal: refusalFailed}
 }
 
 // ingestAs parses body as the role, holding its view of the table one window
@@ -549,12 +604,12 @@ func (h *IngestHandler) ingestAs(ctx context.Context, id tenant.ID, table string
 
 // timeLimitAbort is the answer for a body still being read past limit: a 422
 // carrying no Retry-After, since the limit is elapsed time: the same body may
-// pass on a less busy machine, but nothing says when. Like a body declined
-// whole, it counts no record.
+// pass on a less busy machine, but nothing says when.
 func timeLimitAbort(limit time.Duration) *requestAbort {
 	return &requestAbort{
 		Status:  http.StatusUnprocessableEntity,
 		Message: "ingest validation took longer than the time limit (" + strconv.FormatFloat(limit.Seconds(), 'f', -1, 64) + "s)",
+		Refusal: refusalTimeLimit,
 	}
 }
 
@@ -571,7 +626,10 @@ const (
 // busyAbort is the 503 for a body err (typelayer.ErrBusy) refused before any
 // of it was read.
 func busyAbort(err error) *requestAbort {
-	abort := &requestAbort{Status: http.StatusServiceUnavailable, Message: "ingest validation is busy", RetryAfter: retryAfterBusy}
+	abort := &requestAbort{
+		Status: http.StatusServiceUnavailable, Message: "ingest validation is busy",
+		RetryAfter: retryAfterBusy, Refusal: refusalBusy,
+	}
 	if errors.Is(err, typelayer.ErrLongBusy) {
 		abort.RetryAfter = retryAfterLongBusy
 	}
@@ -724,7 +782,7 @@ func (h *IngestHandler) insertShape(
 		return typelayer.RoleShape{}, nil, nil, &requestAbort{
 			Status:  http.StatusForbidden,
 			Message: "insert permissions were not resolved for this request",
-			Result:  resultForbidden,
+			Refusal: refusalForbidden,
 		}
 	}
 
@@ -818,37 +876,47 @@ func scalarString(v any) (string, bool) {
 // client to hammer it. The body stays generic like the 503's — the cause names
 // columns and ClickHouse internals, and is the operator's to read in the log.
 func roleRefusedAbort() *requestAbort {
-	retryable := false
 	return &requestAbort{
 		Status:    http.StatusInternalServerError,
 		Message:   "this role's insert permissions cannot be enforced on this table",
-		Retryable: &retryable,
+		Retryable: new(false),
+		Refusal:   refusalRoleRefused,
 	}
 }
 
 // typesFailed maps a type layer failure to the request's 503, logging its
 // cause at most once a minute per tenant and table.
 func (h *IngestHandler) typesFailed(ctx context.Context, id tenant.ID, table string, err error) *requestAbort {
-	cause := err.Error()
+	cause, standing := err.Error(), false
 	if un, ok := errors.AsType[*typelayer.Unavailable](err); ok {
-		cause = un.Cause
+		cause, standing = un.Cause, un.Standing
 	}
 	h.logUnavailable(ctx, id, table, cause)
-	return unavailableAbort()
+	return unavailableAbort(standing)
 }
 
 // unavailableAbort is the 503 for a type layer that cannot judge the tenant's
 // table: a tenant not bound yet, a missing artifact for its ClickHouse line, a
 // server zone chtypes cannot load, or a table that did not compile (or, a
 // wiring fault, no type layer at all). The body stays generic — the cause can
-// name server paths and zones, and is the operator's to read in the log. Retry-After is the schema hint's: the tenant's next schema refresh
-// is what binds it again, and what compiles a failed table again.
-func unavailableAbort() *requestAbort {
-	return &requestAbort{
-		Status:     http.StatusServiceUnavailable,
-		Message:    "ingest validation is unavailable",
-		RetryAfter: retryAfterSchema,
+// name server paths and zones, and is the operator's to read in the log.
+//
+// An outage that clears by itself carries the schema hint's Retry-After, since
+// the tenant's next schema refresh is what binds it again. A standing one
+// (typelayer.Unavailable.Standing) carries none and is marked not retryable,
+// or every client would resend each request for as long as the operator takes.
+func unavailableAbort(standing bool) *requestAbort {
+	abort := &requestAbort{
+		Status:  http.StatusServiceUnavailable,
+		Message: "ingest validation is unavailable",
+		Refusal: refusalUnavailable,
 	}
+	if standing {
+		abort.Retryable = new(false)
+	} else {
+		abort.RetryAfter = retryAfterSchema
+	}
+	return abort
 }
 
 // logUnavailable emits at most one line per tenant and table per minute. A
@@ -856,26 +924,9 @@ func unavailableAbort() *requestAbort {
 // persists until an operator acts, so the per-request line says nothing the
 // first one didn't.
 func (h *IngestHandler) logUnavailable(ctx context.Context, id tenant.ID, table, cause string) {
-	if h.noticeDue("unavailable:" + id.String() + "/" + table) {
+	if h.notices.Due("unavailable:" + id.String() + "/" + table) {
 		slog.ErrorContext(ctx, "ingest type layer unavailable", "tenant", id, "table", table, "cause", cause)
 	}
-}
-
-// noticeDue rate-limits a standing-condition notice to one line per key per
-// minute, so a condition that persists until an operator acts does not bury the
-// rest of the log under one line per request.
-func (h *IngestHandler) noticeDue(key string) bool {
-	now := time.Now()
-	h.noticeMu.Lock()
-	defer h.noticeMu.Unlock()
-	if last, seen := h.noticeLast[key]; seen && now.Sub(last) < time.Minute {
-		return false
-	}
-	if h.noticeLast == nil {
-		h.noticeLast = make(map[string]time.Time)
-	}
-	h.noticeLast[key] = now
-	return true
 }
 
 // writeAbort emits a whole-request failure response: the status, message and
@@ -1018,7 +1069,9 @@ type pendingRecord struct {
 func (h *IngestHandler) prepareVerdict(ctx context.Context, run *ingestRun, i int) (rec pendingRecord, abort *requestAbort) {
 	verdict := verdictAt(run.batch, i)
 	if !verdict.Accepted {
-		slog.ErrorContext(ctx, "validation engine declined a record", "reason", verdict.Message, "table", run.table)
+		if id := run.store.Tenant(); h.notices.Due("declined record:" + id.String() + "/" + run.table) {
+			slog.WarnContext(ctx, "validation engine declined a record", "tenant", id, "table", run.table, "reason", verdict.Message)
+		}
 		return pendingRecord{reject: declineReject(verdict)}, nil
 	}
 	if run.checkGuard != nil {
@@ -1106,10 +1159,11 @@ func verdictAt(batch typelayer.Batch, i int) typelayer.RowVerdict {
 
 // declineReject maps a verdict that is not an acceptance — the type layer
 // returns no other kind — to the record's rejection. A decline is the
-// validation engine failing to answer at all, which is never the caller's
-// fault and must never be dressed as a 400: 422 says "we could not judge
-// this", so a retry is meaningful and a client cannot learn from it that its
-// payload was wrong.
+// validation engine failing to answer at all, which must never be dressed as
+// a 400: 422 says "we could not judge this", so a client cannot learn from it
+// that its payload was wrong. It is final all the same, as the docs and the
+// SDKs treat it: the same record gets the same answer until the table or the
+// build changes.
 func declineReject(v typelayer.RowVerdict) *recordReject {
 	return &recordReject{
 		Status:  http.StatusUnprocessableEntity,
@@ -1250,5 +1304,8 @@ func clientGone(ctx context.Context) bool {
 // body waited for a parse slot or between windows, or while a publish was in
 // flight (#947).
 func clientClosedAbort() *requestAbort {
-	return &requestAbort{Status: statusClientClosedRequest, Message: "client closed request", Result: resultRecordsCanceled}
+	return &requestAbort{
+		Status: statusClientClosedRequest, Message: "client closed request",
+		Result: resultRecordsCanceled, Refusal: refusalCanceled,
+	}
 }

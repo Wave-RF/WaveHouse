@@ -153,9 +153,11 @@ type tenantSet struct {
 	// invalidates every handle, because a filter or block only answers for the
 	// library its schema came from.
 	lib *chtypes.Library
-	// cause, when non-empty, is what every Table() of this tenant reports.
-	cause  string
-	tables map[string]*Table
+	// cause, when non-empty, is what every Table() of this tenant reports, and
+	// standing whether it is an operator's to end (Unavailable.Standing).
+	cause    string
+	standing bool
+	tables   map[string]*Table
 }
 
 // opensAny reports whether any installed version's line resolves, from the
@@ -334,19 +336,19 @@ func (e *Engine) Table(id tenant.ID, name string) (*Table, error) {
 	}
 
 	set.mu.RLock()
-	cause, t := set.cause, set.tables[name]
+	cause, standing, t := set.cause, set.standing, set.tables[name]
 	set.mu.RUnlock()
 	if cause != "" {
-		return nil, &Unavailable{Tenant: id, Cause: cause}
+		return nil, &Unavailable{Tenant: id, Cause: cause, Standing: standing}
 	}
 	if t == nil {
 		return nil, &Unavailable{Tenant: id, Table: name, Cause: "no compiled schema (table not discovered)"}
 	}
 	t.mu.RLock()
 	if t.c == nil {
-		cause := t.cause
+		err := t.unavailable()
 		t.mu.RUnlock()
-		return nil, &Unavailable{Tenant: id, Table: name, Cause: cause}
+		return nil, err
 	}
 	return t, nil
 }
@@ -464,7 +466,7 @@ func (s *tenantSet) retire(cause string) {
 	s.mu.Lock()
 	tables := s.tables
 	s.tables = make(map[string]*Table)
-	s.cause = cause
+	s.cause, s.standing = cause, false
 	s.mu.Unlock()
 	for _, t := range tables {
 		t.close(cause)
@@ -487,17 +489,18 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 	prev := s.lib
 	s.mu.RUnlock()
 
-	lib, cause := s.eng.openLine(serverVersion)
+	lib, cause, standing := s.eng.openLine(serverVersion)
 	srv := s.srv
 	if cause == "" && (srv == nil || prev != lib || s.zone != tz) {
 		srv, cause = newServer(lib, tz)
+		standing = true
 	}
 	if cause != "" {
 		// The tables and their server stay: if the tenant's line and zone
 		// resolve again as they were, unchanged handles are kept rather than
 		// recompiled.
 		s.mu.Lock()
-		s.cause = cause
+		s.cause, s.standing = cause, standing
 		s.mu.Unlock()
 		slog.Error("chtypes cannot serve this tenant; its ingest and row filters are unavailable",
 			"tenant", s.id, "server_version", serverVersion, "server_tz", tz, "cause", cause)
@@ -573,7 +576,7 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 
 	s.mu.Lock()
 	s.lib = lib
-	s.cause = ""
+	s.cause, s.standing = "", false
 	for name, t := range added {
 		s.tables[name] = t
 	}
@@ -650,11 +653,15 @@ type Table struct {
 	// cols maps every column the compiled schema declares, of every kind, to
 	// how render writes a predicate over it — what render tests a predicate's
 	// column against.
-	cols  map[string]filterColumn
-	cause string // why c is nil
-	sig   string
+	cols map[string]filterColumn
+	// cause is why c is nil, and standing whether it is an operator's to end.
+	cause    string
+	standing bool
+	sig      string
 	// role is a role's view of the base table; nil on the base table.
 	role *roleView
+	// notices rate-limits the base table's log lines a request can cause.
+	notices observability.Notices
 }
 
 // Release drops the read lock taken by Engine.Table or Engine.RoleTable; a
@@ -674,10 +681,16 @@ func (t *Table) answers(sig string) bool {
 	return t.sig == sig && t.c != nil
 }
 
-// install sets a freshly compiled shape. The caller holds t.mu exclusively,
-// or is the only goroutine that can see t.
+// unavailable is why the table has no handle. The caller holds t.mu.
+func (t *Table) unavailable() *Unavailable {
+	return &Unavailable{Tenant: t.tenant, Table: t.Name, Cause: t.cause, Standing: t.standing}
+}
+
+// install sets a freshly compiled shape, or the cause it did not compile,
+// which the same schema gives again. The caller holds t.mu exclusively, or is
+// the only goroutine that can see t.
 func (t *Table) install(c *compiled, cause string, wire, inputs []string, cols map[string]filterColumn, sig string) {
-	t.c, t.cause = c, cause
+	t.c, t.cause, t.standing = c, cause, cause != ""
 	t.WireColumns, t.inputs, t.cols, t.sig = wire, inputs, cols, sig
 }
 
@@ -695,7 +708,7 @@ func (t *Table) detachLocked() *compiled {
 func (t *Table) close(cause string) {
 	t.mu.Lock()
 	c := t.detachLocked()
-	t.cause = cause
+	t.cause, t.standing = cause, false
 	t.mu.Unlock()
 	c.close()
 }

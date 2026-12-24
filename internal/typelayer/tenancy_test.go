@@ -1,6 +1,8 @@
 package typelayer
 
 import (
+	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -89,6 +91,62 @@ func TestTable_UnboundTenantIsUnavailable(t *testing.T) {
 	eng := testEngine(t, eventsTable())
 	u := unavailable(t, eng, "nobody")
 	assert.Equal(t, causeUnbound, u.Cause)
+}
+
+// TestUnavailable_Standing: an outage only an operator can end is told apart
+// from one that clears by itself, for a tenant and for a table.
+func TestUnavailable_Standing(t *testing.T) {
+	testEngine(t) // installs the test line
+	masked := discovery.Column{Name: "m", Type: "String", Position: 8, DefaultKind: "DEFAULT", DefaultExpression: "hex(HMAC('SHA256', name, '[HIDDEN]'))"}
+	with := func(c discovery.Column) *discovery.TableSchema {
+		ts := eventsTable()
+		ts.Columns = append(ts.Columns, c)
+		return ts
+	}
+	bind := func(version, zone string, tables ...*discovery.TableSchema) func(*Engine) {
+		return func(eng *Engine) { eng.Bind("t", version, zone, tables) }
+	}
+	openFails := func(err error) func(*Engine) {
+		return func(eng *Engine) {
+			eng.open = func(context.Context, string) (*chtypes.Library, error) { return nil, err }
+			eng.Bind("t", "1.2.3.4", "UTC", nil)
+		}
+	}
+	tests := []struct {
+		name     string
+		cfg      Config
+		act      func(*Engine)
+		standing bool
+	}{
+		{"not bound yet", Config{}, func(*Engine) {}, false},
+		{"a table not discovered", Config{}, bind(testServerVersion, "UTC"), false},
+		{"a tenant no longer served", Config{}, func(eng *Engine) {
+			eng.Bind("t", testServerVersion, "UTC", []*discovery.TableSchema{eventsTable()})
+			eng.Forget("t")
+		}, false},
+		{"a fetch that failed", Config{AutoFetch: true}, openFails(chtypes.ErrSourceUnreachable), false},
+		{"a line chtypes does not publish", Config{AutoFetch: true}, openFails(fmt.Errorf("no 1.2: %w", chtypes.ErrArtifactUnpublished)), true},
+		{"a missing artifact, autofetch off", Config{}, bind("1.2.3.4", "UTC"), true},
+		{"a zone chtypes cannot load", Config{}, bind(testServerVersion, "Mars/Olympus_Mons"), true},
+		{"a masked expression", Config{}, bind(testServerVersion, "UTC", with(masked)), true},
+		{"a table that does not compile", Config{}, bind(testServerVersion, "UTC", with(discovery.Column{Name: "x", Type: "NoSuchType", Position: 8})), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eng, err := NewEngine(tt.cfg)
+			require.NoError(t, err)
+			t.Cleanup(eng.Close)
+			tt.act(eng)
+			u := unavailable(t, eng, "t")
+			assert.Equal(t, tt.standing, u.Standing, u.Cause)
+
+			eng.open = eng.reg.ForContext
+			eng.Bind("t", testServerVersion, "UTC", []*discovery.TableSchema{eventsTable()})
+			answers(t, eng, "t")
+			eng.Forget("t")
+			assert.False(t, unavailable(t, eng, "t").Standing, "the earlier cause is gone")
+		})
+	}
 }
 
 // TestBind_TenantsCompileSeparateHandles: two tenants with the same table do

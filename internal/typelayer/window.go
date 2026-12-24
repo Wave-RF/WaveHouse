@@ -479,7 +479,7 @@ func firstOpen(res chtypes.BatchResult) int {
 // advancing c. A refusal or decline is the body's answer and ends the walk.
 func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 	if t.c == nil {
-		return Batch{}, &Unavailable{Tenant: t.tenant, Table: t.Name, Cause: t.cause}
+		return Batch{}, t.unavailable()
 	}
 	c.fit(len(t.cols))
 	chk := &checkState{}
@@ -493,7 +493,7 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 		}
 		res, err := t.parse(c, win, settings, chk)
 		if err != nil {
-			return Batch{}, err
+			return callAnswer(err)
 		}
 		if !final && (!spansKnown(res) || (c.off == 0 && c.format == FormatJSONEachRow && res.Framing != nil &&
 			(res.Framing.Container == "array") != c.array)) {
@@ -575,7 +575,7 @@ func (t *Table) closeAt(c *cursor, res chtypes.BatchResult, lead, j int, chk *ch
 	}
 	closed, err := t.parse(c, win, settings, chk)
 	if err != nil {
-		return Batch{}, err
+		return callAnswer(err)
 	}
 	b := t.batch(c, closed, chk, len(closed.Rows))
 	c.done = b.Refused != nil || b.Declined != ""
@@ -659,7 +659,7 @@ func (e *Engine) TakeParseSlot(ctx context.Context) (release func(), err error) 
 // at a time, re-acquiring the view for each window and releasing it between
 // them, so a rebind waits on one window rather than the whole body. Every
 // window must come from the one compiled handle the first did: a rebind
-// between two is the table's *Unavailable, retried by the caller.
+// between two is ErrRecompiled, retried by the caller.
 //
 // A parse slot is held for one window and given back, so one-window bodies
 // take turns with long ones instead of waiting for them to end. A body of
@@ -709,7 +709,7 @@ func (e *Engine) IngestRole(ctx context.Context, id tenant.ID, table string, sha
 		if handle == nil {
 			handle = tbl.c
 		} else if tbl.c != handle {
-			return Batch{}, &Unavailable{Tenant: id, Table: table, Cause: "the table was recompiled while the request's body was being read"}
+			return Batch{}, ErrRecompiled
 		}
 		start := time.Now()
 		defer func() { spent += time.Since(start) }()

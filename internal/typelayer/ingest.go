@@ -194,9 +194,10 @@ type Refusal struct {
 // On a role's view (Engine.RoleTable) the parse is the role's INSERT: only the
 // columns it may write are listed, and its Defaults fill what a record omits.
 //
-// The returned error is for a Go-level failure only — every data verdict is in
-// the batch — or, on a role's view, *RoleRefused for a Defaults value its
-// column cannot read.
+// The returned error is never a data verdict, which is in the batch:
+// ErrCallRefused when chtypes refused the call itself, on a role's view
+// *RoleRefused for a Defaults value its column cannot read, or a Go-level
+// failure.
 func (t *Table) Ingest(format Format, body []byte, checks ...Predicate) (Batch, error) {
 	return t.IngestWith(format, IngestOptions{}, body, checks...)
 }
@@ -254,17 +255,37 @@ func (t *Table) parse(c *cursor, win []byte, settings map[string]string, chk *ch
 		chk.filter, chk.uniform = nil, ReasonDecline
 		res, err = t.export(c.format, win, settings, insert, nil)
 	}
-	if err != nil {
+	if err != nil && callRefused(err) && t.role != nil && len(t.role.defaults) > 0 {
 		// A view's other options were checked when it was built, so a call
-		// chtypes refuses as misuse is its Defaults: a value its column cannot
-		// read, refused before any byte of the body. That is the role's
-		// standing condition, not this body's.
-		if _, usage := errors.AsType[*chtypes.UsageError](err); usage && t.role != nil && len(t.role.defaults) > 0 {
-			return res, &RoleRefused{Tenant: t.tenant, Table: t.Name, Cause: err.Error()}
-		}
-		return res, err
+		// chtypes refuses is its Defaults: a value its column cannot read,
+		// refused before any byte of the body. That is the role's standing
+		// condition, not this body's.
+		return res, &RoleRefused{Tenant: t.tenant, Table: t.Name, Cause: err.Error()}
 	}
-	return res, nil
+	return res, err
+}
+
+// callRefused reports whether chtypes refused the call for its inputs: misuse,
+// or ClickHouse's own refusal of a setting or a column list.
+func callRefused(err error) bool {
+	_, usage := errors.AsType[*chtypes.UsageError](err)
+	_, schema := errors.AsType[*chtypes.SchemaError](err)
+	return usage || schema
+}
+
+// callAnswer is the body's answer when parse returned err in place of a
+// result: chtypes' Unsupported is a decline like one a result reports, and a
+// refused call is ErrCallRefused.
+func callAnswer(err error) (Batch, error) {
+	if un, ok := errors.AsType[*chtypes.UnsupportedError](err); ok {
+		return Batch{Declined: batchCause(chtypes.BatchResult{
+			Outcome: chtypes.Unsupported, ErrMsg: un.Message, ErrCode: un.ChCode, Reason: un.Reason,
+		})}, nil
+	}
+	if callRefused(err) {
+		return Batch{}, fmt.Errorf("%w: %w", ErrCallRefused, err)
+	}
+	return Batch{}, err
 }
 
 // checkState is the check filter one window parses with.
@@ -331,6 +352,18 @@ func (t *Table) batch(c *cursor, res chtypes.BatchResult, chk *checkState, keep 
 		out.Rows[i] = v
 	}
 	return out
+}
+
+// callCode names a call error by its class, ClickHouse's code and chtypes'
+// reason, without its message.
+func callCode(err error) string {
+	var call chtypes.CallError
+	if e, ok := errors.AsType[*chtypes.UnsupportedError](err); ok {
+		call = e.CallError
+	} else if e, ok := errors.AsType[*chtypes.SchemaError](err); ok {
+		call = e.CallError
+	}
+	return strings.TrimSpace(fmt.Sprintf("%T %s %s", err, call.ChName, call.Reason))
 }
 
 // batchCause is a batch's own cause when it was not accepted: its message, the

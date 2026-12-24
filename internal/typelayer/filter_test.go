@@ -3,6 +3,7 @@ package typelayer
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/wave-rf/chtypes/go/v2/chtypes"
 
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
+	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
 
@@ -552,6 +554,31 @@ func TestParseRow_AcceptsALineWithOrWithoutNewline(t *testing.T) {
 		assert.True(t, row.Visible([]Predicate{{Column: "tenant", Op: "=", Values: []string{"acme"}}}))
 		row.Close()
 	}
+}
+
+// TestCompileFilter_FailureIsARateLimitedWarning: a token's claim can make a
+// filter fail to compile, so the line is a WARN and one a minute per table,
+// however many values fail, from the table and from every role's view of it.
+// Not parallel: it captures the process-wide default logger.
+func TestCompileFilter_FailureIsARateLimitedWarning(t *testing.T) {
+	buf := logtest.Capture(t, slog.LevelDebug)
+	eng := testEngine(t, eventsTable())
+	tbl, err := eng.Table(tenant.Default, "events")
+	require.NoError(t, err)
+	defer tbl.Release()
+	for _, claim := range []string{"someone", "else"} {
+		assert.Nil(t, tbl.compileFilter("`gone` = {p0:String}", map[string]string{"p0": claim}))
+	}
+	view, err := eng.RoleTable(tenant.Default, "events", RoleShape{Columns: []string{"id", "ts"}})
+	require.NoError(t, err)
+	defer view.Release()
+	assert.Nil(t, view.compileFilter("`ts` = {p0:String}", map[string]string{"p0": ""}))
+
+	lines := withMsg(logRecords(t, buf), "row filter will not compile; withholding every row for it")
+	require.Len(t, lines, 1)
+	assert.Equal(t, "WARN", lines[0]["level"])
+	assert.Contains(t, lines[0]["error"], "UNKNOWN_IDENTIFIER")
+	assert.NotContains(t, buf.String(), "someone", "no claim value is logged")
 }
 
 // TestFilterCache_CompilesOncePerPredicateSet: the cache is what keeps a

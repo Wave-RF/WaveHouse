@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -69,14 +70,18 @@ func sseMetrics(t *testing.T) (*stream.Metrics, func() map[string]int64) {
 // logLines decodes the captured JSON records whose msg is msg.
 func logLines(t *testing.T, buf *logtest.Buffer, msg string) []map[string]any {
 	t.Helper()
+	return slices.DeleteFunc(allLogLines(t, buf), func(rec map[string]any) bool { return rec["msg"] != msg })
+}
+
+// allLogLines decodes every captured JSON record.
+func allLogLines(t *testing.T, buf *logtest.Buffer) []map[string]any {
+	t.Helper()
 	var out []map[string]any
 	sc := bufio.NewScanner(bytes.NewReader(buf.Bytes()))
 	for sc.Scan() {
 		var rec map[string]any
 		require.NoError(t, json.Unmarshal(sc.Bytes(), &rec))
-		if rec["msg"] == msg {
-			out = append(out, rec)
-		}
+		out = append(out, rec)
 	}
 	return out
 }

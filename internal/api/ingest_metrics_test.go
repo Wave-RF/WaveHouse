@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/Wave-RF/WaveHouse/internal/auth"
+	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
 	"github.com/Wave-RF/WaveHouse/pkg/policy"
@@ -79,6 +80,17 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 		h.PolicySource = checkedPolicy
 		return h
 	}
+	// undecidable has a check chtypes will not compile: a DateTime64 against
+	// a string it cannot read.
+	undecidable := func(t *testing.T, pub *testutil.MockPublisher) *IngestHandler {
+		h := newTestIngestHandler(t, testutil.NewTestSchemaRegistry(t, []*discovery.TableSchema{{Name: "clicks", Columns: []discovery.Column{
+			{Name: "page", Type: "String", Position: 1}, {Name: "at", Type: "DateTime64(3)", Position: 2},
+		}}}), pub)
+		h.PolicySource = staticPolicy(&policy.Policy{Tables: map[string]policy.TablePolicy{
+			"clicks": {"writer": {Insert: &policy.InsertPermissions{Check: map[string]policy.Filter{"at": {Eq: new("")}}}}},
+		}})
+		return h
+	}
 	checkedDeduped := func(t *testing.T, pub *testutil.MockPublisher) *IngestHandler {
 		h := dedupHandler(t, &testutil.MockPublisher{}, pub, false)
 		h.PolicySource = checkedPolicy
@@ -111,9 +123,12 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 		{"check failed", checked, nil, 0, func(t *testing.T) *http.Request {
 			return asWriter(ingestRequest(t, "clicks", map[string]any{"page": "/a", "org_id": "o2"}))
 		}, map[string]int64{resultForbidden: 1}, false},
-		{"no verdict", plain, nil, 0, func(t *testing.T) *http.Request {
-			return rawIngestRequest(t, "clicks", "application/json", ";")
+		{"no verdict", undecidable, nil, 0, func(t *testing.T) *http.Request {
+			return asWriter(ingestRequest(t, "clicks", map[string]any{"page": "/a"}))
 		}, map[string]int64{resultDeclined: 1}, false},
+		{"no record", plain, nil, 0, func(t *testing.T) *http.Request {
+			return rawIngestRequest(t, "clicks", "application/json", ";")
+		}, map[string]int64{}, false},
 		{"missing id", deduped(true), nil, 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"})
 		}, map[string]int64{resultMissingID: 1}, false},

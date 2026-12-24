@@ -23,7 +23,7 @@ import (
 // to swap out. What these tests pin is the type layer being absent or unable to
 // answer for a tenant — the fail-closed property — and the ordering it imposes.
 
-// assertTypesUnavailable pins the 503 a tenant the type layer cannot judge
+// assertTypesUnavailable pins the 503 a tenant the type layer cannot judge yet
 // answers with: a generic message, the schema refresh's Retry-After, nothing
 // published.
 func assertTypesUnavailable(t *testing.T, w *httptest.ResponseRecorder, pub *testutil.MockPublisher) {
@@ -39,6 +39,7 @@ func assertTypesUnavailable(t *testing.T, w *httptest.ResponseRecorder, pub *tes
 // the request, not wave it through. Nothing else on the ingest path looks at a
 // value, so nil Types reading as "accept anything" would turn a wiring mistake
 // into an open door — the same fail-closed direction the row evaluator takes.
+// No retry can bring one, so it is marked not retryable.
 func TestIngest_UnwiredTypeLayer_Refuses(t *testing.T) {
 	t.Parallel()
 	pub := &testutil.MockPublisher{}
@@ -48,7 +49,18 @@ func TestIngest_UnwiredTypeLayer_Refuses(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.Handle(w, withTenant(ingestRequest(t, "clicks", map[string]any{"page": "/home"})))
 
-	assertTypesUnavailable(t, w, pub)
+	assertStandingOutage(t, w, pub)
+}
+
+// assertStandingOutage pins the 503 for an outage only an operator can end:
+// the same generic message, marked not retryable, with no Retry-After.
+func assertStandingOutage(t *testing.T, w *httptest.ResponseRecorder, pub *testutil.MockPublisher) {
+	t.Helper()
+	testutil.AssertJSONResponse(t, w, http.StatusServiceUnavailable, map[string]any{
+		"error": "ingest validation is unavailable", "retryable": false,
+	})
+	assert.Empty(t, w.Header().Get("Retry-After"))
+	assert.Empty(t, pub.Messages)
 }
 
 // TestIngest_UndiscoveredTable_Unavailable: a table the registry knows but the
