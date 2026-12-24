@@ -40,6 +40,11 @@ type Limits struct {
 // would do.
 var defaultLimits = Limits{Bytes: 4 << 20, Records: 4096, Cells: 20 << 10}
 
+// wholeMemory bounds a call over the rest of a body that cannot be cut:
+// about twice what the most demanding default window was measured to take
+// (135 MiB, on 26.10). chtypes declines a call that reaches it.
+const wholeMemory = 256 << 20
+
 // tailMargin is how far before a window's end a refusal must sit to be taken
 // as the body's: a failure nearer the cut may be the cut's own, so the window
 // is closed or grown instead. It also keeps the bytes ClickHouse quotes after
@@ -68,12 +73,12 @@ func renumber(msg string, base int) string {
 
 // cursor walks one body through ingestNext a window at a time.
 //
-// A window's end is only a guess, made by counting records in Go: top-level
-// JSON objects (string-aware), or line ends for CSV and TSV, which overcount a
-// CSV record holding a quoted newline and so only shrink the window. Every
-// window after the first starts where the reader itself said a record starts
-// (its InputSpan), never at a byte the guess chose, and the records it keeps
-// are only those the reader finished before that start:
+// A window's end is only a guess, made by counting records in Go as the reader
+// frames them (scan): top-level JSON objects, or CSV and TSV lines, a newline
+// quoted or escaped inside a field not counted. Every window after the first
+// starts where the reader itself said a record starts (its InputSpan), never
+// at a byte the guess chose, and the records it keeps are only those the
+// reader finished before that start:
 //
 //   - accepted, not the last window: the last record may be the cut's
 //     (a TSV line cut short still parses), so it is dropped and read again;
@@ -83,8 +88,9 @@ func renumber(msg string, base int) string {
 //   - refused well before the cut: that refusal is the body's, numbered
 //     across windows;
 //   - fewer than two records, or refused at the first or second one near the
-//     cut: the window grows until it is the rest of the body, which is
-//     authoritative.
+//     cut: the window's bytes grow until it is the rest of the body, which is
+//     authoritative. Its record cap never does: past two large records, a
+//     grown window would hold several windows' worth of small ones.
 //
 // Later windows repeat what the reader consumed before the first record: a
 // WithNames header, a header bare CSV or TSV detected (with the first
@@ -101,7 +107,7 @@ func renumber(msg string, base int) string {
 // The partition cap is lifted at the parse (parseSettings), since the worker
 // forms the INSERT blocks. A body chtypes reports no InputSpan for, or whose
 // container is not the one guessed, is read in one call from where the
-// cursor stands.
+// cursor stands, under wholeMemory. No supported build is known to do either.
 type cursor struct {
 	format Format
 	opts   IngestOptions
@@ -113,8 +119,9 @@ type cursor struct {
 	rows   int               // records earlier windows answered
 	array  bool              // a JSONEachRow body that is one JSON array
 	prefix []byte            // repeated before every later window
-	grow   int
-	whole  bool
+	grow   int               // multiplies lim.Bytes, for a window read again
+	tried  int               // the end of the window being grown, 0 when none is
+	whole  bool              // read the rest in one call
 	done   bool
 }
 
@@ -185,15 +192,30 @@ func (c *cursor) next() (int, bool) {
 		return len(c.body), true
 	}
 	limit := min(len(c.body), c.off+max(c.lim.Bytes*c.grow-len(c.prefix), 1))
-	end := c.scan(limit, c.lim.Records*c.grow)
+	end := c.scan(limit)
+	if end <= c.tried {
+		// The window was already full of records and the reader stopped in the
+		// first two, so what it needs is more bytes after that point, which
+		// the reader does not read.
+		end = min(len(c.body), c.tried+tailMargin*c.grow)
+	}
 	return end, end >= len(c.body)
 }
 
-// scan counts records from c.off and returns the offset just past the n-th,
-// or, at limit, past the last record end it saw when it saw two, else limit.
-func (c *cursor) scan(limit, n int) int {
-	b, seen, last := c.body, 0, -1
-	if c.format == FormatJSONEachRow {
+// scan counts records from c.off and returns the offset just past the one that
+// fills the window, or, at limit, past the last record end it saw when it saw
+// two, else limit. It follows the reader's own framing, since a miscount
+// either way breaks the record cap or leaves a window that cannot be cut.
+func (c *cursor) scan(limit int) int {
+	b, seen, last := c.body, 0, 0
+	full := func(end int) bool {
+		seen, last = seen+1, end
+		return seen == c.lim.Records
+	}
+	// Every other format is refused by parseSettings.
+	//exhaustive:ignore
+	switch c.format {
+	case FormatJSONEachRow:
 		base, depth := 0, 0
 		if c.array {
 			base = 1
@@ -201,14 +223,12 @@ func (c *cursor) scan(limit, n int) int {
 				depth = 1
 			}
 		}
-		inStr, esc := false, false
+		inStr := false
 		for i := c.off; i < limit; i++ {
 			x := b[i]
 			switch {
-			case esc:
-				esc = false
 			case inStr && x == '\\':
-				esc = true
+				i++
 			case x == '"':
 				inStr = !inStr
 			case inStr:
@@ -216,19 +236,44 @@ func (c *cursor) scan(limit, n int) int {
 				depth++
 			case x == '}' || x == ']':
 				depth--
-				if x == '}' && depth == base {
-					seen, last = seen+1, i+1
-					if seen == n {
-						return last
-					}
+				if x == '}' && depth == base && full(i+1) {
+					return last
 				}
 			}
 		}
-	} else {
+	case FormatCSV, FormatCSVWithNames:
+		// A field is quoted when `"` is its first byte past spaces and tabs,
+		// and `""` inside one is a quote.
+		start, quoted := true, false
 		for i := c.off; i < limit; i++ {
-			if b[i] == '\n' || b[i] == '\r' {
-				seen, last = seen+1, i+1
-				if seen == n {
+			x := b[i]
+			switch {
+			case quoted && x == '"' && i+1 < len(b) && b[i+1] == '"':
+				i++
+			case quoted:
+				quoted = x != '"'
+			case x == '\n':
+				if full(i + 1) {
+					return last
+				}
+				start = true
+			case x == ',':
+				start = true
+			case start && (x == ' ' || x == '\t'):
+			default:
+				quoted, start = start && x == '"', false
+			}
+		}
+	default: // TSV, where `\` takes the next byte, a newline included, and `\x` two more
+		for i := c.off; i < limit; i++ {
+			switch b[i] {
+			case '\\':
+				i++
+				if i < len(b) && b[i] == 'x' {
+					i += 2
+				}
+			case '\n':
+				if full(i + 1) {
 					return last
 				}
 			}
@@ -284,7 +329,7 @@ func (c *cursor) advance(res chtypes.BatchResult, lead, kept, next int, desc []c
 			}
 		}
 	}
-	c.off, c.rows, c.grow = next, c.rows+kept, 1
+	c.off, c.rows, c.grow, c.tried = next, c.rows+kept, 1, 0
 }
 
 // detectedHeader is the prefix that makes a later window read the header the
@@ -493,7 +538,8 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 			return t.closeAt(c, res, lead, n-1, chk)
 		}
 		// Too few records to cut at: grow the window until it holds two, or
-		// is the rest of the body. Each step doubles both bounds.
+		// is the rest of the body.
+		c.tried = end
 		c.grow *= 2
 	}
 }

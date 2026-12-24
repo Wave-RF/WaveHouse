@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -146,6 +148,15 @@ func windowBodies() []struct {
 		fmt.Fprintf(&arrayMid, `{"id":%d,"s":"x"}`+"\n", i)
 	}
 	arrayMid.WriteString(`[{"id":7,"s":"a"},{"id":8,"s":"b"}]` + "\n")
+	// Newlines inside a field, more of them than a window holds records: quoted
+	// in CSV (after spaces, with a doubled quote), backslash-escaped in TSV,
+	// after a carriage return that ends nothing.
+	csvLines := "1,  \"a\"\"" + strings.Repeat("\n", 40) + "\",2024-01-01 00:00:00\n2,x\"y\rz,2024-01-01 00:00:00\r\n"
+	tsvLines := "1\ta" + strings.Repeat("\\\n", 40) + "b\\\\\t2024-01-01 00:00:00\n2\t\\x41\\\\\t2024-01-01 00:00:00\n"
+	for i := 3; i <= 12; i++ {
+		csvLines += fmt.Sprintf("%d,v,2024-01-01 00:00:00\n", i)
+		tsvLines += fmt.Sprintf("%d\tv\t2024-01-01 00:00:00\n", i)
+	}
 	// A refusal far from any cut: the second of 7-record windows of 1.5 KiB
 	// records holds it more than tailMargin before its end.
 	var long strings.Builder
@@ -188,6 +199,14 @@ func windowBodies() []struct {
 		{"tsv names header, type-name data", FormatTSV, false, namesTSV.String()},
 		{"bom mid body", FormatJSONEachRow, false, bomMid.String()},
 		{"array mid body", FormatJSONEachRow, false, arrayMid.String()},
+		{"csv newlines in a field", FormatCSV, false, csvLines},
+		{"tsv newlines in a field", FormatTSV, false, tsvLines},
+		{"refused at the first record", FormatJSONEachRow, false, `{"id":"bad","s":"x"}` + "\n" + ndBody},
+		{"refused at the second record", FormatJSONEachRow, false, `{"id":0,"s":"x"}{"id":"bad","s":"x"}` + "\n" + ndBody},
+		{"csv refused at the first record", FormatCSV, true, "x,a,2024-01-01 00:00:00\n" + strings.TrimPrefix(csv.String(), "id,s,t\n")},
+		{"semicolon at the end", FormatJSONEachRow, false, ndBody + ";"},
+		{"records after a semicolon", FormatJSONEachRow, false, `{"id":1,"s":"x"};` + ndBody},
+		{"semicolon alone", FormatJSONEachRow, false, ";"},
 	}
 }
 
@@ -215,6 +234,143 @@ func TestIngest_WindowsAnswerAsOneCall(t *testing.T) {
 				assert.Equal(t, want, answer(b), "window %+v", lim)
 			}
 			t.Log(want)
+		})
+	}
+}
+
+// TestCursor_ScanCountsTheReadersRecords: scan ends a record where
+// ClickHouse's reader does, for every body the reader accepts, so a window's
+// record cap counts records and not the newlines inside them.
+func TestCursor_ScanCountsTheReadersRecords(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, windowTable())
+	tbl, err := eng.Table(tenant.Default, "win")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	checked := map[Format]int{}
+	for _, body := range windowBodies() {
+		opts := IngestOptions{StrictPositional: body.strict}
+		settings, _ := parseSettings(body.format, opts)
+		res, err := tbl.c.schema.Rows(body.format, []byte(body.body), chtypes.WithSettings(settings))
+		require.NoError(t, err)
+		if res.Outcome != chtypes.Accepted {
+			continue
+		}
+		checked[body.format]++
+		headers := 0
+		if body.format != FormatJSONEachRow && len(res.Rows) > 0 {
+			headers = strings.Count(body.body[:res.Rows[0].InputSpan.Off], "\n")
+		}
+		c, err := newCursor(body.format, opts, []byte(body.body))
+		require.NoError(t, err)
+		c.lim.Records = 1
+		ends := 0
+		for c.off < len(body.body) {
+			c.off = c.scan(len(body.body))
+			if strings.TrimSpace(body.body[c.off:]) == "" {
+				c.off = len(body.body)
+			}
+			ends++
+		}
+		if strings.HasSuffix(body.body, "]\n") || strings.HasSuffix(body.body, ";") {
+			ends-- // the bytes after the last record
+		}
+		assert.Equal(t, len(res.Rows)+headers, ends, body.name)
+	}
+	for _, f := range []Format{FormatJSONEachRow, FormatCSV, FormatTSV, FormatCSVWithNames, FormatTSVWithNames} {
+		assert.Positive(t, checked[f], "no accepted body in %v", f)
+	}
+}
+
+// TestIngest_GrownWindowsKeepTheRecordCap: a window grown past records larger
+// than its byte limit takes more bytes and no more records, so the small ones
+// behind them come a capped window at a time, and the body is answered as one
+// call answers it. Each window reads its own clock, so the now64(9) values
+// tell the windows apart.
+func TestIngest_GrownWindowsKeepTheRecordCap(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, windowTable())
+	tbl, err := eng.Table(tenant.Default, "win")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	lim := Limits{Bytes: 4 << 10, Records: 64}
+	const small = 1000
+	pad := strings.Repeat("p", 6<<10)
+	lines := func(large, line string) string {
+		var b strings.Builder
+		for i := 1; i <= 2; i++ {
+			fmt.Fprintf(&b, large, i)
+		}
+		for i := 1; i <= small; i++ {
+			fmt.Fprintf(&b, line, i)
+		}
+		return b.String()
+	}
+	ndjson := lines(`{"id":%d,"s":"`+pad+`"}`+"\n", `{"id":%d}`+"\n")
+	array := "[" + strings.ReplaceAll(strings.TrimSpace(ndjson), "\n", ",") + "]"
+	tests := []struct {
+		name   string
+		format Format
+		body   string
+	}{
+		{"ndjson", FormatJSONEachRow, ndjson},
+		{"array", FormatJSONEachRow, array},
+		{"csv names", FormatCSVWithNames, "id,s\n" + lines("%d,"+pad+"\n", "%d,x\n")},
+		{"tsv names", FormatTSVWithNames, "id\ts\n" + lines("%d\t"+pad+"\n", "%d\tx\n")},
+		{"csv names, large ones all newlines", FormatCSVWithNames, "id,s\n" + lines(`%d,"`+strings.Repeat("\n", len(pad))+`"`+"\n", "%d,x\n")},
+		{"tsv names, large ones all newlines", FormatTSVWithNames, "id\ts\n" + lines("%d\t"+strings.Repeat("\\\n", len(pad)/2)+"\n", "%d\tx\n")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			b, err := tbl.IngestWith(tt.format, IngestOptions{Window: lim}, []byte(tt.body))
+			require.NoError(t, err)
+			require.Len(t, b.Rows, small+2, answer(b))
+			windows := map[string]int{}
+			for _, r := range b.Rows {
+				require.True(t, r.Accepted, r.Message)
+				line := string(r.Line)
+				windows[line[strings.LastIndex(line, ", ")+2:]]++
+			}
+			largest := slices.Max(slices.Collect(maps.Values(windows)))
+			assert.LessOrEqual(t, largest, lim.Records)
+			assert.Greater(t, largest, lim.Records/2, "the small records still fill their windows")
+		})
+	}
+}
+
+// TestIngest_UncuttableBodyIsReadUnderAMemoryLimit: a body that cannot be cut
+// is read in one call, which chtypes declines rather than hold many windows'
+// values at once.
+func TestIngest_UncuttableBodyIsReadUnderAMemoryLimit(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, windowTable())
+	tbl, err := eng.Table(tenant.Default, "win")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	for _, tt := range []struct {
+		name    string
+		records int
+		want    string // in Declined; "" when the body is answered
+	}{
+		{"a window's worth", 4096, ""},
+		{"many windows' worth", 200_000, "memory limit"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c, err := newCursor(FormatJSONEachRow, IngestOptions{}, []byte(strings.Repeat(`{"id":1,"s":"x"}`+"\n", tt.records)))
+			require.NoError(t, err)
+			c.whole = true
+			b, err := tbl.ingestNext(c, nil)
+			require.NoError(t, err)
+			assert.True(t, c.done)
+			if tt.want == "" {
+				assert.Len(t, b.Rows, tt.records)
+				assert.Empty(t, b.Declined)
+				return
+			}
+			assert.Contains(t, b.Declined, tt.want)
+			assert.Empty(t, b.Rows)
 		})
 	}
 }

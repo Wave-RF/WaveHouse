@@ -242,6 +242,9 @@ func (b *Batch) merge(w Batch) bool {
 // options and the check filter, which retry may drop (see retry).
 func (t *Table) parse(c *cursor, win []byte, settings map[string]string, chk *checkState) (chtypes.BatchResult, error) {
 	insert := t.insertOptions(c.format)
+	if c.whole {
+		insert = append(insert, chtypes.WithMemoryLimit(wholeMemory))
+	}
 	res, err := t.export(c.format, win, settings, insert, chk.filter)
 	if _, misuse := errors.AsType[*chtypes.UsageError](err); misuse && chk.filter != nil {
 		// The cached filter was evicted and closed between lookup and use,
