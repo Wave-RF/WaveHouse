@@ -125,6 +125,25 @@ describe("Ingest", () => {
     expect(rows).toHaveLength(1);
   });
 
+  it("refuses a record without a dedupe id and keeps the rest of its batch", async () => {
+    const id = testId();
+    const user = `no-id-${id}`;
+    const result = await viewerClient()
+      .from(T.events)
+      .insert([
+        { event_id: id, type: "page_view", user_id: user, source: "web" },
+        { type: "page_view", user_id: user, source: "web" },
+        { event_id: null, type: "page_view", user_id: user, source: "web" },
+      ]);
+    // event_id is a String, which cannot store "no id".
+    expect(result.data).toMatchObject({ total: 3, succeeded: 1, failed: 2 });
+    expect(JSON.stringify(result.data)).toContain("missing dedupe id field");
+
+    const stored = `SELECT event_id FROM default.${T.events} WHERE user_id = '${user}'`;
+    await waitForCondition(async (signal) => (await chQuery(stored, signal)).length > 0, 10_000);
+    expect(await chQuery(stored)).toEqual([{ event_id: id }]);
+  });
+
   it("tests dedupe behavior by inserting the same event_id twice", async () => {
     const viewer = viewerClient();
     const id = testId();

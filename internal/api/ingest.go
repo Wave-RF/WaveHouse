@@ -22,6 +22,7 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/observability"
 	"github.com/Wave-RF/WaveHouse/internal/settings"
 	"github.com/Wave-RF/WaveHouse/internal/typelayer"
+	"github.com/Wave-RF/WaveHouse/pkg/chsql"
 	"github.com/Wave-RF/WaveHouse/pkg/policy"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 
@@ -66,8 +67,9 @@ type IngestHandler struct {
 	Dedupe DedupePublisher
 	// DedupeSettings resolves the effective dedupe settings for a table of the
 	// request's tenant ((*settings.Store).DedupeFor in production). Called
-	// once per record so a settings reload lands at a record boundary — one
-	// record never mixes two documents' values. Dedupe is skipped when nil.
+	// once per request, so a settings reload lands between requests: the column
+	// a record is keyed on is the one its parse was asked about (unsentID).
+	// Dedupe is skipped when nil.
 	DedupeSettings func(store *settings.Store, table string) settings.Dedupe
 	Publisher      mq.Publisher
 	PolicySource   PolicySource
@@ -236,6 +238,11 @@ type ingestRun struct {
 	// checkGuard is the rejection every otherwise-acceptable record gets when
 	// the role's check clauses name columns no record can carry.
 	checkGuard *recordReject
+	// dedupe is the table's dedupe settings, off where no stage is wired.
+	// idNeeded is whether its id column has nothing to store for "no id": it
+	// holds no NULL and has no DEFAULT, only its type's zero.
+	dedupe   settings.Dedupe
+	idNeeded bool
 }
 
 func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
@@ -405,7 +412,7 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		store: store, table: table, scope: scope, now: now, writable: shape.Columns,
 		checkColumns: checkColumns, checkGuard: guard,
 	}
-	if abort := h.judge(ctx, run, shape, format, body.Bytes(), preds); abort != nil {
+	if abort := h.judge(ctx, run, schema, shape, format, body.Bytes(), preds); abort != nil {
 		refuse(ctx, w, table, abort)
 		return
 	}
@@ -484,7 +491,7 @@ func (h *IngestHandler) typesReady(ctx context.Context, id tenant.ID, table stri
 // A Go-level failure is not the caller's record to fix (engineAbort). A body
 // ClickHouse refused is, and is a 400 with its code and the record it failed
 // on; a body chtypes declined is a 422.
-func (h *IngestHandler) judge(ctx context.Context, run *ingestRun, shape typelayer.RoleShape, format IngestFormat, body []byte, preds []policy.Predicate) *requestAbort {
+func (h *IngestHandler) judge(ctx context.Context, run *ingestRun, schema *discovery.TableSchema, shape typelayer.RoleShape, format IngestFormat, body []byte, preds []policy.Predicate) *requestAbort {
 	id := run.store.Tenant()
 	if h.Types == nil {
 		h.logUnavailable(ctx, id, run.table, "no type layer is wired")
@@ -495,6 +502,10 @@ func (h *IngestHandler) judge(ctx context.Context, run *ingestRun, shape typelay
 	if h.ParseTimeout != nil {
 		opts.TimeLimit = h.ParseTimeout(run.store)
 	}
+	if h.Dedupe != nil && h.DedupeSettings != nil {
+		run.dedupe = h.DedupeSettings(run.store, run.table)
+	}
+	opts.Unsent = run.unsentID(schema, shape)
 	batch, err := h.ingestAs(ctx, id, run.table, shape, format, opts, body, preds)
 	if _, refused := errors.AsType[*typelayer.RoleRefused](err); refused && len(shape.Defaults) > 0 {
 		cause := err
@@ -1085,30 +1096,25 @@ func (h *IngestHandler) prepareVerdict(ctx context.Context, run *ingestRun, i in
 		return pendingRecord{reject: checkReject(verdict.CheckReason, run.checkColumns)}, nil
 	}
 
-	// Optional deduplication. The dedupe settings resolve per record
-	// from one snapshot (table override → global; the settings directory
-	// states them all but dedupe.retention, whose absence means "0"), so a
-	// reload lands at a record boundary. A stage without a settings source is
-	// a wiring bug, not a mode — main wires both or neither. The id rides the
-	// record onto the dedupe stage, where the dedupe worker claims it.
-	if h.Dedupe != nil && h.DedupeSettings != nil {
-		if dd := h.DedupeSettings(run.store, run.table); dd.Enabled {
-			idField := dd.IDField
-			if id, ok := eventIDAt(verdict.Line, run.idIndex(idField)); ok {
-				rec.key = &dedupe.Key{Table: run.table, ID: id}
-				rec.retention = dd.Retention
-			} else {
-				dedupeMissingIDCounter.Add(ctx, 1, observability.MetricAttrs(ctx, attribute.String("table", run.table)))
-				if dd.RequireID {
-					slog.WarnContext(ctx, "dedupe id_field missing or null; rejecting", "id_field", idField, "table", run.table)
-					return pendingRecord{reject: &recordReject{
-						Status:  http.StatusBadRequest,
-						Message: fmt.Sprintf("missing dedupe id field %q", idField),
-						Result:  resultMissingID,
-					}}, nil
-				}
-				slog.WarnContext(ctx, "dedupe id_field missing or null; publishing without idempotency", "id_field", idField, "table", run.table)
+	// Optional deduplication: the id rides the record onto the dedupe stage,
+	// where the dedupe worker claims it.
+	if dd := run.dedupe; dd.Enabled {
+		idx := run.idIndex(dd.IDField)
+		if id, ok := eventIDAt(verdict.Line, idx); ok && !verdict.Unsent {
+			rec.key = &dedupe.Key{Table: run.table, ID: id}
+			rec.retention = dd.Retention
+		} else {
+			dedupeMissingIDCounter.Add(ctx, 1, observability.MetricAttrs(ctx, attribute.String("table", run.table)))
+			notSent := verdict.Unsent || idx < 0 // and not an empty string
+			if dd.RequireID || notSent && run.idNeeded {
+				slog.WarnContext(ctx, "dedupe id_field missing or null; rejecting", "id_field", dd.IDField, "table", run.table)
+				return pendingRecord{reject: &recordReject{
+					Status:  http.StatusBadRequest,
+					Message: fmt.Sprintf("missing dedupe id field %q", dd.IDField),
+					Result:  resultMissingID,
+				}}, nil
 			}
+			slog.WarnContext(ctx, "dedupe id_field missing or null; publishing without idempotency", "id_field", dd.IDField, "table", run.table)
 		}
 	}
 
@@ -1135,6 +1141,34 @@ func (h *IngestHandler) prepareVerdict(ctx context.Context, run *ingestRun, i in
 		return pendingRecord{}, &requestAbort{Status: http.StatusInternalServerError, Message: "marshal failed", Result: resultPublishFailed}
 	}
 	return rec, nil
+}
+
+// unsentID sets idNeeded and asks the type layer which records did not send
+// their dedupe id, where the stored id cannot say: the column stores its
+// DEFAULT, or its type's zero, for them. nil when the row says it (a NULL), when
+// the role cannot write the column or its check fills it, and for an aggregate
+// state, which is no id.
+func (r *ingestRun) unsentID(schema *discovery.TableSchema, shape typelayer.RoleShape) *typelayer.UnsentColumn {
+	col, known := schema.Lookup(r.dedupe.IDField)
+	if !r.dedupe.Enabled || !known {
+		return nil
+	}
+	hasDefault := col.DefaultKind == "DEFAULT"
+	r.idNeeded = col.DefaultKind == "" && !holdsNull(col.Type)
+	_, filled := shape.Defaults[col.Name]
+	if !hasDefault && !r.idNeeded || filled || !typelayer.CanAskUnsent(col.Type) ||
+		r.writable != nil && !slices.Contains(r.writable, col.Name) {
+		return nil
+	}
+	// The usual id types store a zero that zeroID knows, so a record with any
+	// other id is not read again. Another type, or a DEFAULT, stores any value.
+	typ, _, _ := strings.Cut(chsql.BaseType(col.Type), "(")
+	_, integer := chsql.IntegerType(typ)
+	usual := !hasDefault && (integer || slices.Contains([]string{"String", "FixedString", "UUID"}, typ))
+	return &typelayer.UnsentColumn{Name: col.Name, Type: col.Type, Read: func(columns []string, line []byte) (string, bool) {
+		cell, _ := cellAt(line, slices.Index(columns, col.Name))
+		return string(cell), !usual || zeroID(cell)
+	}}
 }
 
 // idIndex is where idField sits in an exported row, or -1 when the role may

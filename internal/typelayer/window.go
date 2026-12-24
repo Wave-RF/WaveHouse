@@ -501,7 +501,7 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 		}
 		if final {
 			c.done = true
-			return t.batch(c, res, chk, len(res.Rows)), nil
+			return t.batch(c, win, res, chk, len(res.Rows)), nil
 		}
 		content := len(win)
 		if c.array {
@@ -515,7 +515,7 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 				c.whole = true
 				continue
 			}
-			b := t.batch(c, res, chk, n-1)
+			b := t.batch(c, win, res, chk, n-1)
 			if b.Refused != nil || b.Declined != "" {
 				c.done = true
 				return b, nil
@@ -525,7 +525,7 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 		case !accepted && j < n && offset(res.Rows[j].InputSpan.Off)+offset(res.Rows[j].InputSpan.Len)+tailMargin <= content:
 			// Refused well before the cut: the cut cannot be why.
 			c.done = true
-			return t.batch(c, res, chk, n), nil
+			return t.batch(c, win, res, chk, n), nil
 		case !accepted && j >= 2 && j < n:
 			// The next window starts at the last record accepted, never at the
 			// refused one: a window's start reads a UTF-8 BOM or a `[` that
@@ -576,7 +576,7 @@ func (t *Table) closeAt(c *cursor, res chtypes.BatchResult, lead, j int, chk *ch
 	if err != nil {
 		return callAnswer(err)
 	}
-	b := t.batch(c, closed, chk, len(closed.Rows))
+	b := t.batch(c, win, closed, chk, len(closed.Rows))
 	c.done = b.Refused != nil || b.Declined != ""
 	if c.done {
 		return b, nil

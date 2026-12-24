@@ -2,6 +2,9 @@ package api
 
 import (
 	"encoding/json"
+	"strings"
+
+	"github.com/Wave-RF/WaveHouse/pkg/chsql"
 )
 
 // Framing: what ingest reads out of the rows ClickHouse exported. It is
@@ -86,11 +89,10 @@ func trimSpaceBytes(b []byte) []byte {
 // documented case, a string id, the two are identical.
 //
 // "Missing" means "the row carries no value": a `null` cell or an empty
-// string. Keying on a null's spelling would make every null one id (#370).
-// Nothing else is missing: a column that stores a value for an id the record
-// did not send (a number's 0, a nil UUID, a DEFAULT) is keyed on it. The
-// schema guidance (a Nullable or String id column with no DEFAULT) keeps that
-// from happening; nothing here checks it.
+// string, which a FixedString stores as NUL bytes alone. Keying on a null's
+// spelling would make every null one id (#370).
+// Nothing else is missing here: a column that stores a value for an id the
+// record did not send, its zero or its DEFAULT, holds it, and unsentID tells.
 func eventIDAt(line []byte, idx int) (string, bool) {
 	if idx < 0 {
 		return "", false
@@ -105,10 +107,26 @@ func eventIDAt(line []byte, idx int) (string, bool) {
 		// string-literal unquoting reads a different escape grammar (it
 		// refuses JSON's "\/", for one).
 		var s string
-		if err := json.Unmarshal(cell, &s); err != nil || s == "" {
+		if err := json.Unmarshal(cell, &s); err != nil || strings.Trim(s, "\x00") == "" {
 			return "", false
 		}
 		return s, true
 	}
 	return string(cell), true
+}
+
+// holdsNull reports whether a column of type typ stores NULL for a value left
+// out: a Nullable one, LowCardinality's and SimpleAggregateFunction's included,
+// and Dynamic and Variant.
+func holdsNull(typ string) bool {
+	base := chsql.BaseType(typ)
+	wrappers := typ[:strings.LastIndex(typ, base)]
+	return strings.Contains(wrappers, "Nullable(") || strings.HasPrefix(base, "Dynamic") || strings.HasPrefix(base, "Variant(")
+}
+
+// zeroID reports whether an id's cell could be the zero of a string, an integer
+// or a UUID. A yes for an id that was sent costs a second read of its record and
+// no more.
+func zeroID(cell []byte) bool {
+	return strings.Trim(strings.ReplaceAll(string(cell), `\u0000`, ""), `"0-`) == ""
 }

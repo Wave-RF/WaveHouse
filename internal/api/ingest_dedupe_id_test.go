@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,9 +18,7 @@ import (
 )
 
 // dedupeIDTables holds one table per id column shape, each with event_id and a
-// page to tell its records apart. ids_str, ids_nstr and ids_nuint follow the
-// documented recommendation (Nullable(T) or String, no DEFAULT); ids_uint,
-// ids_default and ids_uuid ignore it.
+// page to tell its records apart.
 func dedupeIDTables(t testing.TB) *discovery.SchemaRegistry {
 	page := discovery.Column{Name: "page", Type: "String"}
 	table := func(name string, id discovery.Column) *discovery.TableSchema {
@@ -28,11 +27,27 @@ func dedupeIDTables(t testing.TB) *discovery.SchemaRegistry {
 	}
 	return testutil.NewTestSchemaRegistry(t, []*discovery.TableSchema{
 		table("ids_str", discovery.Column{Type: "String"}),
+		table("ids_fix", discovery.Column{Type: "FixedString(4)"}),
 		table("ids_nstr", discovery.Column{Type: "Nullable(String)"}),
 		table("ids_nuint", discovery.Column{Type: "Nullable(UInt64)"}),
+		table("ids_lcnstr", discovery.Column{Type: "LowCardinality(Nullable(String))"}),
+		table("ids_safnuint", discovery.Column{Type: "SimpleAggregateFunction(max, Nullable(UInt64))"}),
+		table("ids_dyn", discovery.Column{Type: "Dynamic"}),
+		table("ids_var", discovery.Column{Type: "Variant(String, UInt64)"}),
 		table("ids_uint", discovery.Column{Type: "UInt64"}),
+		table("ids_uuidv", discovery.Column{Type: "UUID"}),
+		table("ids_enum", discovery.Column{Type: "Enum8('none' = 0, 'a' = 1)"}),
+		table("ids_arr", discovery.Column{Type: "Array(UInt8)"}),
+		table("ids_ndefault", discovery.Column{Type: "Nullable(UInt64)", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "7"}),
+		table("ids_lcndefault", discovery.Column{Type: "LowCardinality(Nullable(String))", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "'unset'"}),
+		table("ids_dyndefault", discovery.Column{Type: "Dynamic", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "'unset'"}),
+		table("ids_vardefault", discovery.Column{Type: "Variant(String, UInt64)", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "'unset'"}),
 		table("ids_default", discovery.Column{Type: "String", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "'unset'"}),
 		table("ids_uuid", discovery.Column{Type: "UUID", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "generateUUIDv4()"}),
+		table("ids_mat", discovery.Column{Type: "String", HasDefault: true, DefaultKind: "MATERIALIZED", DefaultExpression: "lower(page)"}),
+		table("ids_alias", discovery.Column{Type: "String", HasDefault: true, DefaultKind: "ALIAS", DefaultExpression: "lower(page)"}),
+		table("ids_eph", discovery.Column{Type: "String", HasDefault: true, DefaultKind: "EPHEMERAL"}),
+		{Name: "ids_none", Columns: []discovery.Column{{Name: "page", Type: "String"}}},
 	})
 }
 
@@ -55,28 +70,37 @@ func handle(h *IngestHandler, r *http.Request) *httptest.ResponseRecorder {
 	return w
 }
 
-// dedupeIDRecommended are the id columns the docs recommend: an id the record
-// does not send is stored as NULL (or "" for a String) and so is missing. id is
-// a real id as the JSON the producer sends and key the stored value it is
-// keyed on; emptyString says whether an empty string also reads as missing (a
-// Nullable number stores it as 0).
-var dedupeIDRecommended = []struct {
+// dedupeIDOptional are id columns a record may leave out: one that holds NULL
+// stores it, and one with a DEFAULT stores that. id is a real id as the JSON
+// the producer sends and key the stored value it is keyed on; emptyString says
+// whether an empty string also reads as missing (a number stores it as 0, one
+// in a Variant too, and a UUID refuses it).
+var dedupeIDOptional = []struct {
 	table, id, key string
 	emptyString    bool
 }{
-	{"ids_str", `"evt-1"`, "evt-1", true},
 	{"ids_nstr", `"evt-1"`, "evt-1", true},
 	{"ids_nuint", `7`, "7", false},
+	{"ids_lcnstr", `"evt-1"`, "evt-1", true},
+	{"ids_safnuint", `7`, "7", false},
+	{"ids_dyn", `"evt-1"`, "evt-1", true},
+	{"ids_var", `"evt-1"`, "evt-1", false},
+	{"ids_lcndefault", `"unset"`, "unset", true},
+	{"ids_dyndefault", `"unset"`, "unset", true},
+	{"ids_vardefault", `"unset"`, "unset", false},
+	{"ids_default", `"unset"`, "unset", true},
+	{"ids_ndefault", `7`, "7", false},
+	{"ids_uuid", `"6f1c1f0e-0000-4000-8000-000000000001"`, "6f1c1f0e-0000-4000-8000-000000000001", false},
 }
 
-// TestIngest_DedupeIDNotSentIsMissing: on the recommended id columns, an
-// omitted or null id is missing, so the record is published un-deduped (never
-// keyed on a stored value, which would make every later one a duplicate) or
-// refused under require_id, while an id the record does send is its key on the
-// dedupe stage every time it is sent, a numeric one included.
+// TestIngest_DedupeIDNotSentIsMissing: an omitted or null id is missing, so the
+// record is published un-deduped (never keyed on a stored value, which would
+// make every later one a duplicate) or refused under require_id, while an id
+// the record does send is its key on the dedupe stage every time it is sent, a
+// numeric one and the DEFAULT's own value included.
 func TestIngest_DedupeIDNotSentIsMissing(t *testing.T) {
 	t.Parallel()
-	for _, c := range dedupeIDRecommended {
+	for _, c := range dedupeIDOptional {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", c.table, requireID), func(t *testing.T) {
 				t.Parallel()
@@ -117,7 +141,7 @@ func TestIngest_DedupeIDNotSentIsMissing(t *testing.T) {
 // single-object response shape.
 func TestIngest_DedupeIDNotSentIsMissingSingleObject(t *testing.T) {
 	t.Parallel()
-	for _, c := range dedupeIDRecommended {
+	for _, c := range dedupeIDOptional {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", c.table, requireID), func(t *testing.T) {
 				t.Parallel()
@@ -150,10 +174,11 @@ func TestIngest_DedupeIDNotSentIsMissingSingleObject(t *testing.T) {
 // missing for each of them and naming the column is code 117. That holds
 // whatever the column stores: NULL, a constant DEFAULT (keying on it would make
 // every record after the first a duplicate) or a DEFAULT drawn per record
-// (keying on it would silently turn dedupe off).
+// (keying on it would silently turn dedupe off). A column that could store only
+// its zero refuses them, as it refuses any record without an id.
 func TestIngest_DedupeIDTheRoleMayNotWriteIsMissing(t *testing.T) {
 	t.Parallel()
-	for _, table := range []string{"ids_nstr", "ids_default", "ids_uuid"} {
+	for table, optional := range map[string]bool{"ids_nstr": true, "ids_lcnstr": true, "ids_default": true, "ids_uuid": true, "ids_str": false, "ids_uint": false} {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", table, requireID), func(t *testing.T) {
 				t.Parallel()
@@ -169,7 +194,7 @@ func TestIngest_DedupeIDTheRoleMayNotWriteIsMissing(t *testing.T) {
 				w := send(ndjsonRequest(t, table, lines...))
 				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 				resp := decodeBatchResult(t, w)
-				if requireID {
+				if requireID || !optional {
 					assert.Equal(t, len(lines), resp.Failed)
 					for i := range lines {
 						assert.Contains(t, resultAt(t, resp, i+1).Error, "missing dedupe id field", "record %d", i+1)
@@ -189,23 +214,216 @@ func TestIngest_DedupeIDTheRoleMayNotWriteIsMissing(t *testing.T) {
 	}
 }
 
-// TestIngest_DedupeIDColumnThatStoresAValueIsKeyedOnIt pins the documented
-// caveat, not a behavior to rely on: WaveHouse does not check the id column, so
-// on one that stores a value for an id the record did not send (a number's 0, a
-// DEFAULT) that value is the key. Every such record goes to the dedupe stage
-// under one id, so the worker drops all but the first, require_id included,
-// since the id is not missing.
-// The empty string into a Nullable number is the same on a column that follows
-// the recommendation: the record did send a value, and the column stores 0.
-func TestIngest_DedupeIDColumnThatStoresAValueIsKeyedOnIt(t *testing.T) {
+// TestIngest_DedupeIDNoRecordCanStore: a table whose id column is computed or
+// EPHEMERAL, or that has none, stores no id for any record, so all of them are
+// published un-deduped or refused under require_id, and dedupe turned on for a
+// whole tenant does not refuse every record of such a table.
+func TestIngest_DedupeIDNoRecordCanStore(t *testing.T) {
+	t.Parallel()
+	for _, table := range []string{"ids_mat", "ids_alias", "ids_eph", "ids_none"} {
+		for _, requireID := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/require_id=%t", table, requireID), func(t *testing.T) {
+				t.Parallel()
+				h, pub, stage := dedupeIDHandler(t, requireID)
+				w := handle(h, rawIngestRequest(t, table, "application/json", `{"page":"/a"}`))
+				if requireID {
+					require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+					assert.Contains(t, w.Body.String(), "missing dedupe id field")
+					assert.Empty(t, pub.Messages)
+				} else {
+					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+					assert.Len(t, pub.Messages, 1)
+				}
+				assert.Empty(t, stage.Messages)
+			})
+		}
+	}
+}
+
+// TestIngest_DedupeIDNotSentToANonNullableColumnIsRefused: the column stores
+// its zero for an id left out, null or an empty CSV field, which would make
+// every such record a duplicate of the first, so the record is refused, with
+// require_id off too. One that sends the zero itself is keyed on it.
+func TestIngest_DedupeIDNotSentToANonNullableColumnIsRefused(t *testing.T) {
+	t.Parallel()
+	tables := []struct{ table, zero, other string }{
+		{"ids_uint", `0`, `7`},
+		{"ids_uuidv", `"00000000-0000-0000-0000-000000000000"`, `"6f1c1f0e-0000-4000-8000-000000000001"`},
+		{"ids_enum", `"none"`, `"a"`},
+		{"ids_arr", `[]`, `[1]`},
+	}
+	for _, c := range tables {
+		for _, requireID := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/require_id=%t", c.table, requireID), func(t *testing.T) {
+				t.Parallel()
+				h, pub, stage := dedupeIDHandler(t, requireID)
+				zero, other := strings.Trim(c.zero, `"`), strings.Trim(c.other, `"`)
+
+				w := handle(h, ndjsonRequest(t, c.table, `{"page":"/a"}`, `{"page":"/b","event_id":`+c.zero+`}`,
+					`{"page":"/c","event_id":null}`, `{"page":"/d","event_id":`+c.other+`}`))
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				resp := decodeBatchResult(t, w)
+				assert.Equal(t, 2, resp.Failed)
+				for _, record := range []int{1, 3} {
+					assert.Equal(t, `missing dedupe id field "event_id"`, resultAt(t, resp, record).Error, "record %d", record)
+				}
+				assert.Equal(t, []string{zero, other}, stagedIDs(stage), "the records that sent an id")
+
+				w = handle(h, rawIngestRequest(t, c.table, "text/csv", ",/e\n\""+zero+"\",/f\n\\N,/g\n"))
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.Equal(t, 2, decodeBatchResult(t, w).Failed)
+				assert.Equal(t, []string{zero, other, zero}, stagedIDs(stage), "an empty CSV field is no id")
+
+				w = handle(h, rawIngestRequest(t, c.table, "application/json", `{"page":"/h"}`))
+				require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+				assert.Contains(t, w.Body.String(), "missing dedupe id field")
+				assert.Empty(t, pub.Messages, "nothing goes round the dedupe stage")
+			})
+		}
+	}
+}
+
+// TestIngest_DedupeIDLeftOutOfEveryType: whatever the type of a non-Nullable id
+// column, a record without an id is refused, and one that sends the type's zero
+// is keyed on it.
+func TestIngest_DedupeIDLeftOutOfEveryType(t *testing.T) {
+	t.Parallel()
+	types := []struct{ typ, zero string }{
+		{"UInt8", `0`},
+		{"UInt64", `0`},
+		{"UInt256", `0`},
+		{"Int32", `0`},
+		{"Int128", `0`},
+		{"Float32", `0`},
+		{"Float64", `0`},
+		{"BFloat16", `0`},
+		{"Decimal(9, 0)", `0`},
+		{"Decimal(9, 2)", `0`},
+		{"Decimal(76, 40)", `0`},
+		{"Bool", `false`},
+		{"UUID", `"00000000-0000-0000-0000-000000000000"`},
+		{"IPv4", `"0.0.0.0"`},
+		{"IPv6", `"::"`},
+		{"Date", `"1970-01-01"`},
+		{"Date32", `"1970-01-01"`},
+		{"DateTime", `0`},
+		{"DateTime('Asia/Tokyo')", `0`},
+		{"DateTime('America/New_York')", `0`},
+		{"DateTime64(3)", `"1970-01-01T00:00:00Z"`},
+		{"DateTime64(9, 'America/New_York')", `"1970-01-01T00:00:00Z"`},
+		{"Time", `"00:00:00"`},
+		{"Time64(3)", `"00:00:00"`},
+		{"LowCardinality(UInt64)", `0`},
+		{"SimpleAggregateFunction(max, UInt64)", `0`},
+		{"Enum8('none' = 0, 'a' = 1)", `"none"`},
+		{"Enum16('a' = 0, 'b' = 300)", `"a"`},
+		{"Array(UInt8)", `[]`},
+		{"Array(Array(Nullable(String)))", `[]`},
+		{"Map(String, UInt8)", `{}`},
+		{"Tuple(UInt8, String)", `[0,""]`},
+		{"Tuple(a UInt8, b Date)", `{"a":0,"b":"1970-01-01"}`},
+		{"Point", `[0,0]`},
+		{"Ring", `[]`},
+		{"LineString", `[]`},
+		{"Polygon", `[]`},
+		{"MultiLineString", `[]`},
+		{"MultiPolygon", `[]`},
+		{"IntervalDay", `0`},
+		{"JSON", `{}`},
+		{"JSON(a UInt32)", `{}`},
+		{"Array(Dynamic)", `[]`},
+		{"Map(String, Variant(UInt8, String))", `{}`},
+		{"Tuple(a Dynamic, b UInt8)", `{"a":null,"b":0}`},
+	}
+	tables := make([]*discovery.TableSchema, len(types))
+	for i, c := range types {
+		tables[i] = &discovery.TableSchema{Name: fmt.Sprintf("ids_%d", i), Columns: []discovery.Column{{Name: "event_id", Type: c.typ}, {Name: "page", Type: "String"}}}
+	}
+	registry := testutil.NewTestSchemaRegistry(t, tables)
+	for i, c := range types {
+		t.Run(c.typ, func(t *testing.T) {
+			t.Parallel()
+			pub, stage := &testutil.MockPublisher{}, &testutil.MockPublisher{}
+			h := newTestIngestHandler(t, registry, pub)
+			h.Dedupe = stage
+			h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
+				return settings.Dedupe{Enabled: true, IDField: "event_id"}
+			}
+			w := handle(h, ndjsonRequest(t, tables[i].Name, `{"page":"/a"}`, `{"page":"/b","event_id":`+c.zero+`}`, `{"page":"/c","event_id":null}`))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			resp := decodeBatchResult(t, w)
+			assert.Equal(t, 2, resp.Failed)
+			for _, record := range []int{1, 3} {
+				assert.Equal(t, `missing dedupe id field "event_id"`, resultAt(t, resp, record).Error, "record %d", record)
+			}
+			assert.Len(t, stage.Messages, 1, "the zero that was sent is an id")
+			assert.Empty(t, pub.Messages, "nothing goes round the dedupe stage")
+		})
+	}
+}
+
+// TestIngest_DedupeIDEmptyInAString: an id left out of a String or FixedString
+// column is refused like any other, and an empty string that was sent is a
+// missing id, published un-deduped or refused under require_id. ClickHouse
+// reads an empty CSV field as left out and one in quotes as the empty string.
+func TestIngest_DedupeIDEmptyInAString(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		table     string
+		requireID bool
+	}{{"ids_str", false}, {"ids_str", true}, {"ids_fix", false}, {"ids_fix", true}} {
+		requireID := c.requireID
+		t.Run(fmt.Sprintf("%s/require_id=%t", c.table, requireID), func(t *testing.T) {
+			t.Parallel()
+			h, pub, stage := dedupeIDHandler(t, requireID)
+			accepted := 0
+			for _, r := range []*http.Request{
+				ndjsonRequest(t, c.table, `{"page":"/a"}`, `{"page":"/b","event_id":null}`, `{"page":"/c","event_id":""}`, `{"page":"/d","event_id":""}`),
+				rawIngestRequest(t, c.table, "text/csv", ",/a\n\\N,/b\n\"\",/c\n\"\",/d\n"),
+			} {
+				w := handle(h, r)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				resp := decodeBatchResult(t, w)
+				if requireID {
+					assert.Equal(t, 4, resp.Failed)
+					continue
+				}
+				accepted += 2
+				assert.Equal(t, 2, resp.Failed)
+				for _, record := range []int{1, 2} {
+					assert.Equal(t, `missing dedupe id field "event_id"`, resultAt(t, resp, record).Error, "record %d", record)
+				}
+			}
+			assert.Len(t, pub.Messages, accepted)
+			assert.Empty(t, stage.Messages, "a missing id is never keyed")
+		})
+	}
+}
+
+// TestIngest_DedupeIDFilledByTheRoleIsAnID: a check that fills the id column
+// gives the record an id, its zero included.
+func TestIngest_DedupeIDFilledByTheRoleIsAnID(t *testing.T) {
+	t.Parallel()
+	h, _, stage := dedupeIDHandler(t, true)
+	h.PolicySource = staticPolicy(&policy.Policy{Tables: map[string]policy.TablePolicy{
+		"ids_uint": {"writer": {Insert: &policy.InsertPermissions{Check: map[string]policy.Filter{"event_id": {Eq: new("0")}}}}},
+	}})
+	r := rawIngestRequest(t, "ids_uint", "application/json", `{"page":"/a"}`)
+	w := handle(h, r.WithContext(auth.WithRole(r.Context(), "writer")))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, []string{"0"}, stagedIDs(stage))
+}
+
+// TestIngest_DedupeIDEmptyStringInANumberIsZero pins the documented caveat, not
+// a behavior to rely on: the record did send a value, and ClickHouse stores 0
+// for it, so 0 is the id.
+func TestIngest_DedupeIDEmptyStringInANumberIsZero(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name, table, first, second, key string
 	}{
-		{"omitted id in a non-Nullable UInt64 stores 0", "ids_uint", `{"page":"/a"}`, `{"page":"/b"}`, "0"},
-		{"null id in a non-Nullable UInt64 stores 0", "ids_uint", `{"page":"/a","event_id":null}`, `{"page":"/b"}`, "0"},
-		{"empty string into a Nullable number stores 0", "ids_nuint", `{"page":"/a","event_id":""}`, `{"page":"/b","event_id":""}`, "0"},
-		{"omitted id in a column with a DEFAULT stores it", "ids_default", `{"page":"/a"}`, `{"page":"/b"}`, "unset"},
+		{"not Nullable", "ids_uint", `{"page":"/a","event_id":""}`, `{"page":"/b","event_id":0}`, "0"},
+		{"Nullable", "ids_nuint", `{"page":"/a","event_id":""}`, `{"page":"/b","event_id":""}`, "0"},
 	}
 	for _, tt := range tests {
 		for _, requireID := range []bool{false, true} {

@@ -85,6 +85,7 @@ type compiled struct {
 	schema  *chtypes.Schema
 	filters *filterCache
 	desc    []chtypes.Column
+	alone   alone
 }
 
 // compileTable compiles stmt on srv and reads its columns back. A non-empty
@@ -217,6 +218,7 @@ func (c *compiled) close() {
 	if c == nil {
 		return
 	}
+	c.alone.c.close()
 	c.filters.closeAll()
 	_ = c.schema.Close()
 }

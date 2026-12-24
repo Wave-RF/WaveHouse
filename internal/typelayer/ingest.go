@@ -48,6 +48,8 @@ type IngestOptions struct {
 	// published chtypes library builds decline a cancellable call
 	// (option-not-implemented), so the first always does. 0 is no limit.
 	TimeLimit time.Duration
+	// Unsent asks which records did not send one column; nil asks nothing.
+	Unsent *UnsentColumn
 }
 
 // parseSettings is what a body is parsed under: the insert pins, plus header
@@ -115,6 +117,9 @@ type RowVerdict struct {
 	// CheckReason. It is a sub-slice of the batch's exported bytes, so a caller
 	// that outlives the request must copy it.
 	Line []byte
+	// Unsent is whether the record left IngestOptions.Unsent's column out: no
+	// such key, a null, or an empty CSV field.
+	Unsent bool
 }
 
 // Batch is a body's answer: a verdict per record, ClickHouse's refusal of the
@@ -306,7 +311,7 @@ type checkState struct {
 // batch maps one window's chtypes answer to its verdicts: the first keep rows
 // of res, numbered after the base records earlier windows answered. A refusal
 // or a decline is the whole body's answer, whichever window it came from.
-func (t *Table) batch(c *cursor, res chtypes.BatchResult, chk *checkState, keep int) Batch {
+func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *checkState, keep int) Batch {
 	// Only a fully accepted batch exports bytes. Gate on the outcome, never on
 	// RowsPassed or ExportDeclined: older artifact builds (every 26.6 build)
 	// count the admitted rows of a rejected batch and leave ExportDeclined
@@ -360,12 +365,20 @@ func (t *Table) batch(c *cursor, res chtypes.BatchResult, chk *checkState, keep 
 		}
 		out.Rows[i] = v
 	}
+	if ask := c.opts.Unsent; ask != nil {
+		if err := t.markUnsent(c, ask, win, res, out); err != nil {
+			return Batch{Declined: fmt.Sprintf("chtypes could not say which records sent %q: %s", ask.Name, callCode(err))}
+		}
+	}
 	return out
 }
 
 // callCode names a call error by its class, ClickHouse's code and chtypes'
 // reason, without its message.
 func callCode(err error) string {
+	if e, ok := errors.AsType[unsentError](err); ok {
+		return e.Error()
+	}
 	var call chtypes.CallError
 	if e, ok := errors.AsType[*chtypes.UnsupportedError](err); ok {
 		call = e.CallError
@@ -445,6 +458,11 @@ const leanDocs = chtypes.DocFlags(0)
 // server the schema compiled on: a session_timezone that changed timezone()'s
 // answer would be declined per row.
 func (t *Table) export(format Format, body []byte, settings map[string]string, insert []chtypes.RowsOption, f *chtypes.Filter) (chtypes.BatchResult, error) {
+	return exportFrom(t.c.schema, format, body, settings, insert, f)
+}
+
+// exportFrom is export over schema.
+func exportFrom(schema *chtypes.Schema, format Format, body []byte, settings map[string]string, insert []chtypes.RowsOption, f *chtypes.Filter) (chtypes.BatchResult, error) {
 	opts := append([]chtypes.RowsOption{
 		chtypes.WithSettings(settings),
 		chtypes.WithExport(chtypes.JSONCompactEachRow),
@@ -453,7 +471,7 @@ func (t *Table) export(format Format, body []byte, settings map[string]string, i
 	if f != nil {
 		opts = append(opts, chtypes.WithRowFilter(f))
 	}
-	return t.c.schema.Rows(format, body, opts...)
+	return schema.Rows(format, body, opts...)
 }
 
 // rowVerdict maps one chtypes RowResult: the outcome first, then the filter's

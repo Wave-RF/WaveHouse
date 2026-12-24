@@ -548,6 +548,7 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 		decl := declsOf(ts.Columns)
 		p.c, p.cause = compileSchema(s.id, lib, srv, ts, decl)
 		if p.cause == "" {
+			p.c.alone.compile = func() (*compiled, string) { return compileColumns(lib, srv, typesOf(decl)) }
 			p.wire = wireColumns(p.c.desc)
 			p.inputs = inputColumns(lib, srv, decl, p.wire)
 			if p.cols, p.cause = declaredColumns(lib, p.c.desc, tz); p.cause != "" {

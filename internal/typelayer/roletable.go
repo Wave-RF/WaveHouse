@@ -180,27 +180,30 @@ func writableOf(cols []string, shape RoleShape) []string {
 // a view, since its fields map to the list by position and an EPHEMERAL slot
 // would shift every field after it.
 func (t *Table) insertOptions(format Format) []chtypes.RowsOption {
-	positional := format == FormatCSV || format == FormatTSV
-	columns := t.inputs
-	if positional {
-		columns = nil
-	}
 	var opts []chtypes.RowsOption
 	if v := t.role; v != nil {
 		if v.grant != nil {
-			if positional {
-				columns = v.positional
-			}
 			opts = append(opts, chtypes.WithInsertableColumns(v.grant))
 		}
 		if len(v.defaults) > 0 {
 			opts = append(opts, chtypes.WithColumnDefaults(v.columnDefaults(format)))
 		}
 	}
-	if columns != nil {
+	if columns := t.columnList(format); columns != nil {
 		opts = append(opts, chtypes.WithColumns(columns))
 	}
 	return opts
+}
+
+// columnList is insertOptions' column list, nil for none.
+func (t *Table) columnList(format Format) []string {
+	switch {
+	case format != FormatCSV && format != FormatTSV:
+		return t.inputs
+	case t.role != nil:
+		return t.role.positional
+	}
+	return nil
 }
 
 // columnDefaults spells the role's Defaults the way a body of format spells
