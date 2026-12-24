@@ -313,6 +313,24 @@ func TestBuild_PolicyPredicate_SurvivesCraftedIdentifiers(t *testing.T) {
 // every other column keeps the plain {pN:String} form. The typelayer renders
 // the same expression for the stream and the insert check. An _in list is one
 // table instead (TestBuild_ClaimListBindsAsOneTable).
+// TestBuild_PolicyPredicate_TimesReadInTheServersZone: whether a claim is in a
+// zone-less DateTime's range is judged in the zone the server reads it in.
+func TestBuild_PolicyPredicate_TimesReadInTheServersZone(t *testing.T) {
+	t.Parallel()
+	perms := permsFiltering(map[string]policy.Filter{"ts": {Gt: new("1970-01-01 08:59:59")}}, nil)
+	for zone, want := range map[string][2]string{
+		"UTC":        {"`ts` > {p0:String}", "1970-01-01 08:59:59"},
+		"Asia/Tokyo": {"`ts` >= {p0:String}", "0000000000"}, // that is in 1969 there
+	} {
+		schema := &discovery.TableSchema{Name: "clicks", Timezone: zone, Columns: []discovery.Column{{Name: "page", Type: "String"}, {Name: "ts", Type: "DateTime"}}}
+		res, err := Build("clicks", &StructuredQuery{Columns: []string{"page"}}, schema, perms, 0, DefaultMaxRows)
+		require.NoError(t, err)
+		sql, params := bindTexts(t, res)
+		assert.Equal(t, "SELECT `page` FROM `clicks` WHERE ("+want[0]+") LIMIT 10000", sql, zone)
+		assert.Equal(t, []string{want[1]}, params, zone)
+	}
+}
+
 func TestBuild_PolicyPredicate_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 	t.Parallel()
 	schema := &discovery.TableSchema{Name: "clicks", Columns: []discovery.Column{

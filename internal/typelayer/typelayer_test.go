@@ -230,7 +230,7 @@ func TestRender_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 		assert.Equal(t, "`id` "+op+" "+chsql.StrictInt("{p0:String}", "UInt8"), expr, "UInt8 %s", op)
 
 		for _, col := range []string{"name", "ts", "created"} {
-			expr, _ = renderExpr(t, tbl, Predicate{Column: col, Op: op, Values: []string{"x"}})
+			expr, _ = renderExpr(t, tbl, Predicate{Column: col, Op: op, Values: []string{"2026-06-21 04:00:00"}})
 			assert.Equal(t, "`"+col+"` "+op+" {p0:String}", expr, "%s %s", col, op)
 		}
 	}

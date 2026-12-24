@@ -388,6 +388,20 @@ func TestFilter_ServerZoneAnswersRowFiltersAndRanges(t *testing.T) {
 	}
 }
 
+// TestFilter_TimeTheServersZoneSkips: 02:30 on this day does not exist in
+// Berlin, and ClickHouse reads it as the row's 01:30. Whether it exists is
+// judged in the tenant's zone, so it matches nothing there.
+func TestFilter_TimeTheServersZoneSkips(t *testing.T) {
+	eng := testEngine(t, zonedTable())
+	eng.Bind("berlin", testServerVersion, "Europe/Berlin", []*discovery.TableSchema{zonedTable()})
+	berlin := tableOf(t, eng, "berlin", "zoned")
+	row, err := berlin.ParseRow(berlin.WireColumns, []byte(`[1, "2026-03-29T00:30:00Z"]`))
+	require.NoError(t, err)
+	defer row.Close()
+	assert.True(t, row.Visible([]Predicate{{Column: "ts", Op: "=", Values: []string{"2026-03-29 01:30:00"}}}))
+	assert.False(t, row.Visible([]Predicate{{Column: "ts", Op: "=", Values: []string{"2026-03-29 02:30:00"}}}))
+}
+
 // TestBind_ZoneChangeBumpsGenerationAndFlushesFilters: a server that changes
 // zone is a new server and a new generation, so no filter compiled in the old
 // zone answers a row parsed in the new one, a role's view reads in the new

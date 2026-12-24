@@ -1806,7 +1806,7 @@ func TestWhereSQL_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 	}
 }
 
-// TestWhereSQL_ClaimsNoValueEquals: a claim chsql.UsableClaims leaves out is no
+// TestWhereSQL_ClaimsNoValueEquals: a claim chsql.ClaimType leaves out is no
 // parameter, and a predicate left without one matches nothing.
 func TestWhereSQL_ClaimsNoValueEquals(t *testing.T) {
 	t.Parallel()

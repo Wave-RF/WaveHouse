@@ -503,6 +503,7 @@ func TestOnRefresh_FiresAfterSwapWithPublishedSchemas(t *testing.T) {
 	assert.Equal(t, "Europe/Berlin", gotTZ)
 	require.Len(t, gotTables, 1)
 	assert.Equal(t, "events", gotTables[0].Name)
+	assert.Equal(t, "Europe/Berlin", gotTables[0].Timezone)
 	assert.Equal(t, []string{"id"}, gotTables[0].ColumnNames(), "hook sees the published schema")
 }
 

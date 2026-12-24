@@ -124,7 +124,7 @@ func Build(table string, q *StructuredQuery, schema *discovery.TableSchema, perm
 	// add a `perms.Select != nil` guard: it would emit an unfiltered query, the
 	// silent widening the pointer shape exists to prevent.
 	if perms != nil {
-		if clause, rowParams := perms.Select.WhereSQL(columnType(schema)); clause != "" {
+		if clause, rowParams := perms.Select.WhereSQL(claimColumnType(schema)); clause != "" {
 			whereParts = append([]string{"(" + clause + ")"}, whereParts...)
 			params = append(params, rowParams...)
 		}
@@ -452,13 +452,19 @@ func bucketTime(t time.Time, bucketSeconds int) time.Time {
 	return t.Truncate(d)
 }
 
-// columnType looks a column's ClickHouse type up in the discovered schema, so
-// the row filter can bind an integer column's claims through the strict cast.
+// columnType looks a column's ClickHouse type up in the discovered schema.
 func columnType(schema *discovery.TableSchema) func(string) string {
 	return func(col string) string {
 		c, _ := schema.Lookup(col)
 		return c.Type
 	}
+}
+
+// claimColumnType is columnType with the zone ClickHouse reads a zone-less
+// DateTime in, in which the row filter places a claim.
+func claimColumnType(schema *discovery.TableSchema) func(string) string {
+	typeOf := columnType(schema)
+	return func(col string) string { return chsql.WithZone(typeOf(col), schema.Timezone) }
 }
 
 func schemaColumnSet(schema *discovery.TableSchema) map[string]bool {

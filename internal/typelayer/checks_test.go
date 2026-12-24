@@ -191,7 +191,7 @@ func TestIngestChecks_FailsClosed(t *testing.T) {
 func TestIngest_CheckThatCannotRunSaysWhy(t *testing.T) {
 	t.Parallel()
 	eng := testEngine(t, &discovery.TableSchema{Name: "at", Columns: []discovery.Column{
-		{Name: "id", Type: "UInt64", Position: 1}, {Name: "at", Type: "DateTime64(3)", Position: 2},
+		{Name: "id", Type: "UInt64", Position: 1}, {Name: "owner", Type: "UUID", Position: 2}, {Name: "at", Type: "DateTime64(3)", Position: 3},
 	}})
 	tbl, err := eng.Table(tenant.Default, "at")
 	require.NoError(t, err)
@@ -202,8 +202,9 @@ func TestIngest_CheckThatCannotRunSaysWhy(t *testing.T) {
 		reason  string
 		message string
 	}{
-		{"will not compile", Predicate{Column: "at", Op: "=", Values: []string{""}}, ReasonDecline, "the check will not compile: *chtypes.UnsupportedError string-reading"},
+		{"will not compile", Predicate{Column: "owner", Op: "in", Values: []string{"not-a-uuid"}}, ReasonDecline, "the check will not compile: *chtypes.SchemaError CANNOT_PARSE_UUID"},
 		{"cannot be written", Predicate{Column: "gone", Op: "=", Values: []string{"someone"}}, ReasonFilter, "the check names an unknown column or operator, or no value its column can hold"},
+		{"no such time", Predicate{Column: "at", Op: "=", Values: []string{"someday"}}, ReasonFilter, "the check names an unknown column or operator, or no value its column can hold"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

@@ -125,6 +125,11 @@ func (t *Table) view(shape RoleShape) (*Table, error) {
 			// server defaults to". Fail loudly instead.
 			return nil, fmt.Errorf("cannot inject a default into column %q: the role may not write it", c.Name)
 		}
+		// The spelling the check compares with. A claim the column cannot hold
+		// has none, and the check refuses the record whatever is stored.
+		if _, held := t.cols[c.Name].claims.Compare("=", []string{value}); len(held) == 1 {
+			value = held[0]
+		}
 		v.defaults = append(v.defaults, roleDefault{name: c.Name, typ: c.Type, value: value})
 	}
 	for _, name := range slices.Sorted(maps.Keys(shape.Defaults)) {

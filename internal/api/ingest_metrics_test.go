@@ -80,14 +80,14 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 		h.PolicySource = checkedPolicy
 		return h
 	}
-	// undecidable has a check chtypes will not compile: a DateTime64 against
-	// a string it cannot read.
+	// undecidable has a check chtypes will not compile: a UUID in a list that
+	// holds none.
 	undecidable := func(t *testing.T, pub *testutil.MockPublisher) *IngestHandler {
 		h := newTestIngestHandler(t, testutil.NewTestSchemaRegistry(t, []*discovery.TableSchema{{Name: "clicks", Columns: []discovery.Column{
-			{Name: "page", Type: "String", Position: 1}, {Name: "at", Type: "DateTime64(3)", Position: 2},
+			{Name: "page", Type: "String", Position: 1}, {Name: "owner", Type: "UUID", Position: 2},
 		}}}), pub)
 		h.PolicySource = staticPolicy(&policy.Policy{Tables: map[string]policy.TablePolicy{
-			"clicks": {"writer": {Insert: &policy.InsertPermissions{Check: map[string]policy.Filter{"at": {Eq: new("")}}}}},
+			"clicks": {"writer": {Insert: &policy.InsertPermissions{Check: map[string]policy.Filter{"owner": {In: new("not-a-uuid")}}}}},
 		}})
 		return h
 	}

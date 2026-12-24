@@ -541,7 +541,7 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 		if p.cause == "" {
 			p.wire = wireColumns(p.c.desc)
 			p.inputs = inputColumns(lib, srv, decl, p.wire)
-			if p.cols, p.cause = declaredColumns(lib, p.c.desc); p.cause != "" {
+			if p.cols, p.cause = declaredColumns(lib, p.c.desc, tz); p.cause != "" {
 				p.c.close()
 				p.c = nil
 			}
@@ -863,8 +863,8 @@ func readBy(lib *chtypes.Library, srv *chtypes.Server, cols []colDecl, name stri
 
 // filterColumn is how render writes a predicate over one column.
 type filterColumn struct {
-	ident   string        // lib.QuoteIdentifier's spelling
-	typ     string        // as the library spells it
+	ident   string // lib.QuoteIdentifier's spelling
+	claims  chsql.ClaimType
 	intType chsql.IntType // "" unless the claim binds through chsql.StrictInt
 	list    bool          // an `in` list binds as one array (chsql.ListType)
 }
@@ -879,14 +879,14 @@ type filterColumn struct {
 // stores there. Quoting once per
 // compile keeps a C call off render's per-event path. A non-empty second
 // return is the cause.
-func declaredColumns(lib *chtypes.Library, desc []chtypes.Column) (map[string]filterColumn, string) {
+func declaredColumns(lib *chtypes.Library, desc []chtypes.Column, tz string) (map[string]filterColumn, string) {
 	m := make(map[string]filterColumn, len(desc))
 	for _, c := range desc {
 		q, err := lib.QuoteIdentifier(c.Name)
 		if err != nil {
 			return nil, fmt.Sprintf("cannot quote column %q: %s", c.Name, err)
 		}
-		col := filterColumn{ident: q, typ: c.Type, list: chsql.ListType(c.Type)}
+		col := filterColumn{ident: q, claims: chsql.ClaimTypeOf(chsql.WithZone(c.Type, tz)), list: chsql.ListType(c.Type)}
 		if it, ok := chsql.IntegerType(c.Type); ok {
 			col.intType = it
 		}

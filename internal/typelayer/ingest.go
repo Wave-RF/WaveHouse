@@ -241,7 +241,7 @@ func (b *Batch) merge(w Batch) bool {
 }
 
 // parse is one chtypes call over win, with the role's column list and insert
-// options and the check filter, which retry may drop (see retry).
+// options and the check filter, if there is one.
 func (t *Table) parse(c *cursor, win []byte, settings map[string]string, chk *checkState) (chtypes.BatchResult, error) {
 	insert := t.insertOptions(c.format)
 	if c.whole {

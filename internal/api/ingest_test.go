@@ -2660,10 +2660,10 @@ func TestIngest_AutoInjectedLiteralTimestampCanonicalized(t *testing.T) {
 		"auto-injected literal must be parsed, not published in its policy spelling")
 }
 
-// TestIngest_AutoInjectedOffsetTimestampDeclined: a check literal in a spelling
-// ClickHouse reads two ways (an RFC 3339 offset) is declined, not answered, so
-// the record is a 422 and nothing is published.
-func TestIngest_AutoInjectedOffsetTimestampDeclined(t *testing.T) {
+// TestIngest_AutoInjectedOffsetTimestamp: a check literal with an RFC 3339
+// offset is the instant it names, both as the value a record that leaves the
+// column out is given and as the one its check compares with.
+func TestIngest_AutoInjectedOffsetTimestamp(t *testing.T) {
 	t.Parallel()
 	pub := &testutil.MockPublisher{}
 	h := newTestIngestHandler(t, tsRegistry(t), pub)
@@ -2686,8 +2686,8 @@ func TestIngest_AutoInjectedOffsetTimestampDeclined(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.Handle(w, withTenant(req))
 
-	require.Equal(t, http.StatusUnprocessableEntity, w.Code, w.Body.String())
-	assert.Empty(t, pub.Published())
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "2026-06-21T04:00:00Z", publishedData(t, pub)["ts"])
 }
 
 // TestIngest_TimestampGarbage_Rejected: the old fail-open is gone. An

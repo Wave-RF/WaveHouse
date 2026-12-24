@@ -86,6 +86,9 @@ type TableSchema struct {
 	// system.tables by the time the second query ran — the two scans are not one
 	// snapshot, so a consumer must not treat an empty DDL as "no such table".
 	DDL string `json:"-"`
+	// Timezone is the server's default zone (SchemaRegistry.ServerTimezone), in
+	// which ClickHouse reads a DateTime column that names none.
+	Timezone string `json:"-"`
 }
 
 // ColumnNames returns the table's column names in their discovered order
@@ -336,7 +339,7 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 		}
 		ts, ok := tables[tableName]
 		if !ok {
-			ts = &TableSchema{Name: tableName}
+			ts = &TableSchema{Name: tableName, Timezone: tzName}
 			tables[tableName] = ts
 		}
 		col := Column{

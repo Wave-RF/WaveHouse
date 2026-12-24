@@ -211,19 +211,19 @@ func verdictBool(v chtypes.Verdict) (bool, string) {
 
 // render builds the AND-joined expression and the parameter map.
 //
-// Every value binds as a {pN:String} parameter, whatever the column's declared
-// type — the same binding the SQL path uses, so both surfaces read a claim with
-// ClickHouse's own comparison-time coercion (a typed parameter disagreed with
-// the server on UInt8, Int64 and Float32 columns; the String binding matched
-// it on every column family measured): a spelling the column cannot read
-// (`abc` on a Float32 column, the server's own code 72) errors at evaluation,
-// which withholds the row. A bare String binding still wraps an
-// integer value at or past 2^64 before comparing (and a 128/256-bit column at
-// its own width), so on an integer column the parameter is compared through
-// chsql.StrictInt instead: a claim that is not the canonical spelling of a
-// value the column can hold is NULL and matches nothing on any operator, and
-// an in-range claim answers exactly as the plain binding does. The query path
-// renders the same expression (policy.ResolvedSelect.WhereSQL).
+// Every value binds as text, a {pN:String} parameter, whatever the column's
+// declared type — the same binding the SQL path uses, so both surfaces read a
+// claim with ClickHouse's own comparison-time coercion (a typed parameter
+// disagreed with the server on UInt8, Int64 and Float32 columns; the String
+// binding matched it on every column family measured): a spelling the column
+// cannot read (`abc` on a Float32 column, the server's own code 72) errors at
+// evaluation, which withholds the row. That coercion can also land on another
+// value, so two kinds of column get help first, the same on both paths
+// (policy.ResolvedSelect.WhereSQL): an integer column, where a bare String
+// wraps a value at or past 2^64, compares through chsql.StrictInt, under which
+// a claim that is not the canonical spelling of a value the column can hold is
+// NULL and matches nothing; and on a Decimal, date or time column
+// chsql.ClaimType decides what the claim compares as.
 //
 // An `in` list binds as one {pN:Array(String)} on the types chsql.ListType
 // accepts, an integer column's elements each through the same strict cast. A
@@ -231,15 +231,14 @@ func verdictBool(v chtypes.Verdict) (bool, string) {
 // integer, and the artifact compiles at most 256 KiB, whatever max_query_size
 // it is given: a claim of 2,200 withheld every row.
 //
-// Every value is encoded with chsql.EscapeStringParam, the SAME encoding the
-// SQL path uses for its `{p:String}` parameters. The artifact reads a filter
-// parameter with ClickHouse's escaped-text reader, exactly as the server reads
-// one off the HTTP interface: measured on the 26.6 artifact, a stored `a\b`
-// compared false against the raw value (the `\b` read as a backspace), and a
-// stored tab, newline or trailing backslash would not compile at all (a
+// A single value is encoded with chsql.EscapeStringParam and a list with
+// chsql.ArrayParam, the SAME encodings the SQL path uses. The artifact reads a
+// filter parameter with ClickHouse's escaped-text reader, exactly as the server
+// reads one off the HTTP interface: measured on the 26.6 artifact, a stored
+// `a\b` compared false against the raw value (the `\b` read as a backspace),
+// and a stored tab, newline or trailing backslash would not compile at all (a
 // decline — every row withheld). With the encoding applied all of them compare
-// equal, on `=` and on `in` alike. Before this, a claim carrying any of those
-// bytes silently withheld rows the SQL path returned.
+// equal, on `=` and on `in` alike.
 //
 // Identifiers are the library's own QuoteIdentifier spelling (see
 // declaredColumns). Values are never interpolated, so a hostile claim is inert
@@ -261,7 +260,7 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 	}
 	for i, p := range preds {
 		col, known := t.cols[p.Column]
-		values := chsql.UsableClaims(col.typ, p.Op, p.Values)
+		op, values := col.claims.Compare(p.Op, p.Values)
 		if !known || len(values) == 0 {
 			return "", nil, false
 		}
@@ -269,12 +268,12 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 			b.WriteString(" AND ")
 		}
 		b.WriteString(col.ident)
-		switch p.Op {
-		case "=", "!=", ">", "<":
+		switch op {
+		case "=", "!=", ">", "<", ">=", "<=":
 			if len(values) != 1 {
 				return "", nil, false
 			}
-			fmt.Fprintf(&b, " %s ", p.Op)
+			fmt.Fprintf(&b, " %s ", op)
 			bind(col, values[0])
 		case "in":
 			if col.list {

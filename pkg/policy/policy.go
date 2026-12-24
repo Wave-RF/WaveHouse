@@ -404,8 +404,8 @@ func resolvePredicates(filters map[string]Filter, claims map[string]any) []Predi
 // splice into the builder's WHERE. colType returns a column's ClickHouse type
 // ("" when unknown, or colType nil): a claim compared against an integer
 // column binds as a chsql.IntParam — the strict cast, so a claim that does not
-// fit the column matches nothing instead of wrapping (chsql.UsableClaims does
-// the same for a Decimal's and a time's extra digits) — a whole _in list as one
+// fit the column matches nothing instead of wrapping (chsql.ClaimType does the
+// same for a Decimal's, a date's and a time's) — a whole _in list as one
 // chsql.ListParam where chsql.ListType allows it, and every other value as a
 // plain string.
 //
@@ -433,8 +433,8 @@ func predicatesToSQL(preds []Predicate, colType func(string) string) ([]string, 
 				bind = func(v string) any { return chsql.IntParam{Value: v, Type: it} }
 			}
 		}
-		values := chsql.UsableClaims(typ, p.Op, p.Values)
-		switch p.Op {
+		op, values := chsql.ClaimTypeOf(typ).Compare(p.Op, p.Values)
+		switch op {
 		case "in":
 			switch {
 			case len(values) == 0:
@@ -464,7 +464,7 @@ func predicatesToSQL(preds []Predicate, colType func(string) string) ([]string, 
 				clauses = append(clauses, "1 = 0")
 				continue
 			}
-			clauses = append(clauses, fmt.Sprintf("%s %s ?", qcol, p.Op))
+			clauses = append(clauses, fmt.Sprintf("%s %s ?", qcol, op))
 			params = append(params, bind(values[0]))
 		}
 	}

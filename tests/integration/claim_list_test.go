@@ -33,7 +33,8 @@ const claimListRole = "claim_list"
 var claimIDs = "{{ jwt.ids }}"
 
 // claimTables creates a table per type, one row per value, and grants
-// claimListRole each of them through f on v, reads and inserts alike.
+// claimListRole each of them through f on v: reads, and inserts too when f is
+// an operator a check takes.
 func claimTables(t *testing.T, types map[string][]string, f policy.Filter) ([]*claimListTable, *policy.Policy) {
 	t.Helper()
 	filter := map[string]policy.Filter{"v": f}
@@ -45,10 +46,11 @@ func claimTables(t *testing.T, types map[string][]string, f policy.Filter) ([]*c
 			require.NoError(t, rowFilterInsert(t, tbl.name, map[string]any{"id": id, "v": json.RawMessage(v)}), "%s %s", ddl, v)
 			tbl.lines = append(tbl.lines, rowFilterStoredLine(t, tbl.name, uint32(id)))
 		}
-		p.Tables[tbl.name] = policy.TablePolicy{claimListRole: {
-			Select: &policy.SelectPermissions{Filter: filter},
-			Insert: &policy.InsertPermissions{Check: filter},
-		}}
+		perms := policy.RolePermissions{Select: &policy.SelectPermissions{Filter: filter}}
+		if f.Eq != nil || f.In != nil {
+			perms.Insert = &policy.InsertPermissions{Check: filter}
+		}
+		p.Tables[tbl.name] = policy.TablePolicy{claimListRole: perms}
 		tables = append(tables, tbl)
 	}
 	withPolicy(t, *p)
@@ -116,13 +118,13 @@ func (c *claimListTable) inserted(t *testing.T, auth string) []int {
 }
 
 // perValue is the ids ClickHouse itself returns for the list written out as
-// one parameter per value, each integer through the strict cast and without
-// the claims no value equals (TestClaim_ExtraDigitsMatchNothing). A refusal
+// one parameter per value, each integer through the strict cast and each time
+// as chsql.ClaimType spells it (TestClaim_ComparesAsTheValueItNames). A refusal
 // admits nothing.
 func (c *claimListTable) perValue(t *testing.T, list []string) []int {
 	t.Helper()
 	it, isInt := chsql.IntegerType(c.ddl)
-	list = chsql.UsableClaims(c.ddl, "in", list)
+	_, list = chsql.ClaimTypeOf(chsql.WithZone(c.ddl, "UTC")).Compare("in", list)
 	if len(list) == 0 {
 		return []int{}
 	}
@@ -225,37 +227,140 @@ func TestClaimList_EverySurfaceAdmitsWhatClickHouseDoes(t *testing.T) {
 	t.Logf("%d lists over %d types, %d rows admitted", lists, len(types), admitted)
 }
 
-// TestClaim_ExtraDigitsMatchNothing: ClickHouse cuts a claim's digits past the
-// column's scale, and reads "-" as a Decimal's 0, so each of these claims
-// would match a row that holds another value. None does, on any surface.
-func TestClaim_ExtraDigitsMatchNothing(t *testing.T) {
+// place is where a claim falls among a table's rows, which are in order: below
+// lo they are smaller, from hi on they are larger, and one between holds the
+// claim itself, or its first digits when fits is false.
+type place struct {
+	lo, hi int
+	fits   bool // the column can hold the claim
+}
+
+func isRow(i int) place   { return place{i, i + 1, true} }
+func nearRow(i int) place { return place{i, i + 1, false} } // a digit past the column's scale
+func before(i int) place  { return place{i, i, true} }
+func outside(i int) place { return place{i, i, false} } // before(i), out of the column's range
+
+// noPlace is a claim that names no value of the type, which passes no row.
+var noPlace = place{lo: -1}
+
+// admits is the rows `v op claim` admits out of n.
+func (p place) admits(op string, n int) []int {
+	ids := []int{}
+	for i := range n {
+		var ok bool
+		switch op {
+		case "_eq", "_in":
+			ok = p.fits && i >= p.lo && i < p.hi
+		case "_neq":
+			ok = i < p.lo || i >= p.hi
+		case "_gt":
+			ok = i >= p.hi
+		case "_lt":
+			ok = i < p.lo
+		}
+		if ok && p != noPlace {
+			ids = append(ids, i)
+		}
+	}
+	return ids
+}
+
+// injected reports whether an insert that leaves v out, and so is given the
+// claim, goes through.
+func (c *claimListTable) injected(t *testing.T, auth string) bool {
+	t.Helper()
+	status, resp := postIngest(t, c.name, "application/x-ndjson", `{"id":2000}`+"\n", auth)
+	require.Equal(t, http.StatusOK, status, "%v", resp)
+	return resp["results"].([]any)[0].(map[string]any)["ok"] == true
+}
+
+// TestClaim_ComparesAsTheValueItNames: ClickHouse moves a claim its column
+// cannot hold to a value it can. It cuts digits past the scale, moves a date or
+// a time out of range to the column's end (26.3 wraps a DateTime), shifts a
+// time daylight saving skips and reads "-" as a Decimal's 0. Each of those
+// would admit rows the claim does not name. The place of every claim here is
+// written out by hand, and every operator on every surface answers from it.
+func TestClaim_ComparesAsTheValueItNames(t *testing.T) {
 	t.Parallel()
-	types := map[string][]string{
-		"Decimal(9, 2)": {`1.5`, `0`, `-1.5`}, "Nullable(Decimal(38, 2))": {`1.5`, `0`, `-1.5`, `null`},
-		"DateTime": {`"2026-06-21 04:00:00"`}, "DateTime64(3)": {`"2026-06-21 04:00:00.123"`, `"2026-06-21 04:00:00"`},
+	unix := []string{`"1970-01-01T00:00:00Z"`, `"1970-01-01T00:00:01Z"`, `"2026-06-21T04:00:00Z"`, `"2106-02-07T06:28:14Z"`, `"2106-02-07T06:28:15Z"`}
+	utc := map[string]place{
+		"1970-01-01 00:00:00": isRow(0), "1970-01-01": isRow(0), "0000000000": isRow(0), "1970-01-01T09:00:00+09:00": isRow(0),
+		"2026-06-21 04:00:00": isRow(2), "2026-06-21T04:00:00": isRow(2), "2026-06-21 04:00:00.0": isRow(2), "1782014400": isRow(2), "1782014400.0": isRow(2), "2026-06-21T04:00:00Z": isRow(2), "2026-06-21T13:00:00+09:00": isRow(2),
+		"2106-02-07 06:28:15": isRow(4), "4294967295": isRow(4),
+		"1969-12-31 23:59:59": outside(0), "1960-01-01 00:00:00": outside(0), "0001-01-01": outside(0), "1970-01-01T00:00:00+09:00": outside(0),
+		"2026-06-21": before(2), "2106-02-07 06:28:16": outside(5), "2107-01-01 00:00:00": outside(5), "4294967296": outside(5), "4294968296": outside(5), "2200-01-01T00:00:00Z": outside(5),
+		"2026-06-21 04:00:00.5": nearRow(2), "1782014400.7": nearRow(2), "2026-06-21T04:00:00.999Z": nearRow(2),
+		"1782014400123": noPlace, " 1782014400123": noPlace, " 1782014400": noPlace, "1782014400123456": noPlace, "0": noPlace, "": noPlace, "abc": noPlace, "2026-06-21 4:00:00": noPlace, "21.06.2026 04:00:00": noPlace, "2026-02-30 00:00:00": noPlace,
 	}
-	decimal := map[string][]int{
-		"1.5": {0}, "1.50": {0}, "15e-1": {0}, "0": {1}, "-1.500": {2},
-		"1.505": {}, "1.509": {}, "-1.505": {}, "0.001": {}, "1.5e-3": {}, "-": {}, ".": {}, "abc": {},
+	dates := map[string]place{
+		"1970-01-01": isRow(0), "2026-06-21": isRow(1), "2149-06-06": isRow(2), "1960-01-01": outside(0), "1969-12-31": outside(0), "2026-06-20": before(1), "2149-06-07": outside(3), "2200-01-01": outside(3),
+		"20624": noPlace, "20260621": noPlace, "2026-6-21": noPlace, "2026-06-31": noPlace, "2026-06-21 00:00:00": noPlace, "2026-06-21T00:00:00Z": noPlace, "": noPlace, "abc": noPlace,
 	}
-	claims := map[string]map[string][]int{
-		"Decimal(9, 2)": decimal, "Nullable(Decimal(38, 2))": decimal,
-		"DateTime": {"2026-06-21 04:00:00": {0}, "2026-06-21 04:00:00.5": {}, "2026-06-21 04:00:00.999": {}, "1782014400": {0}, "1782014400.7": {}, "1782014400123456": {}},
-		"DateTime64(3)": {
-			"2026-06-21 04:00:00.123": {0}, "2026-06-21 04:00:00.1230": {0}, "2026-06-21 04:00:00.1239": {}, "2026-06-21 04:00:00.0001": {},
-			"1782014400.123": {0}, "1782014400.1239": {}, "1782014400123456": {},
-		},
+	decimals := map[string]place{
+		"-1.5": isRow(0), "-1.500": isRow(0), "0": isRow(1), "1.5": isRow(2), "1.50": isRow(2), "15e-1": isRow(2), "-2": before(0), "1": before(2), "2": before(3),
+		"-1.505": nearRow(0), "0.001": nearRow(1), "1.5e-3": nearRow(1), "1.505": nearRow(2), "1.509": nearRow(2), "-": noPlace, ".": noPlace, "abc": noPlace, "": noPlace,
+	}
+	tests := map[string]struct {
+		rows   []string
+		claims map[string]place
+	}{
+		"Decimal(9, 2)":             {[]string{`-1.5`, `0`, `1.5`}, decimals},
+		"Nullable(Decimal(38, 2))":  {[]string{`-1.5`, `0`, `1.5`, `null`}, decimals},
+		"Date":                      {[]string{`"1970-01-01"`, `"2026-06-21"`, `"2149-06-06"`}, dates},
+		"Nullable(Date)":            {[]string{`"1970-01-01"`, `"2026-06-21"`, `"2149-06-06"`, `null`}, dates},
+		"DateTime('UTC')":           {unix, utc},
+		"Nullable(DateTime('UTC'))": {append(slices.Clone(unix), `null`), utc},
+		"DateTime":                  {unix, utc}, // the server's zone, UTC here
+		"DateTime('Europe/Berlin')": {unix, map[string]place{
+			"1970-01-01 01:00:00": isRow(0), "2026-06-21 06:00:00": isRow(2), "2026-06-21T04:00:00Z": isRow(2), "1782014400": isRow(2), "2106-02-07 07:28:15": isRow(4),
+			"1970-01-01 00:59:59": outside(0), "2026-06-21 04:00:00": before(2), "2106-02-07 07:28:16": outside(5), "2026-03-29 02:30:00": noPlace,
+		}},
+		// 02:30 on 29 March is skipped there, and on 25 October comes twice, of which ClickHouse takes the first.
+		"DateTime64(0, 'Europe/Berlin')": {[]string{`"2026-03-29T00:30:00Z"`, `"2026-03-29T01:30:00Z"`, `"2026-10-25T00:30:00Z"`, `"2026-10-25T01:30:00Z"`}, map[string]place{
+			"2026-03-29 01:30:00": isRow(0), "2026-03-29 02:30:00": noPlace, "2026-03-29 03:30:00": isRow(1), "2026-10-25 02:30:00": isRow(2), "2026-10-25T02:30:00+01:00": isRow(3), "1792891800": isRow(3), "2026-10-25 03:00:00": before(4),
+		}},
+		"DateTime64(3, 'UTC')": {[]string{`"1900-01-01 00:00:00"`, `"1900-01-01 12:00:00"`, `"2026-06-21 04:00:00.123"`, `"2299-12-31 23:59:59.999"`}, map[string]place{
+			"1900-01-01 00:00:00": isRow(0), "1900-01-01": isRow(0), "1900-01-01 12:00:00.000": isRow(1), "2299-12-31 23:59:59.999": isRow(3),
+			"2026-06-21 04:00:00.123": isRow(2), "2026-06-21 04:00:00.1230": isRow(2), "1782014400.123": isRow(2), "2026-06-21T04:00:00.123Z": isRow(2),
+			"1899-12-31 23:59:59": outside(0), "1899-12-31 12:00:00": outside(0), "1800-01-01 00:00:00": outside(0), "0001-01-01": outside(0), "1800-01-01T00:00:00Z": outside(0),
+			"1900-01-01 00:00:01": before(1), "1970-01-01 00:00:00": before(2), "0000000000": before(2), "1782014400": before(2), "2300-01-01 00:00:00": outside(4), "9999-12-31 23:59:59": outside(4),
+			"2026-06-21 04:00:00.1239": nearRow(2), "1782014400.1239": nearRow(2), "1782014400123": noPlace, " 1782014400123456": noPlace, "1969-12-31T23:59:59Z": noPlace, "": noPlace,
+		}},
+		"DateTime64(9, 'UTC')": {[]string{`"1970-01-01 00:00:00"`, `"2262-04-11 23:47:16.854775807"`}, map[string]place{
+			"1970-01-01 00:00:00": isRow(0), "2262-04-11 23:47:16.854775807": isRow(1), "9223372036.854775807": isRow(1), "2262-04-11 23:47:16.854775806": before(1),
+			"9223372036.854775808": outside(2), "2262-04-11 23:47:17": outside(2), "2299-12-31": outside(2), "1677-01-01": outside(0),
+		}},
+		"Date32": {[]string{`"1900-01-01"`, `"2026-06-21"`, `"2299-12-31"`}, map[string]place{
+			"1900-01-01": isRow(0), "2299-12-31": isRow(2), "1899-12-31": outside(0), "1800-01-01": outside(0), "2300-01-01": outside(3), "9999-12-31": outside(3),
+		}},
+		"Time": {[]string{`"-999:59:59"`, `"04:00:00"`, `"999:59:59"`}, map[string]place{
+			"-999:59:59": isRow(0), "04:00:00": isRow(1), "999:59:59": isRow(2), "-04:00:00": before(1), "04:00:00.5": nearRow(1), "1000:00:00": noPlace, "14400": noPlace, "4:00:00": noPlace,
+		}},
+	}
+	types := map[string][]string{}
+	for ddl, tt := range tests {
+		types[ddl] = tt.rows
 	}
 	eval := stream.NewRowEvaluator(env(t).types)
-	for op, f := range map[string]policy.Filter{"_eq": {Eq: &claimIDs}, "_in": {In: &claimIDs}} {
+	for op, f := range map[string]policy.Filter{"_eq": {Eq: &claimIDs}, "_in": {In: &claimIDs}, "_neq": {Neq: &claimIDs}, "_gt": {Gt: &claimIDs}, "_lt": {Lt: &claimIDs}} {
 		tables, p := claimTables(t, types, f)
 		for _, tbl := range tables {
-			for v, want := range claims[tbl.ddl] {
+			n := len(tbl.rows)
+			if tbl.rows[n-1] == "null" {
+				n--
+			}
+			for v, at := range tests[tbl.ddl].claims {
+				want := at.admits(op, n)
 				claims := map[string]any{"ids": v}
 				auth := bearer(t, claimListRole, claims)
 				assert.Equal(t, want, tbl.queried(t, auth), "/v1/query: %s %s %q", tbl.ddl, op, v)
 				assert.Equal(t, want, tbl.streamed(t, eval, p, claims), "stream: %s %s %q", tbl.ddl, op, v)
-				assert.Equal(t, want, tbl.inserted(t, auth), "insert check: %s %s %q", tbl.ddl, op, v)
+				if op == "_eq" || op == "_in" {
+					assert.Equal(t, want, tbl.inserted(t, auth), "insert check: %s %s %q", tbl.ddl, op, v)
+				}
+				if op == "_eq" {
+					assert.Equal(t, at.fits, tbl.injected(t, auth), "injected: %s %q", tbl.ddl, v)
+				}
 			}
 		}
 	}

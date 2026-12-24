@@ -750,28 +750,25 @@ type ingestAnswer struct {
 	err  error
 }
 
-// pauseBetweenWindows starts reading a 50-record body, two records a window,
-// and holds its engine's only parse slot between two of its windows until
-// resume.
+// pausedRecords is how many records that body has: enough windows that the slot
+// is taken from it long before its last.
+const pausedRecords = 5000
+
+// pauseBetweenWindows starts reading a body, two records a window, and holds
+// its engine's only parse slot between two of its windows until resume.
 func pauseBetweenWindows(ctx context.Context, t *testing.T, eng *Engine, limit time.Duration) (resume func(), done <-chan ingestAnswer) {
 	t.Helper()
 	eng.slots = make(chan struct{}, 1)
-	// The first window waits for this slot. Queueing for the next turn behind
-	// it takes the slot between the body's first windows.
-	eng.slots <- struct{}{}
 	answers := make(chan ingestAnswer, 1)
 	go func() {
 		b, err := eng.IngestRole(ctx, tenant.Default, "pair", RoleShape{}, FormatJSONEachRow,
-			IngestOptions{Window: Limits{Bytes: 1 << 30, Records: 2}, TimeLimit: limit}, pairBody(50))
+			IngestOptions{Window: Limits{Bytes: 1 << 30, Records: 2}, TimeLimit: limit}, pairBody(pausedRecords))
 		answers <- ingestAnswer{len(b.Rows), err}
 	}()
-	require.Eventually(t, func() bool { return len(eng.long) == 1 }, 5*time.Second, 100*time.Microsecond)
-	time.Sleep(slotWait / 5) // let the body reach the queue first
-	turn := make(chan error, 1)
-	go func() { turn <- take(ctx, eng.slots, 0, nil) }()
-	time.Sleep(slotWait / 5)
-	<-eng.slots
-	require.NoError(t, <-turn)
+	// Slots go out in arrival order, so this wait gets the one the body gives
+	// back after a window.
+	require.Eventually(t, func() bool { return len(eng.slots) == 1 }, 5*time.Second, 50*time.Microsecond)
+	require.NoError(t, take(ctx, eng.slots, 0, nil))
 	require.Len(t, eng.long, 1, "the body is between two windows")
 	return func() { <-eng.slots }, answers
 }
@@ -793,7 +790,7 @@ func TestIngestRole_WaitsBetweenWindows(t *testing.T) {
 		resume()
 		got := <-done
 		require.NoError(t, got.err)
-		assert.Equal(t, 50, got.rows)
+		assert.Equal(t, pausedRecords, got.rows)
 	})
 	t.Run("until the time limit", func(t *testing.T) {
 		t.Parallel()
