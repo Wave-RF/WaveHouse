@@ -69,6 +69,64 @@ func TestIngest_FlowsToClickHouseWithoutDLQ(t *testing.T) {
 	assert.False(t, hasDLQ, "successful inserts should not produce DLQ entries")
 }
 
+// TestIngest_NumbersAgainstADirectInsert compares the numbers an ingest stores
+// with what ClickHouse stores for the same body sent to it directly: every
+// float bit for bit, and in a JSON or Dynamic column every value and its type,
+// which are the same but for a float with no fraction (deployment.md, "Numbers on their
+// way to ClickHouse").
+func TestIngest_NumbersAgainstADirectInsert(t *testing.T) {
+	t.Parallel()
+	const columns = "id UInt32, f Float64, f32 Float32, doc JSON, typed JSON(n Float64), dyn Dynamic"
+	numbers := []string{
+		"0", "7", "20.5", "4.69", "0.1", "-1.5e-7", "1.2345678901234567e-15", "16777217", "9007199254740993",
+		"1e25", "1.7976931348623157e308", "5e-324", "18446744073709551615",
+		"20.0", "-3.0", "1e3", "1e18", "1e20", "-1e19",
+	}
+	// What a float with no fraction is read back as: ClickHouse writes it as
+	// plain digits up to 1e21.
+	readBack := map[string]string{
+		"20.0": "Int64", "-3.0": "Int64", "1e3": "Int64", "1e18": "Int64", "1e20": "String", "-1e19": "String",
+	}
+	var body strings.Builder
+	for i, n := range numbers {
+		f32 := n
+		if i == 10 || i == 11 {
+			f32 = "0" // past Float32's range
+		}
+		fmt.Fprintf(&body, `{"id":%d,"f":%s,"f32":%s,"doc":{"n":%s},"typed":{"n":%s},"dyn":%s}`+"\n", i, n, f32, n, n, n)
+	}
+
+	ingested, direct := createTable(t, columns, "ORDER BY id"), createTable(t, columns, "ORDER BY id")
+	status, answer := postIngest(t, ingested, "application/x-ndjson", body.String(), "")
+	require.Equal(t, http.StatusOK, status, "body=%v", answer)
+	rowFilterCH(t, http.MethodPost, url.Values{"query": {"INSERT INTO " + direct + " FORMAT JSONEachRow"}}, strings.NewReader(body.String()))
+	eventuallyRows(t, ingested, "1", uint64(len(numbers)))
+
+	read := func(table string) [][]string {
+		out := rowFilterCH(t, http.MethodPost, url.Values{}, strings.NewReader(
+			"SELECT hex(reinterpretAsUInt64(f)), hex(reinterpretAsUInt32(f32)), hex(reinterpretAsUInt64(typed.n)), "+
+				"toString(doc.n), toString(dyn), dynamicType(doc.n), dynamicType(dyn) FROM "+table+" ORDER BY id FORMAT TSV"))
+		var rows [][]string
+		for line := range strings.Lines(string(out)) {
+			rows = append(rows, strings.Split(strings.TrimSuffix(line, "\n"), "\t"))
+		}
+		return rows
+	}
+	got, want := read(ingested), read(direct)
+	require.Len(t, want, len(numbers))
+	require.Len(t, got, len(numbers))
+	for i, n := range numbers {
+		assert.Equal(t, want[i][:3], got[i][:3], "%s: the typed values", n)
+		if typ, ok := readBack[n]; ok {
+			assert.Equal(t, []string{"Float64", "Float64"}, want[i][5:], "%s: ClickHouse's own types", n)
+			assert.Equal(t, []string{typ, typ}, got[i][5:], "%s: the types read back", n)
+			continue
+		}
+		assert.Equal(t, want[i][3:5], got[i][3:5], "%s: the untyped values", n)
+		assert.Equal(t, want[i][5:], got[i][5:], "%s: the types", n)
+	}
+}
+
 // TestIngest_ComputedColumns_FlowToClickHouse is the CI-visible guard for the
 // class that broke ingest outright once the worker began naming columns
 // explicitly: ClickHouse refuses a MATERIALIZED column in an INSERT column list
