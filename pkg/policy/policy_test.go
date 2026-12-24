@@ -1763,16 +1763,17 @@ func TestPredicates_FailsClosedWhereNoRowMayBeAdmitted(t *testing.T) {
 	assert.Empty(t, preds, "a resolved but unfiltered read side admits every row")
 }
 
-// TestWhereSQL_IntegerColumnsBindThroughTheStrictCast: given the column types,
-// a claim on an integer column binds as a chsql.IntParam carrying the bare
-// integer type (the query builder expands it to chsql.StrictInt), and a claim
-// on any other column binds as the plain string it always did. Without types
+// TestWhereSQL_IntegerAndTimeColumnsBindThroughTheStrictCast: given the column types,
+// a claim on an integer or a DateTime column binds as a chsql.ClaimParam
+// carrying the column's type (the query builder expands it to the type's strict
+// cast), and a claim on any other column as the plain string. Without types
 // (nil) every claim is a plain string.
-func TestWhereSQL_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
+func TestWhereSQL_IntegerAndTimeColumnsBindThroughTheStrictCast(t *testing.T) {
 	t.Parallel()
-	types := map[string]string{"tenant": "Nullable(UInt64)", "org": "String", "n": "Int128", "s": "LowCardinality(String)", "tags": "Array(UInt8)"}
+	types := map[string]string{"at": "DateTime('Asia/Tokyo')", "tenant": "Nullable(UInt64)", "org": "String", "n": "Int128", "s": "LowCardinality(String)", "tags": "Array(UInt8)"}
 	p := &Policy{Tables: map[string]TablePolicy{
 		"t": {"r": {Select: &SelectPermissions{Filter: map[string]Filter{
+			"at":     {Gt: new("2026-06-21")},
 			"tenant": {Eq: new("{{ jwt.tenant }}")},
 			"org":    {Neq: new("x")},
 			"n":      {In: new("{{ jwt.ns }}")},
@@ -1793,7 +1794,8 @@ func TestWhereSQL_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 		i += n
 	}
 	require.Equal(t, len(params), i, "every ? has exactly one param")
-	assert.Equal(t, []any{chsql.IntParam{Value: "18446744073709551621", Type: "UInt64"}}, byClause["`tenant` = ?"])
+	assert.Equal(t, []any{chsql.ClaimParam{Value: "18446744073709551621", Type: "Nullable(UInt64)"}}, byClause["`tenant` = ?"])
+	assert.Equal(t, []any{chsql.ClaimParam{Value: "2026-06-21 00:00:00", Type: "DateTime('Asia/Tokyo')"}}, byClause["`at` > ?"])
 	assert.Equal(t, []any{"x"}, byClause["`org` != ?"])
 	// An _in list binds whole, but on a type chsql.ListType leaves out.
 	assert.Equal(t, []any{chsql.ListParam{Values: []string{"1", "-2"}, Type: "Int128"}}, byClause["`n` IN ?"])

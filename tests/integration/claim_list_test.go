@@ -118,24 +118,20 @@ func (c *claimListTable) inserted(t *testing.T, auth string) []int {
 }
 
 // perValue is the ids ClickHouse itself returns for the list written out as
-// one parameter per value, each integer through the strict cast and each time
-// as chsql.ClaimType spells it (TestClaim_ComparesAsTheValueItNames). A refusal
-// admits nothing.
+// one parameter per value, each as chsql.ClaimType spells and casts it
+// (TestClaim_ComparesAsTheValueItNames). A refusal admits nothing.
 func (c *claimListTable) perValue(t *testing.T, list []string) []int {
 	t.Helper()
-	it, isInt := chsql.IntegerType(c.ddl)
-	_, list = chsql.ClaimTypeOf(chsql.WithZone(c.ddl, "UTC")).Compare("in", list)
+	typ := chsql.ClaimTypeOf(chsql.WithZone(c.ddl, "UTC"))
+	_, list = typ.Compare("in", list)
 	if len(list) == 0 {
 		return []int{}
 	}
 	q := url.Values{"database": {testCHDatabase}}
 	args := make([]string, len(list))
 	for i, v := range list {
-		args[i] = fmt.Sprintf("{p%d:String}", i)
+		args[i] = typ.Cast(fmt.Sprintf("{p%d:String}", i), true)
 		q.Set(fmt.Sprintf("param_p%d", i), chsql.EscapeStringParam(v))
-		if isInt {
-			args[i] = chsql.StrictInt(args[i], it)
-		}
 	}
 	q.Set("query", "SELECT id FROM "+c.name+" WHERE id < 1000 AND v IN ("+strings.Join(args, ", ")+") ORDER BY id FORMAT TSV")
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, env(t).chHTTPURL+"?"+q.Encode(), nil)
@@ -315,6 +311,13 @@ func TestClaim_ComparesAsTheValueItNames(t *testing.T) {
 			"1970-01-01 01:00:00": isRow(0), "2026-06-21 06:00:00": isRow(2), "2026-06-21T04:00:00Z": isRow(2), "1782014400": isRow(2), "2106-02-07 07:28:15": isRow(4),
 			"1970-01-01 00:59:59": outside(0), "2026-06-21 04:00:00": before(2), "2106-02-07 07:28:16": outside(5), "2026-03-29 02:30:00": noPlace,
 		}},
+		// Go's zone tables have no gap at 00:00:30, and releases of them put Winnipeg an hour apart by 2106.
+		"DateTime('America/St_Johns')": {[]string{`"2007-03-11T02:30:30Z"`, `"2007-03-11T03:30:30Z"`, `"2007-03-11T04:30:30Z"`}, map[string]place{
+			"2007-03-10 23:00:30": isRow(0), "2007-03-11 00:00:30": noPlace, "2007-03-11 01:00:00": before(1), "2007-03-11 01:00:30": isRow(1), "2007-03-11 02:00:30": isRow(2), "2007-03-11T03:30:30Z": isRow(1),
+		}},
+		"DateTime('America/Winnipeg')": {unix, map[string]place{
+			"1969-12-31 18:00:00": isRow(0), "1969-12-31 17:59:59": outside(0), "2106-02-07 00:28:16": before(3), "2106-02-07 01:28:15": isRow(4), "2106-02-07 01:28:16": outside(5), "2106-02-08 00:00:00": outside(5),
+		}},
 		// 02:30 on 29 March is skipped there, and on 25 October comes twice, of which ClickHouse takes the first.
 		"DateTime64(0, 'Europe/Berlin')": {[]string{`"2026-03-29T00:30:00Z"`, `"2026-03-29T01:30:00Z"`, `"2026-10-25T00:30:00Z"`, `"2026-10-25T01:30:00Z"`}, map[string]place{
 			"2026-03-29 01:30:00": isRow(0), "2026-03-29 02:30:00": noPlace, "2026-03-29 03:30:00": isRow(1), "2026-10-25 02:30:00": isRow(2), "2026-10-25T02:30:00+01:00": isRow(3), "1792891800": isRow(3), "2026-10-25 03:00:00": before(4),
@@ -328,7 +331,7 @@ func TestClaim_ComparesAsTheValueItNames(t *testing.T) {
 		}},
 		"DateTime64(9, 'UTC')": {[]string{`"1970-01-01 00:00:00"`, `"2262-04-11 23:47:16.854775807"`}, map[string]place{
 			"1970-01-01 00:00:00": isRow(0), "2262-04-11 23:47:16.854775807": isRow(1), "9223372036.854775807": isRow(1), "2262-04-11 23:47:16.854775806": before(1),
-			"9223372036.854775808": outside(2), "2262-04-11 23:47:17": outside(2), "2299-12-31": outside(2), "1677-01-01": outside(0),
+			"9223372036.854775808": outside(2), "2262-04-13": outside(2), "2299-12-31": outside(2), "2262-04-11 23:47:17": noPlace /* no zone settles it, and ClickHouse has no value for it */, "1677-01-01": outside(0),
 		}},
 		"Date32": {[]string{`"1900-01-01"`, `"2026-06-21"`, `"2299-12-31"`}, map[string]place{
 			"1900-01-01": isRow(0), "2299-12-31": isRow(2), "1899-12-31": outside(0), "1800-01-01": outside(0), "2300-01-01": outside(3), "9999-12-31": outside(3),

@@ -64,7 +64,7 @@ const chRendering = "JSONEachRow/6"
 // Semantics a profile must not change: timeout_overflow_mode=throw, so a
 // query past max_execution_time fails rather than answering (and caching) the
 // rows it had so far; transform_null_in=0, so a row filter's claim that
-// resolves to NULL (StrictInt on a Nullable column) matches no row, the NULL
+// resolves to NULL (a strict cast on a Nullable column) matches no row, the NULL
 // tenant's included; output_format_json_validate_utf8=1, so an invalid UTF-8
 // value is written with U+FFFD rather than as raw bytes that leave the body
 // invalid JSON (ClickHouse's default is 0). Measured on 24.8.14.39 and

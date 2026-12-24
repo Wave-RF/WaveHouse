@@ -306,6 +306,27 @@ func TestBuild_PolicyPredicate_SurvivesCraftedIdentifiers(t *testing.T) {
 	}
 }
 
+// TestBuild_PolicyPredicate_TimesReadInTheServersZone: a claim on a DateTime is
+// cast in the column's zone, which is the server's when the type names none.
+func TestBuild_PolicyPredicate_TimesReadInTheServersZone(t *testing.T) {
+	t.Parallel()
+	ids := map[string]any{"at": []any{"1970-01-01 08:59:59"}}
+	for typ, want := range map[string]string{"DateTime": "Asia/Tokyo", "Nullable(DateTime('America/St_Johns'))": "America/St_Johns"} {
+		schema := &discovery.TableSchema{Name: "clicks", Timezone: "Asia/Tokyo", Columns: []discovery.Column{{Name: "page", Type: "String"}, {Name: "ts", Type: typ}}}
+		for filter, sql := range map[*policy.Filter]string{
+			{Gt: new("1970-01-01 08:59:59")}: "`ts` > " + chsql.ClaimTypeOf("DateTime('"+want+"')").Cast("{p0:String}", false),
+			{In: new("{{ jwt.at }}")}:        "`ts` IN (SELECT " + chsql.ClaimTypeOf("DateTime('"+want+"')").Cast("v", true) + " FROM _p0)",
+		} {
+			require.Contains(t, sql, `\'`+want+`\'`)
+			res, err := Build("clicks", &StructuredQuery{Columns: []string{"page"}}, schema, permsFiltering(map[string]policy.Filter{"ts": *filter}, ids), 0, DefaultMaxRows)
+			require.NoError(t, err)
+			b, err := res.Bind()
+			require.NoError(t, err)
+			assert.Equal(t, "SELECT `page` FROM `clicks` WHERE ("+sql+") LIMIT 10000", b.SQL)
+		}
+	}
+}
+
 // TestBuild_PolicyPredicate_IntegerColumnsBindThroughTheStrictCast pins the
 // query path's half of the integer-claim rule: a policy claim compared against
 // an integer column (any width, Nullable or LowCardinality) renders as
@@ -313,24 +334,6 @@ func TestBuild_PolicyPredicate_SurvivesCraftedIdentifiers(t *testing.T) {
 // every other column keeps the plain {pN:String} form. The typelayer renders
 // the same expression for the stream and the insert check. An _in list is one
 // table instead (TestBuild_ClaimListBindsAsOneTable).
-// TestBuild_PolicyPredicate_TimesReadInTheServersZone: whether a claim is in a
-// zone-less DateTime's range is judged in the zone the server reads it in.
-func TestBuild_PolicyPredicate_TimesReadInTheServersZone(t *testing.T) {
-	t.Parallel()
-	perms := permsFiltering(map[string]policy.Filter{"ts": {Gt: new("1970-01-01 08:59:59")}}, nil)
-	for zone, want := range map[string][2]string{
-		"UTC":        {"`ts` > {p0:String}", "1970-01-01 08:59:59"},
-		"Asia/Tokyo": {"`ts` >= {p0:String}", "0000000000"}, // that is in 1969 there
-	} {
-		schema := &discovery.TableSchema{Name: "clicks", Timezone: zone, Columns: []discovery.Column{{Name: "page", Type: "String"}, {Name: "ts", Type: "DateTime"}}}
-		res, err := Build("clicks", &StructuredQuery{Columns: []string{"page"}}, schema, perms, 0, DefaultMaxRows)
-		require.NoError(t, err)
-		sql, params := bindTexts(t, res)
-		assert.Equal(t, "SELECT `page` FROM `clicks` WHERE ("+want[0]+") LIMIT 10000", sql, zone)
-		assert.Equal(t, []string{want[1]}, params, zone)
-	}
-}
-
 func TestBuild_PolicyPredicate_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 	t.Parallel()
 	schema := &discovery.TableSchema{Name: "clicks", Columns: []discovery.Column{

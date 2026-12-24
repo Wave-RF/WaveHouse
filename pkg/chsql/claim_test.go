@@ -52,17 +52,18 @@ func TestClaimType_Compare(t *testing.T) {
 		},
 		{
 			types: []string{"DateTime('UTC')", "Nullable(DateTime('UTC'))", "LowCardinality(DateTime('UTC'))"},
-			same:  []string{"1970-01-01 00:00:00", "2026-06-21 04:00:00", "2106-02-07 06:28:15", "0000000000", "1782014400", "4294967295"},
+			// A local time past the range is ClickHouse's to place, up to the years a DateTime64 lacks.
+			same: []string{"1970-01-01 00:00:00", "2026-06-21 04:00:00", "2106-02-07 06:28:15", "0000000000", "1782014400", "4294967295", "1969-12-31 23:59:59", "2106-02-07 06:28:16", "2107-01-01 00:00:00", "1900-01-01 00:00:00", "2299-12-31 23:59:59"},
 			as: map[string]string{
-				"2026-06-21": "2026-06-21 00:00:00", "2026-06-21T04:00:00": "2026-06-21 04:00:00", "2026-06-21 04:00:00.000": "2026-06-21 04:00:00", "1782014400.0": "1782014400", "999999999": "0999999999",
+				"1960-01-01": "1960-01-01 00:00:00", "2026-06-21": "2026-06-21 00:00:00", "2026-06-21T04:00:00": "2026-06-21 04:00:00", "2026-06-21 04:00:00.000": "2026-06-21 04:00:00", "1782014400.0": "1782014400", "999999999": "0999999999",
 				"2026-06-21T04:00:00Z": "1782014400", "2026-06-21T04:00:00.0Z": "1782014400", "2026-06-21T13:00:00+09:00": "1782014400", "2026-06-21 00:00:00-04:00": "1782014400", "1970-01-01T00:00:00Z": "0000000000",
 			},
 			cut:   map[string]string{"2026-06-21 04:00:00.5": "2026-06-21 04:00:00", "2026-06-21T04:00:00.999Z": "1782014400", "1782014400.7": "1782014400"},
-			below: []string{"1969-12-31 23:59:59", "1969-12-31T23:59:59.9Z", "1960-01-01", "0001-01-01 00:00:00", "1970-01-01T00:00:00+09:00"}, min: "0000000000",
-			above: []string{"2106-02-07 06:28:16", "2107-01-01 00:00:00", "9999-12-31", "2106-02-07T06:28:15-01:00", "4294967296", "9999999999"}, max: "4294967295",
+			below: []string{"1899-12-31 23:59:59", "1969-12-31T23:59:59.9Z", "0001-01-01 00:00:00", "1970-01-01T00:00:00+09:00"}, min: "0000000000",
+			above: []string{"2300-01-01 00:00:00", "9999-12-31", "2106-02-07T06:28:15-01:00", "4294967296", "9999999999"}, max: "4294967295",
 			never: []string{
 				"", "0", "-1", "17820144", "17820144001", "1782014400123", "1782014400123456", "1782014400123456789", " 1782014400123", " 1782014400", "1782014400 ", "+1782014400", "-1782014400", "1e9", "20260621", "20260621040000",
-				" 2026-06-21 04:00:00", "2026-06-21 04:00:00\n", "2026-06-21\t04:00:00", "2026-06-21 04:00", "2026-06-21 4:00:00", "2026-06-21 24:00:00", "2026-06-21 23:59:60", "2026-06-21 04:00:00.", "2026-06-21 04:00:00 UTC", "2026-06-21 04:00:00z", "2026-06-21T04:00:00+0900", "2026-06-21T04:00:00+25:00", "2026-06-21Z",
+				" 2026-06-21 04:00:00", "2026-06-21 04:00:00\n", "2026-06-21\t04:00:00", "2026-06-21 04:00", "2026-06-21 4:00:00", "2026-06-21 24:00:00", "2026-06-21 23:59:60", "2026-06-21 04:00:00.", "2026-06-21 04:00:00 UTC", "2026-06-21 04:00:00z", "2026-06-21T04:00:00+0900", "2026-06-21T04:00:00+24:00", "2026-06-21T04:00:00+25:00", "2026-06-21Z",
 				"2026-02-29 00:00:00", "2026-13-01 00:00:00", "21.06.2026 04:00:00", "06/21/2026", "Jun 21 2026", "٢٠٢٦-٠٦-٢١", "now", "abc", "NULL",
 			},
 		},
@@ -85,10 +86,11 @@ func TestClaimType_Compare(t *testing.T) {
 		},
 		{
 			types: []string{"DateTime64(9, 'UTC')"},
-			same:  []string{"2262-04-11 23:47:16.854775807", "9223372036.854775807"},
+			same:  []string{"2262-04-11 23:47:16.854775807", "2262-04-11 23:47:16.854775808", "9223372036.854775807"},
+			as:    map[string]string{"2262-04-11 23:47:17": "2262-04-11 23:47:17.0", "2262-04-12": "2262-04-12 00:00:00.0"},
 			cut:   map[string]string{"9223372035.0000000001": "9223372035.000000000"},
 			below: []string{"1899-12-31"}, min: "1900-01-01 00:00:00.0",
-			above: []string{"2262-04-11 23:47:16.854775808", "2262-04-11 23:47:17", "2262-04-11T23:47:16.9Z", "9223372036.854775808", "9999999999", "2299-01-01"}, max: "9223372036.854775807",
+			above: []string{"2262-04-13", "2262-04-11T23:47:16.9Z", "9223372036.854775808", "9999999999", "2299-01-01"}, max: "9223372036.854775807",
 		},
 		{
 			types: []string{"Time"}, same: []string{"04:00:00", "-04:00:00", "100:00:00", "999:59:59", "-999:59:59"}, as: map[string]string{"04:00:00.0": "04:00:00"},
@@ -96,13 +98,13 @@ func TestClaimType_Compare(t *testing.T) {
 		},
 		{types: []string{"Time64(3)"}, same: []string{"04:00:00", "-04:00:00.123"}, cut: map[string]string{"04:00:00.1239": "04:00:00.123"}},
 		{
-			// These compare a claim as it stands: an integer through StrictInt, the rest as ClickHouse reads it.
+			// These compare a claim as it stands: an integer through its Cast, the rest as ClickHouse reads it.
 			types: []string{"", "String", "FixedString(4)", "UInt64", "Float64", "Bool", "UUID", "Enum8('1.505' = 1)", "Array(Decimal(9, 2))", "Tuple(Decimal(9, 2))", "Array(DateTime)", "Map(String, Date)"},
 			same:  []string{"1.505", "2026-06-21 04:00:00.5", "1960-01-01", "-", "", "abc"},
 		},
 		{
-			// No zone, or one this cannot load: only an instant compares.
-			types: []string{"DateTime", "DateTime('')", "DateTime('Local')", "DateTime('No/Such')"}, same: []string{"1782014400"}, as: map[string]string{"2026-06-21T04:00:00Z": "1782014400"},
+			// No zone, or no name for one: only an instant compares.
+			types: []string{"DateTime", "DateTime('')", `DateTime('UTC\') OR (1')`}, same: []string{"1782014400"}, as: map[string]string{"2026-06-21T04:00:00Z": "1782014400"},
 			never: []string{"2026-06-21 04:00:00", "2026-06-21", "1960-01-01"},
 		},
 		// A spelling system.columns never has: no claim is read under a scale that is a guess.
@@ -155,38 +157,40 @@ func TestClaimType_CompareLists(t *testing.T) {
 	if got := compare("Decimal(9, 2)", ">", "1", "2"); got != "" {
 		t.Errorf("got %q", got)
 	}
-	if got := compare("DateTime('UTC')", "in", "1960-01-01", "2026-06-21T04:00:00Z", "2200-01-01", "2026-06-21"); got != "in 1782014400 2026-06-21 00:00:00" {
+	if got := compare("DateTime('UTC')", "in", "1899-12-31", "2026-06-21T04:00:00Z", "2200-01-01T00:00:00Z", "2026-06-21"); got != "in 1782014400 2026-06-21 00:00:00" {
 		t.Errorf("got %q", got)
 	}
 }
 
-// TestClaimType_DaylightSaving: a local time the zone skips names no instant,
-// and ClickHouse would read it as another. One the zone repeats is sent as it
-// is, for the server to read.
-func TestClaimType_DaylightSaving(t *testing.T) {
+// TestClaimType_Cast: an integer and a time compare through a cast that is
+// NULL when it does not read back as the claim. An element of an IN is cast to
+// the column's own type, a single time to one that also holds the times past a
+// DateTime's ends. A zone that isn't a name never reaches the SQL.
+func TestClaimType_Cast(t *testing.T) {
 	t.Parallel()
-	for typ, frac := range map[string]string{"DateTime('Europe/Berlin')": "", "DateTime64(3, 'Europe/Berlin')": ".0"} {
-		for claim, want := range map[string]string{
-			"2026-03-29 01:59:59": "= 2026-03-29 01:59:59", "2026-03-29 02:00:00": "", "2026-03-29 02:30:00": "", "2026-03-29 03:00:00": "= 2026-03-29 03:00:00",
-			"2026-10-25 02:30:00": "= 2026-10-25 02:30:00",
-		} {
-			if want != "" {
-				want += frac
-			}
-			if got := compare(typ, "=", claim); got != want {
-				t.Errorf("%s = %q: got %q, want %q", typ, claim, got, want)
+	timeCast := func(typ string) string {
+		cast := "accurateCastOrNull({p0:String}, '" + typ + "')"
+		return "if(position({p0:String}, '-') = 0 OR substring(toString(" + cast + "), 1, 19) = substring({p0:String}, 1, 19), " + cast + ", NULL)"
+	}
+	for typ, want := range map[string][2]string{
+		"DateTime('Asia/Tokyo')":                      {timeCast(`DateTime64(0, \'Asia/Tokyo\')`), timeCast(`DateTime(\'Asia/Tokyo\')`)},
+		"LowCardinality(Nullable(DateTime('UTC')))":   {timeCast(`DateTime64(0, \'UTC\')`), timeCast(`DateTime(\'UTC\')`)},
+		"Nullable(DateTime64(3, 'America/St_Johns'))": {timeCast(`DateTime64(3, \'America/St_Johns\')`), timeCast(`DateTime64(3, \'America/St_Johns\')`)},
+		"DateTime":                 {timeCast("DateTime64(0)"), timeCast("DateTime")},
+		"DateTime64(6)":            {timeCast("DateTime64(6)"), timeCast("DateTime64(6)")},
+		`DateTime('UTC\') OR (1')`: {timeCast("DateTime64(0)"), timeCast("DateTime")},
+		"SimpleAggregateFunction(max, Nullable(Int8))": {StrictInt("{p0:String}", "Int8"), StrictInt("{p0:String}", "Int8")},
+		"String":        {"{p0:String}", "{p0:String}"},
+		"Decimal(9, 2)": {"{p0:String}", "{p0:String}"},
+		"Date":          {"{p0:String}", "{p0:String}"},
+		"Time64(3)":     {"{p0:String}", "{p0:String}"},
+		"":              {"{p0:String}", "{p0:String}"},
+	} {
+		for i, element := range []bool{false, true} {
+			if got := ClaimTypeOf(typ).Cast("{p0:String}", element); got != want[i] {
+				t.Errorf("%s, element %v: got %s, want %s", typ, element, got, want[i])
 			}
 		}
-		if got := compare(typ, ">", "2026-03-29 02:30:00"); got != "" {
-			t.Errorf("%s > a time the zone skips: %q", typ, got)
-		}
-	}
-	// The zone decides which local times a DateTime's range holds.
-	if got := compare("DateTime('Asia/Tokyo')", ">", "1970-01-01 08:59:59"); got != ">= 0000000000" {
-		t.Errorf("got %q", got)
-	}
-	if got := compare("DateTime('Asia/Tokyo')", ">", "1970-01-01 09:00:00"); got != "> 1970-01-01 09:00:00" {
-		t.Errorf("got %q", got)
 	}
 }
 

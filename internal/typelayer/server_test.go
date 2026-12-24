@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -388,18 +389,34 @@ func TestFilter_ServerZoneAnswersRowFiltersAndRanges(t *testing.T) {
 	}
 }
 
-// TestFilter_TimeTheServersZoneSkips: 02:30 on this day does not exist in
-// Berlin, and ClickHouse reads it as the row's 01:30. Whether it exists is
-// judged in the tenant's zone, so it matches nothing there.
-func TestFilter_TimeTheServersZoneSkips(t *testing.T) {
+// TestFilter_TimeClickHousePlaces: a local time is placed by the library's own
+// zone tables, in the tenant's zone. It reads one the zone skips as another
+// time, so such a claim matches nothing, whichever Go's tables hold: Go has no
+// gap at 00:00:30 in St. John's. And it compares a time past a DateTime's end
+// as the time it is, though releases of the zone database put Winnipeg an hour
+// apart by 2106.
+func TestFilter_TimeClickHousePlaces(t *testing.T) {
 	eng := testEngine(t, zonedTable())
-	eng.Bind("berlin", testServerVersion, "Europe/Berlin", []*discovery.TableSchema{zonedTable()})
-	berlin := tableOf(t, eng, "berlin", "zoned")
-	row, err := berlin.ParseRow(berlin.WireColumns, []byte(`[1, "2026-03-29T00:30:00Z"]`))
-	require.NoError(t, err)
-	defer row.Close()
-	assert.True(t, row.Visible([]Predicate{{Column: "ts", Op: "=", Values: []string{"2026-03-29 01:30:00"}}}))
-	assert.False(t, row.Visible([]Predicate{{Column: "ts", Op: "=", Values: []string{"2026-03-29 02:30:00"}}}))
+	for zone, tt := range map[string]struct {
+		row   string
+		admit map[string]string // the operators the row passes, by claim
+	}{
+		"Europe/Berlin":    {"2026-03-29T00:30:00Z", map[string]string{"2026-03-29 01:30:00": "= in", "2026-03-29 02:30:00": "", "2026-03-29 03:00:00": "< !="}},
+		"America/St_Johns": {"2007-03-11T02:30:30Z", map[string]string{"2007-03-10 23:00:30": "= in", "2007-03-11 00:00:30": "", "2007-03-11 00:01:30": "", "2007-03-11 01:00:00": "< !="}},
+		"America/Winnipeg": {"2106-02-07T06:28:15Z", map[string]string{"2106-02-07 00:28:16": "> !=", "2106-02-07 01:28:15": "= in", "2106-02-07 01:28:16": "< !=", "2106-02-08 00:00:00": "< !="}},
+	} {
+		id := tenant.ID(strings.ReplaceAll(zone, "/", "_"))
+		eng.Bind(id, testServerVersion, zone, []*discovery.TableSchema{zonedTable()})
+		tbl := tableOf(t, eng, id, "zoned")
+		row, err := tbl.ParseRow(tbl.WireColumns, []byte(`[1, "`+tt.row+`"]`))
+		require.NoError(t, err)
+		defer row.Close()
+		for claim, admit := range tt.admit {
+			for _, op := range []string{"=", "in", "!=", ">", "<"} {
+				assert.Equal(t, slices.Contains(strings.Fields(admit), op), row.Visible([]Predicate{{Column: "ts", Op: op, Values: []string{claim}}}), "%s: %s %s %q", zone, tt.row, op, claim)
+			}
+		}
+	}
 }
 
 // TestBind_ZoneChangeBumpsGenerationAndFlushesFilters: a server that changes

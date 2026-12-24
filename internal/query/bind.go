@@ -257,23 +257,24 @@ func sqlString(s string) string {
 //     read only under cast_string_to_date_time_mode=best_effort: the
 //     default on 26.8.15.10, but 24.8.14.39 refused it on DateTime and
 //     DateTime64 (TYPE_MISMATCH), as a server set to basic still does.
-//   - a policy claim on an integer column (chsql.IntParam) expands to
-//     chsql.StrictInt over its one {pN:String}, because the plain form wraps
-//     a value at or past 2^64.
+//   - a policy claim on an integer or DateTime column (chsql.ClaimParam)
+//     expands to chsql.ClaimType.Cast over its one {pN:String}, because the
+//     plain form wraps a value at or past 2^64, and moves a time that daylight
+//     saving skips.
 //   - an `in` list becomes the external table _pN, read by
 //     `(SELECT <element> FROM _pN)`. A table has no size cap, where a query
 //     parameter is capped at 128 KiB, and a subquery's set uses the primary
 //     key, where `c IN arrayMap(…)` read every granule on 26.8.15.10 and was
 //     refused on 24.8.14.39.
 //   - a policy claim's list (chsql.ListParam) is an external table too, read
-//     so that it admits what one parameter per value did: StrictInt over each
-//     element for an integer column, else the table folded back to a constant
+//     so that it admits what one parameter per value did: that cast over each
+//     element where the type has one, else the table folded back to a constant
 //     array, which ClickHouse converts as it does a literal list. A CAST per
-//     element was wider: it read "2026-06-21 04:00:00" as a Date, and
-//     "20260621" as a DateTime. arrayConcat is there to fold: without it the
-//     subquery is a set of one array. Past 1 MiB of values ClickHouse does not
-//     fold it: a String column reads every granule, and any other type
-//     refuses the query or matches too few rows, so bind refuses that list
+//     element was wider: it read "2026-06-21 04:00:00" as a Date. arrayConcat
+//     is there to fold: without it the subquery is a set of one array. Past
+//     1 MiB of values ClickHouse does not fold it: a String column reads every
+//     granule, and any other type refuses the query or matches too few rows,
+//     so bind refuses that list
 //     (all measured on 26.3.60.2, 26.8.34.13 and 26.10.2.103).
 //
 // The rewrite is a left-to-right scan for `?`, which is exact for this SQL and
@@ -337,16 +338,16 @@ func (out *Bound) bind(name string, v any) (string, error) {
 		}
 		table := "_" + name
 		out.Tables = append(out.Tables, Table{Name: table, Data: data, Rows: len(val.Values)})
-		if it, ok := chsql.IntegerType(val.Type); ok {
-			return "(SELECT " + chsql.StrictInt("v", it) + " FROM " + table + ")", nil
+		if cast := chsql.ClaimTypeOf(val.Type).Cast("v", true); cast != "v" {
+			return "(SELECT " + cast + " FROM " + table + ")", nil
 		}
 		if len(data)+8*len(val.Values) > maxFoldedList && chsql.BaseType(val.Type) != "String" {
 			return "", fmt.Errorf("the role's _in list is too long to query with: %d values", len(val.Values))
 		}
 		return "arrayConcat((SELECT groupArray(v) FROM " + table + "))", nil
-	case chsql.IntParam:
+	case chsql.ClaimParam:
 		out.Params = append(out.Params, Param{Name: name, Value: chsql.EscapeStringParam(val.Value)})
-		return chsql.StrictInt("{"+name+":String}", val.Type), nil
+		return chsql.ClaimTypeOf(val.Type).Cast("{"+name+":String}", false), nil
 	case convertedParam:
 		raw, err := chScalarText(val.Value)
 		if err != nil {

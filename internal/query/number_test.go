@@ -257,7 +257,7 @@ func TestBind_ClaimListPastTheFold(t *testing.T) {
 		require.NoError(t, bind(typ, 54_000), typ)
 		require.EqualError(t, bind(typ, 58_000), "the role's _in list is too long to query with: 58000 values", typ)
 	}
-	for _, typ := range []string{"String", "LowCardinality(Nullable(String))", "UInt64"} {
+	for _, typ := range []string{"String", "LowCardinality(Nullable(String))", "UInt64", "DateTime('UTC')"} {
 		require.NoError(t, bind(typ, 200_000), typ)
 	}
 }

@@ -509,6 +509,7 @@ func TestIntegration_ClaimListsUseThePrimaryKey(t *testing.T) {
 	for typ, value := range map[string]string{
 		"UInt64": "toString(number)", "LowCardinality(UInt64)": "toString(number)", "Nullable(Int128)": "toString(number)", "String": "leftPad(toString(number), 9, '0')",
 		"UUID": "concat('00000000-0000-0000-0000-', leftPad(toString(number), 12, '0'))", "DateTime": "toString(toDateTime(1700000000 + number, 'UTC'))", "Decimal(18, 2)": "toString(number)",
+		"DateTime64(3, 'Asia/Tokyo')": "toString(toDateTime64(1700000000 + number, 3, 'Asia/Tokyo'))",
 	} {
 		table := "pk_" + strings.ToLower(regexp.MustCompile(`\W+`).ReplaceAllString(typ, "_"))
 		db.exec("CREATE TABLE " + table + " (id UInt32, c " + typ + ") ENGINE = MergeTree ORDER BY c SETTINGS index_granularity = 1000, allow_nullable_key = 1, allow_suspicious_low_cardinality_types = 1")

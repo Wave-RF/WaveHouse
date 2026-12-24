@@ -863,22 +863,19 @@ func readBy(lib *chtypes.Library, srv *chtypes.Server, cols []colDecl, name stri
 
 // filterColumn is how render writes a predicate over one column.
 type filterColumn struct {
-	ident   string // lib.QuoteIdentifier's spelling
-	claims  chsql.ClaimType
-	intType chsql.IntType // "" unless the claim binds through chsql.StrictInt
-	list    bool          // an `in` list binds as one array (chsql.ListType)
+	ident  string // lib.QuoteIdentifier's spelling
+	claims chsql.ClaimType
+	list   bool // an `in` list binds as one array (chsql.ListType)
 }
 
 // declaredColumns maps every column name the compiled schema knows, of every
 // kind, to its identifier as lib.QuoteIdentifier spells it (ClickHouse's own
-// backQuote, always quoted) and, for an integer column, the type its claims
-// are strictly cast to. It is the set render tests a predicate's column
-// against: answering "no such column" here keeps a misspelled policy from
-// costing a compile and a log line per generation. A role's view shares it,
-// so a check over a column the role may not write tests what the INSERT
-// stores there. Quoting once per
-// compile keeps a C call off render's per-event path. A non-empty second
-// return is the cause.
+// backQuote, always quoted) and to how a claim compares with it. It is the set
+// render tests a predicate's column against: answering "no such column" here
+// keeps a misspelled policy from costing a compile and a log line per
+// generation. A role's view shares it, so a check over a column the role may
+// not write tests what the INSERT stores there. Quoting once per compile keeps
+// a C call off render's per-event path. A non-empty second return is the cause.
 func declaredColumns(lib *chtypes.Library, desc []chtypes.Column, tz string) (map[string]filterColumn, string) {
 	m := make(map[string]filterColumn, len(desc))
 	for _, c := range desc {
@@ -886,11 +883,7 @@ func declaredColumns(lib *chtypes.Library, desc []chtypes.Column, tz string) (ma
 		if err != nil {
 			return nil, fmt.Sprintf("cannot quote column %q: %s", c.Name, err)
 		}
-		col := filterColumn{ident: q, claims: chsql.ClaimTypeOf(chsql.WithZone(c.Type, tz)), list: chsql.ListType(c.Type)}
-		if it, ok := chsql.IntegerType(c.Type); ok {
-			col.intType = it
-		}
-		m[c.Name] = col
+		m[c.Name] = filterColumn{ident: q, claims: chsql.ClaimTypeOf(chsql.WithZone(c.Type, tz)), list: chsql.ListType(c.Type)}
 	}
 	return m, ""
 }

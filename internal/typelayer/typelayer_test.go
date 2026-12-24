@@ -211,11 +211,11 @@ func TestRender_QuotesIdentifiersAndBindsEveryValue(t *testing.T) {
 	assert.NotContains(t, expr, "OR 1=1")
 }
 
-// TestRender_IntegerColumnsBindThroughTheStrictCast: every operator on an
-// integer column (Nullable included, cast to the bare type) renders the same
-// chsql.StrictInt expression the query path renders; every other column keeps
-// the plain {pN:String} form.
-func TestRender_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
+// TestRender_BindsThroughTheStrictCast: every operator on an integer or a
+// DateTime column (Nullable included, cast to the bare type) renders the same
+// chsql.ClaimType cast the query path renders; every other column keeps the
+// plain {pN:String} form.
+func TestRender_BindsThroughTheStrictCast(t *testing.T) {
 	eng := testEngine(t, eventsTable())
 	tbl, err := eng.Table(tenant.Default, "events")
 	require.NoError(t, err)
@@ -229,11 +229,15 @@ func TestRender_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 		expr, _ = renderExpr(t, tbl, Predicate{Column: "id", Op: op, Values: []string{"7"}})
 		assert.Equal(t, "`id` "+op+" "+chsql.StrictInt("{p0:String}", "UInt8"), expr, "UInt8 %s", op)
 
-		for _, col := range []string{"name", "ts", "created"} {
+		for col, typ := range map[string]string{"ts": "DateTime64(3, 'UTC')", "created": "DateTime('UTC')"} {
 			expr, _ = renderExpr(t, tbl, Predicate{Column: col, Op: op, Values: []string{"2026-06-21 04:00:00"}})
-			assert.Equal(t, "`"+col+"` "+op+" {p0:String}", expr, "%s %s", col, op)
+			assert.Equal(t, "`"+col+"` "+op+" "+chsql.ClaimTypeOf(typ).Cast("{p0:String}", false), expr, "%s %s", col, op)
 		}
+		expr, _ = renderExpr(t, tbl, Predicate{Column: "name", Op: op, Values: []string{"acme"}})
+		assert.Equal(t, "`name` "+op+" {p0:String}", expr)
 	}
+	expr, _ := renderExpr(t, tbl, Predicate{Column: "created", Op: "in", Values: []string{"2026-06-21 04:00:00"}})
+	assert.Equal(t, "`created` IN arrayMap(x -> "+chsql.ClaimTypeOf("DateTime('UTC')").Cast("x", true)+", {p0:Array(String)})", expr)
 	expr, params := renderExpr(t, tbl, Predicate{Column: "score", Op: "in", Values: []string{"1", "2", "3"}})
 	assert.Equal(t, "`score` IN arrayMap(x -> "+chsql.StrictInt("x", "Int32")+", {p0:Array(String)})", expr)
 	assert.Equal(t, map[string]string{"p0": "['1','2','3']"}, params)

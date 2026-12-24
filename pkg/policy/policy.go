@@ -402,10 +402,10 @@ func resolvePredicates(filters map[string]Filter, claims map[string]any) []Predi
 // WhereSQL renders the row filter for the query path: the AND-joined clause
 // ("" when the role has no row filter) and its positional `?` params, ready to
 // splice into the builder's WHERE. colType returns a column's ClickHouse type
-// ("" when unknown, or colType nil): a claim compared against an integer
-// column binds as a chsql.IntParam — the strict cast, so a claim that does not
-// fit the column matches nothing instead of wrapping (chsql.ClaimType does the
-// same for a Decimal's, a date's and a time's) — a whole _in list as one
+// ("" when unknown, or colType nil): a claim compared against an integer or a
+// DateTime column binds as a chsql.ClaimParam — a strict cast, so a claim the
+// column does not hold matches nothing instead of another value
+// (chsql.ClaimType places the rest itself) — a whole _in list as one
 // chsql.ListParam where chsql.ListType allows it, and every other value as a
 // plain string.
 //
@@ -416,7 +416,7 @@ func (s *ResolvedSelect) WhereSQL(colType func(column string) string) (string, [
 }
 
 // predicatesToSQL renders resolved predicates into WHERE clauses and bound
-// params. colType, when non-nil, picks the strict integer binding (WhereSQL).
+// params. colType, when non-nil, picks the strict binding (WhereSQL).
 func predicatesToSQL(preds []Predicate, colType func(string) string) ([]string, []any) {
 	var clauses []string
 	var params []any
@@ -425,15 +425,12 @@ func predicatesToSQL(preds []Predicate, colType func(string) string) ([]string, 
 		// caller columns, so a row-filter on a weird-but-legal column name (dots,
 		// spaces, keywords) is emitted safely.
 		qcol := chsql.QuoteIdent(p.Column)
-		bind := func(v string) any { return v }
 		typ := ""
 		if colType != nil {
 			typ = colType(p.Column)
-			if it, ok := chsql.IntegerType(typ); ok {
-				bind = func(v string) any { return chsql.IntParam{Value: v, Type: it} }
-			}
 		}
-		op, values := chsql.ClaimTypeOf(typ).Compare(p.Op, p.Values)
+		claims := chsql.ClaimTypeOf(typ)
+		op, values := claims.Compare(p.Op, p.Values)
 		switch op {
 		case "in":
 			switch {
@@ -465,7 +462,11 @@ func predicatesToSQL(preds []Predicate, colType func(string) string) ([]string, 
 				continue
 			}
 			clauses = append(clauses, fmt.Sprintf("%s %s ?", qcol, op))
-			params = append(params, bind(values[0]))
+			if claims.Cast("?", false) == "?" {
+				params = append(params, values[0])
+			} else {
+				params = append(params, chsql.ClaimParam{Value: values[0], Type: typ})
+			}
 		}
 	}
 	return clauses, params

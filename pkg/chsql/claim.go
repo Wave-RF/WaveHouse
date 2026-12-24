@@ -16,16 +16,19 @@ import (
 // digits past the scale (1.505 is a Decimal(9, 2)'s 1.50), reads "-" as 0,
 // moves an out-of-range time to the column's nearest end or, on 26.3, wraps it,
 // and shifts a local time that daylight saving skips. The filter would then
-// admit rows the claim does not name. So a claim is placed on the column's
-// range here, and reaches ClickHouse only in a spelling that 26.3, 26.8 and
-// 26.10 all read as that value (measured).
+// admit rows the claim does not name. So Compare places a claim on the column's
+// range, in a spelling that 26.3, 26.8 and 26.10 all read as that value
+// (measured), and Cast has ClickHouse check what only it can: an integer's
+// width, and a local time in ClickHouse's own zone tables. Go's cannot stand in
+// for those: the two place some clock changes minutes apart (St. John's, 2007),
+// and releases of the zone database disagree about offsets as late as 2106.
 //
-// StrictInt covers the integers, and a Float rounds the claim as it rounds the
-// value it stores.
+// A Float rounds the claim as it rounds the value it stores.
 type ClaimType struct {
-	kind  claimKind
-	scale int            // digits kept after the point
-	loc   *time.Location // a DateTime's zone, nil when it isn't known
+	kind    claimKind
+	integer IntType // the type of an integer column, whose kind is claimAsIs
+	scale   int     // digits kept after the point
+	zone    string  // a DateTime's zone, "" when it isn't known
 	// min and max are the ends of the range all three lines store, spelled as
 	// claims: 26.8 and 26.10 keep years 1 to 9999 in a DateTime64 and a Date32,
 	// 26.3 only 1900 to 2299.
@@ -61,12 +64,12 @@ func ClaimTypeOf(colType string) ClaimType {
 	case "Date32":
 		return ClaimType{kind: claimDate, min: "1900-01-01", max: "2299-12-31"}
 	case "DateTime":
-		return ClaimType{kind: claimDateTime, loc: location(args), min: unixText(0), max: unixText(maxDateTime)}
+		return ClaimType{kind: claimDateTime, zone: zoneName(args), min: unixText(0), max: unixText(maxDateTime)}
 	case "DateTime64":
 		if err != nil {
 			break
 		}
-		t := ClaimType{kind: claimDateTime64, scale: digits, loc: location(zone), min: "1900-01-01 00:00:00.0"}
+		t := ClaimType{kind: claimDateTime64, scale: digits, zone: zoneName(zone), min: "1900-01-01 00:00:00.0"}
 		t.max = t.spell("2299-12-31 23:59:59", strings.Repeat("9", digits))
 		if digits == 9 {
 			t.max = t.spell(unixText(maxNanoSecond), maxNanoFraction)
@@ -79,7 +82,8 @@ func ClaimTypeOf(colType string) ClaimType {
 			return ClaimType{kind: claimTime, scale: digits}
 		}
 	default:
-		return ClaimType{}
+		integer, _ := IntegerType(colType)
+		return ClaimType{integer: integer}
 	}
 	return ClaimType{kind: claimNever}
 }
@@ -99,17 +103,54 @@ func WithZone(colType, zone string) string {
 	return colType
 }
 
-// location is the zone a type names in quotes, nil for none or an unknown one.
-func location(quoted string) *time.Location {
+// zoneName is the zone a type names in quotes, "" for none or for a name that
+// Cast could not put in a string literal as it is.
+func zoneName(quoted string) string {
 	name := strings.Trim(quoted, "'")
-	if name == "" || name == "Local" { // LoadLocation reads these as UTC and as this host's
-		return nil
+	if !zoneNames.MatchString(name) {
+		return ""
 	}
-	loc, err := time.LoadLocation(name)
-	if err != nil {
-		return nil
+	return name
+}
+
+// Cast renders what a claim compares as, arg being the claim as Compare spells
+// it, in a String expression such as {p0:String}: arg itself, or a cast that is
+// NULL, which no operator admits, when the column's type reads the claim as
+// another value. element is for one of the values of an IN. Either way the
+// primary key stays in use (measured on 26.3.60.2, 26.8.34.13 and 26.10.2.103).
+func (t ClaimType) Cast(arg string, element bool) string {
+	zone := ""
+	if t.zone != "" {
+		zone = `\'` + t.zone + `\'`
 	}
-	return loc
+	switch {
+	case t.integer != "":
+		return StrictInt(arg, t.integer)
+	case t.kind == claimDateTime && element:
+		// Not the wider type below: 26.3 and 26.8 wrap such an element that the
+		// primary key's type cannot hold.
+		if zone != "" {
+			zone = "(" + zone + ")"
+		}
+		return strictTime(arg, "DateTime"+zone)
+	case t.kind == claimDateTime, t.kind == claimDateTime64:
+		// A DateTime64(0) holds the local times past a DateTime's ends too, so
+		// they compare as the times they are.
+		if zone != "" {
+			zone = ", " + zone
+		}
+		return strictTime(arg, "DateTime64("+strconv.Itoa(t.scale)+zone+")")
+	}
+	return arg
+}
+
+// strictTime casts arg to typ, or to NULL when arg is a local time that typ
+// does not read back: one its zone skips, or one past its range. The fraction,
+// from the 20th character on, does not depend on the zone, and how many of its
+// digits are written is a setting. Unix seconds have no "-".
+func strictTime(arg, typ string) string {
+	cast := "accurateCastOrNull(" + arg + ", '" + typ + "')"
+	return "if(position(" + arg + ", '-') = 0 OR substring(toString(" + cast + "), 1, 19) = substring(" + arg + ", 1, 19), " + cast + ", NULL)"
 }
 
 const (
@@ -167,12 +208,13 @@ type placed struct {
 var (
 	decimalClaim = regexp.MustCompile(`^[+-]?(\d*)\.?(\d*)(?:[eE]([+-]?\d+))?$`)
 	// timeClaim is YYYY-MM-DD, with a time of day, a fraction and a zone.
-	timeClaim = regexp.MustCompile(`^(\d{4}-\d\d-\d\d)(?:[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?)?$`)
+	timeClaim = regexp.MustCompile(`^(\d{4}-\d\d-\d\d)(?:[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-](?:[01]\d|2[0-3]):\d\d)?)?$`)
 	// unixClaim is Unix seconds. 26.3 and 26.8 read any other number of digits
 	// as different things.
 	unixClaim = regexp.MustCompile(`^(\d{9,10})(?:\.(\d+))?$`)
 	// clockClaim is a Time, which runs from -999:59:59 to 999:59:59.
 	clockClaim = regexp.MustCompile(`^(-?\d{2,3}:[0-5]\d:[0-5]\d)(?:\.(\d+))?$`)
+	zoneNames  = regexp.MustCompile(`^[A-Za-z0-9_+/-]+$`)
 )
 
 func (t ClaimType) place(claim string) placed {
@@ -228,25 +270,22 @@ func (t ClaimType) timestamp(claim string) placed {
 	return t.local(text, m[3])
 }
 
-// local places a time read in the column's zone. ClickHouse is sent the text,
-// so of the two instants a repeated hour names, it is the server's that counts.
+// local places a time read in the column's zone by its date alone, which no
+// zone moves by more than a day. ClickHouse is sent the text and decides the
+// rest (Cast): whether the zone has such a time, which of the two instants a
+// repeated one names, and where it lies against the ends of the range.
 func (t ClaimType) local(text, fraction string) placed {
-	if t.loc == nil {
-		return placed{}
-	}
-	at, err := time.ParseInLocation(time.DateTime, text, t.loc)
-	if err != nil || at.Format(time.DateTime) != text { // no such day, or a time the zone skips
+	day, err := time.Parse(time.DateTime, text)
+	if err != nil || t.zone == "" {
 		return placed{}
 	}
 	cut, exact := t.cut(fraction)
-	p := placed{value: t.spell(text, cut), exact: exact, ok: true, side: t.sideOf(at.Unix(), cut)}
-	if t.kind == claimDateTime64 && p.side == 0 {
-		// The other lines' range is in local time.
-		if at.Year() < 1900 {
-			p.side = -1
-		} else if at.Year() > 2299 {
-			p.side = 1
-		}
+	p := placed{value: t.spell(text, cut), exact: exact, ok: true}
+	switch {
+	case day.Year() < 1900:
+		p.side = -1
+	case day.Year() > 2299, t.scale == 9 && text >= "2262-04-13": // maxNanoSecond is on the 11th in UTC
+		p.side = 1
 	}
 	return p
 }

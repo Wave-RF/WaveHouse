@@ -218,18 +218,18 @@ func verdictBool(v chtypes.Verdict) (bool, string) {
 // binding matched it on every column family measured): a spelling the column
 // cannot read (`abc` on a Float32 column, the server's own code 72) errors at
 // evaluation, which withholds the row. That coercion can also land on another
-// value, so two kinds of column get help first, the same on both paths
-// (policy.ResolvedSelect.WhereSQL): an integer column, where a bare String
-// wraps a value at or past 2^64, compares through chsql.StrictInt, under which
-// a claim that is not the canonical spelling of a value the column can hold is
-// NULL and matches nothing; and on a Decimal, date or time column
-// chsql.ClaimType decides what the claim compares as.
+// value, so chsql.ClaimType decides first what the claim compares as, the same
+// on both paths (policy.ResolvedSelect.WhereSQL): it places a claim on a
+// Decimal's, a date's or a time's range, and on an integer or a DateTime column,
+// where a bare String wraps a value at or past 2^64 and moves a time that
+// daylight saving skips, it compares through a cast that is NULL, and matches
+// nothing, when it does not read back as the claim.
 //
 // An `in` list binds as one {pN:Array(String)} on the types chsql.ListType
-// accepts, an integer column's elements each through the same strict cast. A
-// parameter per value put about 128 bytes of text in the filter for each
-// integer, and the artifact compiles at most 256 KiB, whatever max_query_size
-// it is given: a claim of 2,200 withheld every row.
+// accepts, each element through the same cast. A parameter per value put about
+// 128 bytes of text in the filter for each integer, and the artifact compiles
+// at most 256 KiB, whatever max_query_size it is given: a claim of 2,200
+// withheld every row.
 //
 // A single value is encoded with chsql.EscapeStringParam and a list with
 // chsql.ArrayParam, the SAME encodings the SQL path uses. The artifact reads a
@@ -248,15 +248,11 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 	var b strings.Builder
 	params := make(map[string]string, len(preds))
 	n := 0
-	bind := func(col filterColumn, v string) {
+	bind := func(col filterColumn, v string, element bool) {
 		name := fmt.Sprintf("p%d", n)
 		n++
 		params[name] = chsql.EscapeStringParam(v)
-		if col.intType != "" {
-			b.WriteString(chsql.StrictInt("{"+name+":String}", col.intType))
-			return
-		}
-		fmt.Fprintf(&b, "{%s:String}", name)
+		b.WriteString(col.claims.Cast("{"+name+":String}", element))
 	}
 	for i, p := range preds {
 		col, known := t.cols[p.Column]
@@ -274,15 +270,15 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 				return "", nil, false
 			}
 			fmt.Fprintf(&b, " %s ", op)
-			bind(col, values[0])
+			bind(col, values[0], false)
 		case "in":
 			if col.list {
 				name := fmt.Sprintf("p%d", n)
 				n++
 				params[name] = chsql.ArrayParam(values)
 				arg := "{" + name + ":Array(String)}"
-				if col.intType != "" {
-					arg = "arrayMap(x -> " + chsql.StrictInt("x", col.intType) + ", " + arg + ")"
+				if cast := col.claims.Cast("x", true); cast != "x" {
+					arg = "arrayMap(x -> " + cast + ", " + arg + ")"
 				}
 				b.WriteString(" IN " + arg)
 				continue
@@ -292,7 +288,7 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 				if j > 0 {
 					b.WriteString(", ")
 				}
-				bind(col, v)
+				bind(col, v, true)
 			}
 			b.WriteByte(')')
 		default:

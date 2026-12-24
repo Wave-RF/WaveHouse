@@ -176,19 +176,18 @@ func StrictInt(arg string, t IntType) string {
 	return "if(toString(" + cast + ") = " + arg + ", " + cast + ", NULL)"
 }
 
-// IntParam is a positional value the query builder binds through StrictInt
-// instead of as a bare {pN:String}: one parameter, referenced from the
-// expression the placeholder expands to.
-type IntParam struct {
+// ClaimParam is a claim the query builder binds through ClaimType.Cast: one
+// parameter, referenced from the expression the placeholder expands to.
+type ClaimParam struct {
 	Value string
-	Type  IntType
+	Type  string // the column's type, its zone spelled out (WithZone)
 }
 
 // ListParam is a claim's list the query builder binds as one external table
 // instead of a parameter per value, of which ClickHouse takes about 990.
 type ListParam struct {
 	Values []string
-	Type   string // the column's type, one ListType accepts
+	Type   string // the column's type, one ListType accepts, its zone spelled out (WithZone)
 }
 
 // listTypes are the types ListType accepts, without their arguments.
@@ -201,7 +200,7 @@ var listTypes = map[string]bool{
 
 // ListType reports whether a column of colType answers `c IN <Array(String)>`
 // with the rows, or the error, of `c IN ({p0:String}, …)` over the same values,
-// an integer column's values passing through StrictInt either way. Every type
+// each passing through ClaimType.Cast either way. Every type
 // named here was measured to, on ClickHouse and the chtypes artifacts of 26.3,
 // 26.8 and 26.10. An Array column was not: it matched `['1']` against [1],
 // which the other form refuses. So any type not named keeps the parameter per
