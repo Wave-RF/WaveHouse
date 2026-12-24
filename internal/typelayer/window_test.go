@@ -379,7 +379,7 @@ func TestIngest_UncuttableBodyIsReadUnderAMemoryLimit(t *testing.T) {
 		want    string // in Declined; "" when the body is answered
 	}{
 		{"a window's worth", 4096, ""},
-		{"many windows' worth", 200_000, "memory limit"},
+		{"many windows' worth", 1_000_000, "memory limit"}, // the macOS build holds over 200,000
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

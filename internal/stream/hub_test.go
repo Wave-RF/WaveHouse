@@ -20,6 +20,7 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/ingest"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
+	"github.com/Wave-RF/WaveHouse/internal/typelayer"
 	"github.com/Wave-RF/WaveHouse/internal/typelayer/typelayertest"
 	"github.com/Wave-RF/WaveHouse/pkg/policy"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
@@ -566,6 +567,67 @@ func TestHub_RowFilter_PerSubscriberIsolation(t *testing.T) {
 	assert.Equal(t, "/g", grow["page"])
 	assertNoFrame(t, acme)
 	assertNoFrame(t, noTenant)
+}
+
+// TestHub_RowFilter_TableServedFromItsColumns: a table chtypes does not model,
+// compiled from its columns alone, hides and shows the same rows as one compiled
+// from its own definition, and withholds every row when the filter gets no
+// verdict. Only what the definition adds at ingest is lost, never the filter.
+func TestHub_RowFilter_TableServedFromItsColumns(t *testing.T) {
+	t.Parallel()
+	const cols = "CREATE TABLE db.clicks (`page` String, `doc` JSON, `tenant_id` String, `ts` DateTime, CONSTRAINT c CHECK page != 'refused')"
+	for name, tt := range map[string]struct {
+		engine string
+		own    bool // compiled from its own definition, so its CHECK is evaluated
+	}{
+		"own definition":   {" ENGINE = MergeTree ORDER BY (tenant_id, ts)", true},
+		"TTL DELETE WHERE": {" ENGINE = MergeTree ORDER BY (tenant_id, ts) TTL ts + toIntervalDay(30) DELETE WHERE page = '/tmp'", false},
+		"SharedMergeTree":  {" ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}') ORDER BY (tenant_id, ts)", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			table := chtypesTable("clicks", col("page", "String"), col("doc", "JSON"), col("tenant_id", "String"), col("ts", "DateTime"))
+			table.DDL = cols + tt.engine
+			eng := typelayertest.TestEngine(t, table)
+			tbl, err := eng.Table(tenant.Default, "clicks")
+			require.NoError(t, err)
+			t.Cleanup(tbl.Release)
+			b, err := tbl.Ingest(typelayer.FormatJSONEachRow, []byte(`{"page":"refused"}`))
+			require.NoError(t, err)
+			require.Equal(t, tt.own, b.Refused != nil, "which definition the table compiled from")
+
+			hub := NewHub(staticPolicy(&policy.Policy{Tables: map[string]policy.TablePolicy{"clicks": {
+				"viewer": {Select: &policy.SelectPermissions{
+					AllowColumns: []string{"page"},
+					Filter:       map[string]policy.Filter{"tenant_id": {Eq: new("{{ jwt.tenant }}")}, "ts": {Gt: new("2026-01-01 00:00:00")}},
+				}},
+				// A comparison with a whole JSON column gets no verdict.
+				"undecided": {Select: &policy.SelectPermissions{
+					AllowColumns: []string{"page"},
+					Filter:       map[string]policy.Filter{"doc": {Neq: new("{}")}},
+				}},
+			}}}), nil, nil)
+			hub.RowEvaluator = NewRowEvaluator(eng)
+			topic := topicOf("clicks")
+			acme, globex := NewSubscriber(map[string]any{"tenant": "acme"}, nil), NewSubscriber(map[string]any{"tenant": "globex"}, nil)
+			undecided := NewSubscriber(map[string]any{"tenant": "acme"}, nil)
+			hub.Add(topic, "viewer", acme)
+			hub.Add(topic, "viewer", globex)
+			hub.Add(topic, "undecided", undecided)
+
+			send := func(page, ts string) {
+				hub.Broadcast(topic, rawEvent(t, "clicks", "2026-06-26T00:00:00Z",
+					map[string]any{"page": page, "doc": map[string]any{"a": 1}, "tenant_id": "acme", "ts": ts}))
+			}
+			send("/old", "2025-06-26T00:00:00Z") // the second filter column hides it from acme too
+			send("/a", "2026-06-26T00:00:00Z")
+			_, _, row := recvEvent(t, acme)
+			assert.Equal(t, "/a", row["page"], "the entitled subscriber gets the visible row and not the hidden one")
+			assertNoFrame(t, acme)
+			assertNoFrame(t, globex)
+			assertNoFrame(t, undecided)
+		})
+	}
 }
 
 // TestHub_RowFilter_ClaimsSnapshotImmuneToCallerMutation: NewSubscriber deep-copies
