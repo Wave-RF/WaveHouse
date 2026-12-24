@@ -170,7 +170,7 @@ func (r *Row) VisibleWithReason(preds []Predicate) (bool, string) {
 }
 
 func (r *Row) eval(expr string, params map[string]string) (bool, string) {
-	filter := r.table.filterFor(expr, params)
+	filter, _ := r.table.filterFor(expr, params)
 	if filter == nil {
 		return false, ReasonDecline
 	}
@@ -281,7 +281,7 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 }
 
 // filterFor returns the compiled handle for this expression and parameter set,
-// compiling it at most once per generation. A compile failure is cached as a
+// or nil and why there is none, compiling it at most once per generation. A compile failure is cached as a
 // negative entry so a broken policy costs one compile and one log line, not
 // one per event.
 //
@@ -289,7 +289,7 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 // needs: a compile takes ~100 µs, and a hit must not wait behind one.
 // Concurrent misses on one key wait for the first one's compile rather than
 // repeat it; misses on different keys compile in parallel.
-func (t *Table) filterFor(expr string, params map[string]string) *chtypes.Filter {
+func (t *Table) filterFor(expr string, params map[string]string) (*chtypes.Filter, string) {
 	key := cacheKey(t.Generation, expr, params)
 	c := t.c.filters
 
@@ -297,9 +297,9 @@ func (t *Table) filterFor(expr string, params map[string]string) *chtypes.Filter
 	for {
 		if el, hit := c.index[key]; hit {
 			c.order.MoveToFront(el)
-			f := el.Value.(*filterEntry).filter
+			e := el.Value.(*filterEntry)
 			c.mu.Unlock()
-			return f
+			return e.filter, e.cause
 		}
 		done := c.inflight[key]
 		if done == nil {
@@ -322,11 +322,11 @@ func (t *Table) filterFor(expr string, params map[string]string) *chtypes.Filter
 			c.mu.Unlock()
 		}
 	}()
-	f := c.compile(t, expr, params)
+	f, cause := c.compile(t, expr, params)
 	landed = true
 
 	c.mu.Lock()
-	el := c.order.PushFront(&filterEntry{key: key, filter: f})
+	el := c.order.PushFront(&filterEntry{key: key, filter: f, cause: cause})
 	c.index[key] = el
 	delete(c.inflight, key)
 	close(done)
@@ -339,15 +339,16 @@ func (t *Table) filterFor(expr string, params map[string]string) *chtypes.Filter
 	if evicted != nil {
 		_ = evicted.Close()
 	}
-	return f
+	return f, cause
 }
 
-// compileFilter compiles one filter, nil when it will not compile. It names no
+// compileFilter compiles one filter, a stream's row filter or an insert check:
+// nil and the error's code (callCode) when it will not compile. It names no
 // zone, so its WHERE runs in the zone of the server the schema compiled on. A
 // failure is a WARN, at most one a minute per table: a token's claim can cause
 // one (an empty string against a DateTime64), once for each value it takes.
-// The line has the error's code, not its message, which quotes that value.
-func (t *Table) compileFilter(expr string, params map[string]string) *chtypes.Filter {
+// Its message quotes that value, so neither the line nor the cause has it.
+func (t *Table) compileFilter(expr string, params map[string]string) (*chtypes.Filter, string) {
 	f, err := t.c.schema.CompileFilter(expr, chtypes.WithFilterParams(params))
 	if err != nil {
 		base := t
@@ -355,12 +356,12 @@ func (t *Table) compileFilter(expr string, params map[string]string) *chtypes.Fi
 			base = t.role.base
 		}
 		if base.notices.Due("filter") {
-			slog.Warn("row filter will not compile; withholding every row for it",
+			slog.Warn("a row filter or insert check will not compile; no row passes it",
 				"tenant", t.tenant, "table", t.Name, "generation", t.Generation, "expr", expr, "error", callCode(err))
 		}
-		return nil
+		return nil, callCode(err)
 	}
-	return f
+	return f, ""
 }
 
 // cacheKey identifies a compiled handle. Values are baked into the handle at
@@ -376,6 +377,7 @@ func cacheKey(generation uint64, expr string, params map[string]string) string {
 type filterEntry struct {
 	key    string
 	filter *chtypes.Filter // nil: this expression does not compile
+	cause  string          // why not
 }
 
 type filterCache struct {
@@ -388,7 +390,7 @@ type filterCache struct {
 	inflight map[string]chan struct{}
 	// compile is Table.compileFilter, which a test may wrap to hold one
 	// compile open.
-	compile func(t *Table, expr string, params map[string]string) *chtypes.Filter
+	compile func(t *Table, expr string, params map[string]string) (*chtypes.Filter, string)
 }
 
 func newFilterCache(capacity int) *filterCache {

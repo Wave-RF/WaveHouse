@@ -158,9 +158,13 @@ func TestBatchCause(t *testing.T) {
 			Outcome: chtypes.Unsupported, ErrCode: -2, ErrMsg: "server-dependent function hostName",
 			Reason: "server-dependent-function", RefusedAt: chtypes.RefusedAtRow, RefusedRow: &row,
 			ExportDeclined: "only a fully accepted batch exports bytes",
-		}))
+		}, 0))
+	assert.Equal(t, "cannot answer (at row 4099) (at record 4099)",
+		batchCause(chtypes.BatchResult{
+			Outcome: chtypes.Unsupported, ErrMsg: "cannot answer (at row 3)", RefusedAt: chtypes.RefusedAtRow, RefusedRow: &row,
+		}, 4096), "counted from the body's first record")
 	assert.Equal(t, "batch unsupported (at call)",
-		batchCause(chtypes.BatchResult{Outcome: chtypes.Unsupported, RefusedAt: chtypes.RefusedAtCall}))
+		batchCause(chtypes.BatchResult{Outcome: chtypes.Unsupported, RefusedAt: chtypes.RefusedAtCall}, 0))
 }
 
 // TestIngest_ComputedColumnsAreRefused: a record naming a MATERIALIZED or

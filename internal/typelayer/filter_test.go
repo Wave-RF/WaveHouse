@@ -451,7 +451,9 @@ func TestVisibleWithReason_LabelsTheCause(t *testing.T) {
 
 	// A filter that will not compile is the decline case; render never emits
 	// one, so it is reached through the compiler directly.
-	assert.Nil(t, tbl.filterFor("notAFunction(`tenant`) = {p0:String}", map[string]string{"p0": "x"}))
+	f, cause := tbl.filterFor("notAFunction(`tenant`) = {p0:String}", map[string]string{"p0": "x"})
+	assert.Nil(t, f)
+	assert.NotEmpty(t, cause)
 }
 
 // TestParseRow_ColumnsDriftIsAnError: a column list no INSERT into this
@@ -567,14 +569,17 @@ func TestCompileFilter_FailureIsARateLimitedWarning(t *testing.T) {
 	require.NoError(t, err)
 	defer tbl.Release()
 	for _, claim := range []string{"someone", "else"} {
-		assert.Nil(t, tbl.compileFilter("`gone` = {p0:String}", map[string]string{"p0": claim}))
+		f, cause := tbl.compileFilter("`gone` = {p0:String}", map[string]string{"p0": claim})
+		assert.Nil(t, f)
+		assert.Equal(t, "*chtypes.SchemaError UNKNOWN_IDENTIFIER", cause)
 	}
 	view, err := eng.RoleTable(tenant.Default, "events", RoleShape{Columns: []string{"id", "ts"}})
 	require.NoError(t, err)
 	defer view.Release()
-	assert.Nil(t, view.compileFilter("`ts` = {p0:String}", map[string]string{"p0": ""}))
+	f, _ := view.compileFilter("`ts` = {p0:String}", map[string]string{"p0": ""})
+	assert.Nil(t, f)
 
-	lines := withMsg(logRecords(t, buf), "row filter will not compile; withholding every row for it")
+	lines := withMsg(logRecords(t, buf), "a row filter or insert check will not compile; no row passes it")
 	require.Len(t, lines, 1)
 	assert.Equal(t, "WARN", lines[0]["level"])
 	assert.Contains(t, lines[0]["error"], "UNKNOWN_IDENTIFIER")
@@ -604,7 +609,9 @@ func TestFilterCache_CompilesOncePerPredicateSet(t *testing.T) {
 func TestFilterCache_NegativeEntryStopsRecompiling(t *testing.T) {
 	tbl, row := parsedRow(t)
 	for range 3 {
-		assert.Nil(t, tbl.filterFor("notAFunction(`tenant`) = {p0:String}", map[string]string{"p0": "x"}))
+		f, cause := tbl.filterFor("notAFunction(`tenant`) = {p0:String}", map[string]string{"p0": "x"})
+		assert.Nil(t, f)
+		assert.NotEmpty(t, cause)
 	}
 	assert.Equal(t, 1, row.table.c.filters.len())
 }
@@ -637,7 +644,7 @@ func TestFilterCache_MissCompilesOutsideTheLock(t *testing.T) {
 	c := tbl.c.filters
 	entered, release := make(chan struct{}), make(chan struct{})
 	var compiles atomic.Int32
-	c.compile = func(t *Table, expr string, params map[string]string) *chtypes.Filter {
+	c.compile = func(t *Table, expr string, params map[string]string) (*chtypes.Filter, string) {
 		if compiles.Add(1) == 1 {
 			close(entered)
 			<-release

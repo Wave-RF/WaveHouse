@@ -167,12 +167,23 @@ const maskedValue = "'[HIDDEN]'"
 // definition was, and its table is served from its columns.
 var secretCall = regexp.MustCompile(`(?i)\b(?:encrypt|decrypt|tryDecrypt|aes_encrypt_mysql|aes_decrypt_mysql|HMAC|sipHash64Keyed|sipHash128Keyed|sipHash128ReferenceKeyed)\s*\(`)
 
+// namingDeclines are the catalog reasons whose message names only the thing
+// chtypes does not model: an engine or a kind of view, an index and its type, a
+// setting, a codec's column. Every other decline of a definition can quote its
+// expressions and values (measured: a setting's value, a dictionary's name).
+var namingDeclines = map[string]bool{
+	"engine-not-modeled":           true,
+	"ttl-kind-not-modeled":         true,
+	"index-type-not-built":         true,
+	"table-setting-server-storage": true,
+	"encryption-codec":             true,
+}
+
 // definitionCause is why a table's own definition did not compile, safe to
 // log: an external engine's definition carries its wiring (endpoint, bucket,
-// user, access key), and both ClickHouse's message for a refused statement and
-// some of chtypes' declines quote text from it (a setting's value, a
-// dictionary's name), so a cause is named by its ids alone: ClickHouse's code
-// and code name, or chtypes' catalog reason.
+// user, access key), and ClickHouse's message for a refused statement and most
+// of chtypes' declines quote text from it, so a cause is ClickHouse's code and
+// code name, or chtypes' catalog reason with, for namingDeclines, its message.
 func definitionCause(err error) string {
 	var se *chtypes.SchemaError
 	if errors.As(err, &se) {
@@ -183,6 +194,9 @@ func definitionCause(err error) string {
 	}
 	var ue *chtypes.UnsupportedError
 	if errors.As(err, &ue) && ue.Reason != "" {
+		if namingDeclines[ue.Reason] {
+			return describeCompileError(err)
+		}
 		return "chtypes declined: " + ue.Reason
 	}
 	return "the definition did not compile"
@@ -217,7 +231,10 @@ func describeCompileError(err error) string {
 	}
 	var ue *chtypes.UnsupportedError
 	if errors.As(err, &ue) {
-		return "chtypes declined: " + ue.Message
+		if ue.Reason == "" {
+			return "chtypes declined: " + ue.Message
+		}
+		return fmt.Sprintf("chtypes declined: %s (reason %s)", ue.Message, ue.Reason)
 	}
 	return err.Error()
 }

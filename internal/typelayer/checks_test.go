@@ -174,14 +174,49 @@ func TestIngestChecks_FailsClosed(t *testing.T) {
 		preds := []Predicate{{Column: "tenant", Op: "=", Values: []string{"closed"}}}
 		expr, params, ok := tbl.render(preds)
 		require.True(t, ok)
-		f := tbl.filterFor(expr, params)
+		f, _ := tbl.filterFor(expr, params)
 		require.NotNil(t, f)
 		require.NoError(t, f.Close()) // what an eviction racing this request does
 
 		batch, err := tbl.Ingest(FormatJSONEachRow, []byte(checksBody), preds...)
 		require.NoError(t, err, "a closed filter fails the checks, not the request")
 		assert.Equal(t, []string{ReasonDecline, ReasonDecline, ReasonDecline, ReasonDecline}, checkReasons(t, batch))
+		assert.NotEmpty(t, batch.Rows[0].Message)
 	})
+}
+
+// TestIngest_CheckThatCannotRunSaysWhy: no record is admitted under a check
+// with no filter to run, and each verdict's message is the reason, without the
+// claim's value.
+func TestIngest_CheckThatCannotRunSaysWhy(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, &discovery.TableSchema{Name: "at", Columns: []discovery.Column{
+		{Name: "id", Type: "UInt64", Position: 1}, {Name: "at", Type: "DateTime64(3)", Position: 2},
+	}})
+	tbl, err := eng.Table(tenant.Default, "at")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	for _, tt := range []struct {
+		name    string
+		check   Predicate
+		reason  string
+		message string
+	}{
+		{"will not compile", Predicate{Column: "at", Op: "=", Values: []string{""}}, ReasonDecline, "the check will not compile: *chtypes.UnsupportedError string-reading"},
+		{"cannot be written", Predicate{Column: "gone", Op: "=", Values: []string{"someone"}}, ReasonFilter, "the check names an unknown column or operator, or no value"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			for range 2 { // the second answer comes from the filter cache
+				b, err := tbl.Ingest(FormatJSONEachRow, []byte(`{"id":1,"at":"2026-01-02 03:04:05"}`), tt.check)
+				require.NoError(t, err)
+				require.Len(t, b.Rows, 1)
+				assert.Nil(t, b.Rows[0].Line)
+				assert.Equal(t, tt.reason, b.Rows[0].CheckReason)
+				assert.Equal(t, tt.message, b.Rows[0].Message)
+			}
+		})
+	}
 }
 
 // TestIngestChecks_IntegerClaimThatDoesNotFitIsRefused: the insert check
@@ -271,7 +306,8 @@ func TestIngestChecks_RefusedBatchExportsNothing(t *testing.T) {
 
 	expr, params, ok := tbl.render(preds)
 	require.True(t, ok)
-	res, err := tbl.export(FormatJSONEachRow, body, InsertSettings(), nil, tbl.filterFor(expr, params))
+	f, _ := tbl.filterFor(expr, params)
+	res, err := tbl.export(FormatJSONEachRow, body, InsertSettings(), nil, f)
 	require.NoError(t, err)
 	require.Equal(t, chtypes.Rejected, res.Outcome)
 	require.Empty(t, res.Payload)

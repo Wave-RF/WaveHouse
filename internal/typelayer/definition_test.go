@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/wave-rf/chtypes/go/v2/chtypes"
 
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
@@ -54,16 +55,23 @@ func TestCompileSchema_OwnDefinition(t *testing.T) {
 
 // TestCompileSchema_FallsBackToColumns: a definition chtypes does not model
 // (a Distributed engine) is served from its columns on the neutral engine,
-// with a WARN naming the decline; a definition ClickHouse refuses is named by
-// its code alone, since its message can quote the statement, and an external
-// engine's statement carries its wiring. Not t.Parallel: it captures the
+// with a WARN naming the decline, by its message where that names only the
+// thing not modelled and by its id alone otherwise; a definition ClickHouse
+// refuses is named by its code alone, since its message can quote the
+// statement, and an external engine's statement carries its wiring. Not t.Parallel: it captures the
 // process-wide default logger.
 func TestCompileSchema_FallsBackToColumns(t *testing.T) {
 	const msg = "chtypes could not compile the table's own definition; compiling its columns on a neutral engine, without its engine, keys, partition, indices, CHECKs or TTL"
 	tests := []struct {
 		name, ddl, cause string
 	}{
-		{"engine not modelled", "CREATE TABLE db.ck (`id` UInt64, `v` String) ENGINE = Distributed('cluster', 'db', 'ck_local', rand())", "chtypes declined: engine-not-modeled"},
+		{"engine not modelled", "CREATE TABLE db.ck (`id` UInt64, `v` String) ENGINE = Distributed('hunter2cluster', 'db', 'ck_local', rand())", "chtypes declined: engine not modelled: Distributed (reason engine-not-modeled)"},
+		{"external engine", "CREATE TABLE db.ck (`id` UInt64, `v` String) ENGINE = S3('https://hunter2.example/x.csv', 'hunter2key', 'hunter2secret', 'CSV')", "chtypes declined: engine not modelled: S3 (reason engine-not-modeled)"},
+		{"a view", "CREATE VIEW db.ck (`id` UInt64, `v` String) AS SELECT id, v FROM db.other WHERE v = 'hunter2'", "(reason engine-not-modeled)"},
+		{"TTL to a volume", "CREATE TABLE db.ck (`id` UInt64, `v` String) ENGINE = MergeTree ORDER BY id TTL toDateTime(id) + INTERVAL 1 DAY TO VOLUME 'hunter2'", "(reason ttl-kind-not-modeled)"},
+		{"index not built", "CREATE TABLE db.ck (`id` UInt64, `v` String, INDEX i v TYPE vector_similarity('hnsw', 'L2Distance', 3)) ENGINE = MergeTree ORDER BY id", "(reason index-type-not-built)"},
+		{"a disk", "CREATE TABLE db.ck (`id` UInt64, `v` String) ENGINE = MergeTree ORDER BY id SETTINGS disk = disk(type = s3, endpoint = 'https://hunter2.example/', secret_access_key = 'hunter2')", "(reason table-setting-server-storage)"},
+		{"encryption codec", "CREATE TABLE db.ck (`id` UInt64, `v` String CODEC(AES_128_GCM_SIV)) ENGINE = MergeTree ORDER BY id", "(reason encryption-codec)"},
 		// These two declines quote the definition in their message (measured).
 		{"table setting not modelled", "CREATE TABLE db.ck (`id` UInt64, `v` String) ENGINE = MergeTree ORDER BY id SETTINGS storage_policy = 'hunter2policy'", "chtypes declined: table-setting-not-modeled"},
 		// A key the server did not mask (a user allowed to see secrets) in an
@@ -87,9 +95,26 @@ func TestCompileSchema_FallsBackToColumns(t *testing.T) {
 			recs := withMsg(logRecords(t, logs), msg)
 			require.Len(t, recs, 1)
 			assert.Equal(t, "ck", recs[0]["table"])
-			assert.Equal(t, tt.cause, recs[0]["cause"])
+			cause, _ := recs[0]["cause"].(string)
+			assert.True(t, strings.HasSuffix(cause, tt.cause), cause)
 			assert.NotContains(t, logs.String(), "hunter2")
 		})
+	}
+}
+
+// TestDescribeCompileError: the ERROR for a table that does not compile has a
+// decline's message and its id.
+func TestDescribeCompileError(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		err  error
+		want string
+	}{
+		{&chtypes.UnsupportedError{CallError: chtypes.CallError{Message: "type not modelled: X", Reason: "type-not-modeled"}}, "chtypes declined: type not modelled: X (reason type-not-modeled)"},
+		{&chtypes.UnsupportedError{CallError: chtypes.CallError{Message: "no reason given"}}, "chtypes declined: no reason given"},
+		{&chtypes.SchemaError{CallError: chtypes.CallError{ChCode: 50, Message: "Unknown data type family: X"}}, "compile refused with ClickHouse code 50: Unknown data type family: X"},
+	} {
+		assert.Equal(t, tt.want, describeCompileError(tt.err))
 	}
 }
 

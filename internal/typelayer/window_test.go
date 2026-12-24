@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -335,6 +336,30 @@ func TestIngest_GrownWindowsKeepTheRecordCap(t *testing.T) {
 			largest := slices.Max(slices.Collect(maps.Values(windows)))
 			assert.LessOrEqual(t, largest, lim.Records)
 			assert.Greater(t, largest, lim.Records/2, "the small records still fill their windows")
+		})
+	}
+}
+
+// TestIngest_DeclineNamesTheBodysRecord: the record a decline names is counted
+// from the body's first, whichever window it is in.
+func TestIngest_DeclineNamesTheBodysRecord(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, &discovery.TableSchema{Name: "snow", Columns: []discovery.Column{
+		{Name: "page", Type: "String", Position: 1},
+		{Name: "sid", Type: "UInt64", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "generateSnowflakeID()", Position: 2},
+	}})
+	tbl, err := eng.Table(tenant.Default, "snow")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	for _, record := range []int{405, 4500, 9000} { // in windows one, two and three
+		t.Run(strconv.Itoa(record), func(t *testing.T) {
+			t.Parallel()
+			const line = `{"page":"/a","sid":1}` + "\n"
+			body := strings.Repeat(line, record-1) + `{"page":"/b"}` + "\n" + strings.Repeat(line, 10_000-record)
+			b, err := tbl.Ingest(FormatJSONEachRow, []byte(body))
+			require.NoError(t, err)
+			assert.Contains(t, b.Declined, fmt.Sprintf("at record %d)", record))
+			assert.Empty(t, b.Rows)
 		})
 	}
 }

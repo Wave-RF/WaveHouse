@@ -107,7 +107,8 @@ type RowVerdict struct {
 	// accepted record: ReasonFilter (the data says no), ReasonError or
 	// ReasonDecline (we could not tell). "" when they admitted it or there were
 	// none. A record with a CheckReason has no Line — only the rows the filter
-	// admits are exported — and Message may carry the predicate's own error.
+	// admits are exported — and Message may carry the predicate's own error,
+	// or why no check could run.
 	CheckReason string
 	// Line is the record as ClickHouse's own JSONCompactEachRow writer
 	// serialized it, without the trailing newline. nil unless Accepted with no
@@ -252,7 +253,7 @@ func (t *Table) parse(c *cursor, win []byte, settings map[string]string, chk *ch
 		// which chtypes refuses before reading the body. Fail the checks
 		// closed, as an evaluation error would, not the request. Any other
 		// error would come back the same from a second parse of the body.
-		chk.filter, chk.uniform = nil, ReasonDecline
+		*chk = checkState{uniform: ReasonDecline, cause: "the check's filter was closed before the parse"}
 		res, err = t.export(c.format, win, settings, insert, nil)
 	}
 	if err != nil && callRefused(err) && t.role != nil && len(t.role.defaults) > 0 {
@@ -280,7 +281,7 @@ func callAnswer(err error) (Batch, error) {
 	if un, ok := errors.AsType[*chtypes.UnsupportedError](err); ok {
 		return Batch{Declined: batchCause(chtypes.BatchResult{
 			Outcome: chtypes.Unsupported, ErrMsg: un.Message, ErrCode: un.ChCode, Reason: un.Reason,
-		})}, nil
+		}, 0)}, nil
 	}
 	if callRefused(err) {
 		return Batch{}, fmt.Errorf("%w: %w", ErrCallRefused, err)
@@ -288,10 +289,12 @@ func callAnswer(err error) (Batch, error) {
 	return Batch{}, err
 }
 
-// checkState is the check filter one window parses with.
+// checkState is the check filter one window parses with, or uniform, the one
+// answer every accepted record gets without one, and why.
 type checkState struct {
 	filter  *chtypes.Filter
 	uniform string
+	cause   string
 }
 
 // batch maps one window's chtypes answer to its verdicts: the first keep rows
@@ -321,7 +324,7 @@ func (t *Table) batch(c *cursor, res chtypes.BatchResult, chk *checkState, keep 
 		}
 		// The reader stops at the first record it cannot answer for, so the
 		// rows it returned are not the body's: decline the body, not them.
-		return Batch{Declined: batchCause(res)}
+		return Batch{Declined: batchCause(res, c.rows)}
 	}
 	// Accepted but withheld (the full-arity guard, a serialization failure):
 	// nothing can be forwarded, whatever the per-row detail says.
@@ -347,7 +350,7 @@ func (t *Table) batch(c *cursor, res chtypes.BatchResult, chk *checkState, keep 
 	for i := range out.Rows {
 		v := rowVerdict(res.Rows[i], span(res, i), chk.filter != nil)
 		if v.Accepted && chk.uniform != "" {
-			v.Line, v.CheckReason = nil, chk.uniform
+			v.Line, v.CheckReason, v.Message = nil, chk.uniform, chk.cause
 		}
 		out.Rows[i] = v
 	}
@@ -363,15 +366,16 @@ func callCode(err error) string {
 	} else if e, ok := errors.AsType[*chtypes.SchemaError](err); ok {
 		call = e.CallError
 	}
-	return strings.TrimSpace(fmt.Sprintf("%T %s %s", err, call.ChName, call.Reason))
+	return strings.Join(strings.Fields(fmt.Sprintf("%T %s %s", err, call.ChName, call.Reason)), " ")
 }
 
 // batchCause is a batch's own cause when it was not accepted: its message, the
-// reason's catalog id for a decline, its code and where it was refused.
+// reason's catalog id for a decline, its code and where it was refused, its
+// record numbers counted after the base records of earlier windows.
 // ExportDeclined is no cause here: for such a batch it only says that nothing
 // was exported.
-func batchCause(res chtypes.BatchResult) string {
-	msg := res.ErrMsg
+func batchCause(res chtypes.BatchResult, base int) string {
+	msg := renumber(res.ErrMsg, base)
 	if msg == "" {
 		msg = "batch " + string(res.Outcome)
 	}
@@ -384,7 +388,7 @@ func batchCause(res chtypes.BatchResult) string {
 	}
 	switch {
 	case res.RefusedAt == chtypes.RefusedAtRow && res.RefusedRow != nil:
-		detail = append(detail, fmt.Sprintf("at record %d", *res.RefusedRow+1))
+		detail = append(detail, fmt.Sprintf("at record %d", base+int(*res.RefusedRow)+1)) //nolint:gosec // an index into this window's records
 	case res.RefusedAt != "":
 		detail = append(detail, "at "+string(res.RefusedAt))
 	}
@@ -409,18 +413,19 @@ func skippedDecline(res chtypes.BatchResult) string {
 // or to the one answer every accepted record gets when no filter runs:
 // ReasonFilter for a predicate render cannot express (it matches nothing, like
 // the SQL path's `1 = 0`), ReasonDecline for one that will not compile.
-func (t *Table) checkFilter(checks []Predicate) (*chtypes.Filter, string) {
+func (t *Table) checkFilter(checks []Predicate) *checkState {
 	if len(checks) == 0 {
-		return nil, ""
+		return &checkState{}
 	}
 	expr, params, ok := t.render(checks)
 	if !ok {
-		return nil, ReasonFilter
+		return &checkState{uniform: ReasonFilter, cause: "the check names an unknown column or operator, or no value"}
 	}
-	if f := t.filterFor(expr, params); f != nil {
-		return f, ""
+	f, cause := t.filterFor(expr, params)
+	if f == nil {
+		return &checkState{uniform: ReasonDecline, cause: "the check will not compile: " + cause}
 	}
-	return nil, ReasonDecline
+	return &checkState{filter: f}
 }
 
 // leanDocs asks a batch for its verdicts and exported bytes only.

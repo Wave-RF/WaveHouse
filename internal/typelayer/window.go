@@ -482,8 +482,7 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 		return Batch{}, t.unavailable()
 	}
 	c.fit(len(t.cols))
-	chk := &checkState{}
-	chk.filter, chk.uniform = t.checkFilter(checks)
+	chk := t.checkFilter(checks)
 	for {
 		end, final := c.next()
 		win, lead := c.window(end, final)
