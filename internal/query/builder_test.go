@@ -309,10 +309,10 @@ func TestBuild_PolicyPredicate_SurvivesCraftedIdentifiers(t *testing.T) {
 // TestBuild_PolicyPredicate_IntegerColumnsBindThroughTheStrictCast pins the
 // query path's half of the integer-claim rule: a policy claim compared against
 // an integer column (any width, Nullable or LowCardinality) renders as
-// chsql.StrictInt over ONE {pN:String} parameter, on every operator and on
-// each element of an _in list, while every other column keeps the plain
-// {pN:String} form. The typelayer renders the same expression for the stream
-// and the insert check.
+// chsql.StrictInt over ONE {pN:String} parameter on every operator, while
+// every other column keeps the plain {pN:String} form. The typelayer renders
+// the same expression for the stream and the insert check. An _in list is one
+// table instead (TestBuild_ClaimListBindsAsOneTable).
 func TestBuild_PolicyPredicate_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 	t.Parallel()
 	schema := &discovery.TableSchema{Name: "clicks", Columns: []discovery.Column{
@@ -366,13 +366,6 @@ func TestBuild_PolicyPredicate_IntegerColumnsBindThroughTheStrictCast(t *testing
 			[]string{"9"},
 		},
 		{
-			"in on UInt64 casts each element", "u64",
-			policy.Filter{In: new("{{ jwt.ts }}")},
-			map[string]any{"ts": []any{"5", "18446744073709551621", "007"}},
-			"`u64` IN (" + e("p0", "UInt64") + "," + e("p1", "UInt64") + "," + e("p2", "UInt64") + ")",
-			[]string{"5", "18446744073709551621", "007"},
-		},
-		{
 			"a claim needing escape is encoded once", "u64",
 			policy.Filter{Eq: new("{{ jwt.t }}")},
 			map[string]any{"t": `a\b`},
@@ -385,13 +378,6 @@ func TestBuild_PolicyPredicate_IntegerColumnsBindThroughTheStrictCast(t *testing
 			nil,
 			"`org_id` = {p0:String}",
 			[]string{"acme"},
-		},
-		{
-			"in on String keeps the plain form", "org_id",
-			policy.Filter{In: new("{{ jwt.ts }}")},
-			map[string]any{"ts": []any{"a", "b"}},
-			"`org_id` IN ({p0:String},{p1:String})",
-			[]string{"a", "b"},
 		},
 		{
 			"Decimal keeps the plain form", "amount",
@@ -442,7 +428,7 @@ func TestBuild_PolicyPredicate_CallerFiltersKeepThePlainForm(t *testing.T) {
 	require.NoError(t, err)
 	b, err := res.Bind()
 	require.NoError(t, err)
-	assert.Equal(t, "SELECT `page` FROM `clicks` WHERE (`count` = "+chsql.StrictInt("p0", "UInt64")+
+	assert.Equal(t, "SELECT `page` FROM `clicks` WHERE (`count` = "+chsql.StrictInt("{p0:String}", "UInt64")+
 		") AND `count` > {p1:String} AND `count` IN (SELECT accurateCastOrNull(v, 'UInt64') FROM _p2) LIMIT 10000", b.SQL)
 	assert.Equal(t, []string{"5", "1"}, paramValues(b))
 	assert.Equal(t, []Table{{Name: "_p2", Data: rowBinary("1", "2"), Rows: 2}}, b.Tables)
@@ -701,7 +687,7 @@ func TestConversionFor(t *testing.T) {
 		{"Nullable(DateTime64(6, 'Etc/GMT+5'))", conversion{kind: parseTime, scale: 8, zone: "Etc/GMT+5"}},
 		{"LowCardinality(Nullable(DateTime('America/Argentina/Buenos_Aires')))", conversion{kind: parseTime, scale: 8, zone: "America/Argentina/Buenos_Aires"}},
 		{"Date", conversion{kind: parseDate}},
-		{"Nullable(Date32)", conversion{kind: parseDate32}},
+		{"Nullable(Date32)", conversion{kind: parseDate}},
 		{"String", conversion{kind: asString}},
 		{"LowCardinality(String)", conversion{kind: asString}},
 		{"", conversion{kind: asString}},
@@ -782,7 +768,7 @@ func TestBuild_TimestampValuesParseInClickHouse(t *testing.T) {
 		{"lc", "lte", rfc, "`lc` <= parseDateTime64BestEffort({p0:String}, 8)", []string{rfc}, nil},
 		{"dtz", "eq", "2026-04-02 16:02:07", "`dtz` = parseDateTime64BestEffort({p0:String}, 8, 'Europe/Berlin')", []string{"2026-04-02 16:02:07"}, nil},
 		{"dt", "gt", json.Number("1782014400"), "`dt` > parseDateTime64BestEffort({p0:String}, 8)", []string{"1782014400"}, nil},
-		{"day", "eq", rfc, "`day` = toDate(parseDateTime64BestEffort({p0:String}, 8))", []string{rfc}, nil},
+		{"day", "eq", rfc, "`day` = toDate32(parseDateTime64BestEffort({p0:String}, 8))", []string{rfc}, nil},
 		{"day32", "eq", "1950-01-01", "`day32` = toDate32(parseDateTime64BestEffort({p0:String}, 8))", []string{"1950-01-01"}, nil},
 		{"label", "eq", rfc, "`label` = {p0:String}", []string{rfc}, nil},
 		{"dt", "like", "2026-%", "`dt` LIKE {p0:String}", []string{"2026-%"}, nil},
@@ -792,7 +778,7 @@ func TestBuild_TimestampValuesParseInClickHouse(t *testing.T) {
 			"`dt64` IN (SELECT parseDateTime64BestEffort(v, 8, 'UTC') FROM _p0)", nil,
 			rowBinary(rfc, "2026-04-02 16:02:07"),
 		},
-		{"day", "in", []any{"2026-04-02"}, "`day` IN (SELECT toDate(parseDateTime64BestEffort(v, 8)) FROM _p0)", nil, rowBinary("2026-04-02")},
+		{"day", "in", []any{"2026-04-02"}, "`day` IN (SELECT toDate32(parseDateTime64BestEffort(v, 8)) FROM _p0)", nil, rowBinary("2026-04-02")},
 		{"label", "in", []any{rfc}, "`label` IN (SELECT v FROM _p0)", nil, rowBinary(rfc)},
 	}
 	for _, tt := range tests {

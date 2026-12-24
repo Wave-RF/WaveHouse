@@ -220,6 +220,12 @@ func verdictBool(v chtypes.Verdict) (bool, string) {
 // an in-range claim answers exactly as the plain binding does. The query path
 // renders the same expression (policy.ResolvedSelect.WhereSQL).
 //
+// An `in` list binds as one {pN:Array(String)} on the types chsql.ListType
+// accepts, an integer column's elements each through the same strict cast. A
+// parameter per value put about 128 bytes of text in the filter for each
+// integer, and the artifact compiles at most 256 KiB, whatever max_query_size
+// it is given: a claim of 2,200 withheld every row.
+//
 // Every value is encoded with chsql.EscapeStringParam, the SAME encoding the
 // SQL path uses for its `{p:String}` parameters. The artifact reads a filter
 // parameter with ClickHouse's escaped-text reader, exactly as the server reads
@@ -243,7 +249,7 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 		n++
 		params[name] = chsql.EscapeStringParam(v)
 		if col.intType != "" {
-			b.WriteString(chsql.StrictInt(name, col.intType))
+			b.WriteString(chsql.StrictInt("{"+name+":String}", col.intType))
 			return
 		}
 		fmt.Fprintf(&b, "{%s:String}", name)
@@ -265,6 +271,17 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 			fmt.Fprintf(&b, " %s ", p.Op)
 			bind(col, p.Values[0])
 		case "in":
+			if col.list {
+				name := fmt.Sprintf("p%d", n)
+				n++
+				params[name] = chsql.ArrayParam(p.Values)
+				arg := "{" + name + ":Array(String)}"
+				if col.intType != "" {
+					arg = "arrayMap(x -> " + chsql.StrictInt("x", col.intType) + ", " + arg + ")"
+				}
+				b.WriteString(" IN " + arg)
+				continue
+			}
 			b.WriteString(" IN (")
 			for j, v := range p.Values {
 				if j > 0 {
@@ -357,11 +374,21 @@ func (t *Table) compileFilter(expr string, params map[string]string) (*chtypes.F
 		}
 		if base.notices.Due("filter") {
 			slog.Warn("a row filter or insert check will not compile; no row passes it",
-				"tenant", t.tenant, "table", t.Name, "generation", t.Generation, "expr", expr, "error", callCode(err))
+				"tenant", t.tenant, "table", t.Name, "generation", t.Generation, "expr", clip(expr), "error", callCode(err))
 		}
 		return nil, callCode(err)
 	}
 	return f, ""
+}
+
+// clip bounds a filter's text in a log line: a list that binds a parameter per
+// value names every one of them.
+func clip(s string) string {
+	const most = 1024
+	if len(s) <= most {
+		return s
+	}
+	return strings.ToValidUTF8(s[:most], "") + "…"
 }
 
 // cacheKey identifies a compiled handle. Values are baked into the handle at

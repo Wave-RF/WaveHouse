@@ -359,33 +359,37 @@ func buildWhere(filters []Filter, timeRange *TimeRange, schema *discovery.TableS
 
 // filterToSQL renders one caller filter. conv is how ClickHouse turns the
 // bound String into the column's type: a Date or DateTime column parses it
-// explicitly, and an `in` list is read from an external table (see Bind).
-// like compares text, so its value is never converted.
+// explicitly, an integer or Decimal column compares a number it cannot hold by
+// the value below it (compare), and an `in` list is read from an external
+// table (see Bind). like compares text, so its value is never converted.
 func filterToSQL(f Filter, conv conversion) (string, []any, error) {
 	col := chsql.QuoteIdent(f.Column)
+	var op string
 	switch strings.ToLower(f.Op) {
 	case "eq":
-		return col + " = ?", []any{conv.scalar(f.Value)}, nil
+		op = "="
 	case "neq":
-		return col + " != ?", []any{conv.scalar(f.Value)}, nil
+		op = "!="
 	case "gt":
-		return col + " > ?", []any{conv.scalar(f.Value)}, nil
+		op = ">"
 	case "gte":
-		return col + " >= ?", []any{conv.scalar(f.Value)}, nil
+		op = ">="
 	case "lt":
-		return col + " < ?", []any{conv.scalar(f.Value)}, nil
+		op = "<"
 	case "lte":
-		return col + " <= ?", []any{conv.scalar(f.Value)}, nil
+		op = "<="
 	case "like":
 		return col + " LIKE ?", []any{f.Value}, nil
 	case "in":
 		if vals, ok := f.Value.([]any); ok && len(vals) > 0 {
-			return col + " IN ?", []any{listParam{Values: vals, Conv: conv}}, nil
+			return col + " IN ?", []any{listParam{Values: conv.elements(vals), Conv: conv}}, nil
 		}
 		return "", nil, fmt.Errorf("invalid value for 'in' operator")
 	default:
 		return "", nil, fmt.Errorf("unsupported operator: %s", f.Op)
 	}
+	op, val := conv.compare(op, f.Value)
+	return col + " " + op + " ?", []any{val}, nil
 }
 
 // dayWeekRe matches a duration component with a day ("d") or week ("w") unit —

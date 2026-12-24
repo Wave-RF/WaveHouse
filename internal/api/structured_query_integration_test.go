@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/chversion"
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/query"
+	"github.com/Wave-RF/WaveHouse/pkg/policy"
 )
 
 // filterCHImage is the server the differential runs against;
@@ -76,6 +78,7 @@ type filterDB struct {
 	t      *testing.T
 	target chconn.Target
 	ch     *chReader
+	perms  *policy.ResolvedPermissions // the role bound queries as, nil for none
 }
 
 func (db *filterDB) exec(sql string) {
@@ -101,7 +104,7 @@ func (db *filterDB) schema(table string) *discovery.TableSchema {
 // bound builds q the way the structured query handler does.
 func (db *filterDB) bound(table string, q query.StructuredQuery) *query.Bound {
 	db.t.Helper()
-	res, err := query.Build(table, &q, db.schema(table), nil, 0, query.DefaultMaxRows)
+	res, err := query.Build(table, &q, db.schema(table), db.perms, 0, query.DefaultMaxRows)
 	require.NoError(db.t, err)
 	b, err := res.Bind()
 	require.NoError(db.t, err)
@@ -155,6 +158,16 @@ func (db *filterDB) granules(table string, filters []query.Filter, tr *query.Tim
 	}
 	db.t.Fatalf("no primary key granules in EXPLAIN of %s", b.SQL)
 	return 0, 0
+}
+
+// as is db for a role whose row filter on table's col is f.
+func (db *filterDB) as(table, col string, f policy.Filter, claims map[string]any) *filterDB {
+	p := &policy.Policy{Tables: map[string]policy.TablePolicy{
+		table: {"r": {Select: &policy.SelectPermissions{Filter: map[string]policy.Filter{col: f}}}},
+	}}
+	scoped := *db
+	scoped.perms = policy.Evaluate(p, "r", table, "select", claims)
+	return &scoped
 }
 
 func filterOn(col, op string, v any) []query.Filter {
@@ -325,4 +338,192 @@ func TestIntegration_FilterValuesAgainstClickHouse(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []int{4}, got)
 	})
+}
+
+// TestIntegration_NumberFiltersAgainstClickHouse checks what a caller's number
+// matches on each kind of number column against exact arithmetic. The server's
+// own literals are no oracle: past 64 bits they are Float64, and quoted they
+// wrap.
+func TestIntegration_NumberFiltersAgainstClickHouse(t *testing.T) {
+	t.Parallel()
+	db := &filterDB{t: t, target: startFilterClickHouse(t), ch: newCHReader(readerHTTPClient)}
+	rat := func(s string) *big.Rat {
+		r, ok := new(big.Rat).SetString(s)
+		require.True(t, ok, s)
+		return r
+	}
+	pow := func(base, n int64) *big.Int { return new(big.Int).Exp(big.NewInt(base), big.NewInt(n), nil) }
+
+	type column struct {
+		typ  string
+		rows []string // ids are positions
+	}
+	var columns []column
+	for _, bits := range []int64{8, 16, 32, 64, 128, 256} {
+		unsigned, signed := new(big.Int).Sub(pow(2, bits), big.NewInt(1)), new(big.Int).Sub(pow(2, bits-1), big.NewInt(1))
+		columns = append(columns,
+			column{fmt.Sprintf("UInt%d", bits), []string{"0", "1", "2", "100", unsigned.String()}},
+			column{fmt.Sprintf("Int%d", bits), []string{"-" + pow(2, bits-1).String(), "-2", "-1", "0", "1", "2", signed.String()}})
+	}
+	nines := strings.Repeat("9", 56) + "." + strings.Repeat("9", 20)
+	columns = append(columns,
+		column{"Decimal(9, 2)", []string{"-9999999.99", "-1.50", "0", "0.01", "1", "1.50", "1.51", "9999999.99"}},
+		column{"Decimal(38, 10)", []string{"-1.5", "0", "1", "1.5", "1.5000000001"}},
+		column{"Decimal(76, 20)", []string{"-" + nines, "-1.5", "0", "1", "1.5", "1.50000000000000000001", nines}},
+		column{"Nullable(Int64)", []string{"-9223372036854775808", "0", "1", "9223372036854775807", "NULL"}},
+		column{"SimpleAggregateFunction(max, UInt64)", []string{"0", "1", "18446744073709551615"}},
+		column{"Nullable(Decimal(18, 4))", []string{"-1.5", "1.5", "1.5001", "NULL"}},
+	)
+	numbers := []string{
+		"0", "1", "-1", "1.0", "1.5", "-1.5", "1.505", "-1.505", "1e2", "1e-30", "-1e-30", "300", "3000000000",
+		"9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
+		"18446744073709551615", "18446744073709551616", "18446744073709551617",
+		pow(2, 255).String(), pow(2, 256).String(), "-" + pow(2, 256).String(), "1e76", "-1e76", "1e150", "-1e150", "1e-150",
+	}
+	ops := map[string]func(cmp int) bool{
+		"eq": func(c int) bool { return c == 0 }, "neq": func(c int) bool { return c != 0 },
+		"lt": func(c int) bool { return c < 0 }, "lte": func(c int) bool { return c <= 0 },
+		"gt": func(c int) bool { return c > 0 }, "gte": func(c int) bool { return c >= 0 },
+	}
+	for i, col := range columns {
+		t.Run(col.typ, func(t *testing.T) {
+			t.Parallel()
+			db := &filterDB{t: t, target: db.target, ch: db.ch}
+			table, key := fmt.Sprintf("n%d", i), "c"
+			if strings.HasPrefix(col.typ, "SimpleAggregateFunction") {
+				key = "id" // it cannot be a key
+			}
+			db.exec(fmt.Sprintf("CREATE TABLE %s (id UInt32, c %s) ENGINE = MergeTree ORDER BY %s SETTINGS index_granularity = 1, allow_nullable_key = 1", table, col.typ, key))
+			var rows []string
+			for id, v := range col.rows {
+				if v != "NULL" {
+					v = "'" + v + "'"
+				}
+				rows = append(rows, fmt.Sprintf("(%d, %s)", id, v))
+			}
+			db.exec(fmt.Sprintf("INSERT INTO %s VALUES %s", table, strings.Join(rows, ", ")))
+
+			for _, n := range numbers {
+				for op, admits := range ops {
+					want := []int{}
+					for id, v := range col.rows {
+						if v != "NULL" && admits(rat(v).Cmp(rat(n))) {
+							want = append(want, id)
+						}
+					}
+					// The answer follows the number, not its JSON kind.
+					for _, v := range []any{json.Number(n), n} {
+						got, err := db.ids(table, filterOn("c", op, v), nil)
+						require.NoError(t, err, "c %s %v (%T)", op, v, v)
+						assert.Equal(t, want, got, "c %s %v (%T)", op, v, v)
+					}
+				}
+			}
+			for _, text := range []string{"abc", "", " 1", "0x1"} {
+				_, err := db.ids(table, filterOn("c", "eq", text), nil)
+				require.Error(t, err, "%q", text)
+				assert.Equal(t, chconn.Rejected, chconn.Classify(err), "%v", err)
+			}
+		})
+	}
+
+	for _, stmt := range []string{
+		// An id is its u, and the row a day-numbered one from 2020-01-01.
+		"CREATE TABLE nk (id UInt32, u UInt64, d Decimal(18, 2), f Nullable(Float64), b Bool, day Date, ts DateTime) ENGINE = MergeTree ORDER BY u SETTINGS index_granularity = 1",
+		"INSERT INTO nk SELECT number, toUInt64(number), number / 2, toFloat64(number), number % 2, toDate('2020-01-01') + number, number * 20000000 FROM numbers(40)",
+		"CREATE TABLE ns (id UInt32, d Decimal(9, 2)) ENGINE = SummingMergeTree ORDER BY id",
+		"INSERT INTO ns VALUES (1, 9999999.99), (2, 1.5)",
+		"INSERT INTO ns VALUES (1, 9999999.99), (2, 1.5)",
+		"OPTIMIZE TABLE ns FINAL",
+	} {
+		db.exec(stmt)
+	}
+	odd := []int{}
+	for id := 1; id < 40; id += 2 {
+		odd = append(odd, id)
+	}
+	n := func(s string) json.Number { return json.Number(s) }
+	for _, c := range []struct {
+		name, table string
+		filters     []query.Filter
+		want        []int
+	}{
+		{"a boolean on an integer is 1 or 0", "nk", filterOn("u", "eq", true), []int{1}},
+		{"a boolean on a Decimal", "nk", filterOn("d", "lte", true), idSpan(0, 2)},
+		{"a boolean on a Float", "nk", filterOn("f", "lt", true), []int{0}},
+		{"a boolean on a Bool", "nk", filterOn("b", "eq", true), odd},
+		{"a number on a Bool", "nk", filterOn("b", "gt", n("0.5")), odd},
+		{"a number no Bool holds", "nk", filterOn("b", "lt", n("2")), idSpan(0, 39)},
+		{"in drops what an integer cannot hold", "nk", filterOn("u", "in", []any{n("1"), n("1.5"), n("18446744073709551618")}), []int{1}},
+		{"in drops what a Decimal cannot hold", "nk", filterOn("d", "in", []any{n("1.505"), n("2.50")}), []int{5}},
+		{"in reads a number as eq does", "nk", filterOn("u", "in", []any{n("3.0"), n("2e0"), "4.0", true}), []int{1, 2, 3, 4}},
+		{"in, a boolean on a Decimal", "nk", filterOn("d", "in", []any{true}), []int{2}},
+		{"in, a boolean on a Float", "nk", filterOn("f", "in", []any{true}), []int{1}},
+		{"in, a boolean on a Bool", "nk", filterOn("b", "in", []any{true}), odd},
+		{"in with nothing left matches nothing", "nk", filterOn("d", "in", []any{"1.505"}), []int{}},
+		{"a day before Date's first", "nk", filterOn("day", "gte", "1950-01-01"), idSpan(0, 39)},
+		{"a day after Date's last", "nk", filterOn("day", "lt", "2160-01-01"), idSpan(0, 39)},
+		{"since the epoch, as a number", "nk", filterOn("ts", "gt", n("0")), idSpan(1, 39)},
+		{"eight digits are seconds, as a number", "nk", filterOn("ts", "eq", n("20000000")), []int{1}},
+		{"a sum past the Decimal's digits, below", "ns", filterOn("d", "gt", n("15000000")), []int{1}},
+		{"a sum past the Decimal's digits, above", "ns", filterOn("d", "lt", n("20000000.001")), []int{1, 2}},
+		{"a sum past the Decimal's digits, itself", "ns", filterOn("d", "eq", "19999999.98"), []int{1}},
+		{"a sum past the Decimal's digits, between", "ns", filterOn("d", "eq", n("19999999.975")), []int{}},
+	} {
+		got, err := db.ids(c.table, c.filters, nil)
+		require.NoError(t, err, c.name)
+		assert.Equal(t, c.want, got, c.name)
+	}
+
+	// The primary key still narrows a comparison with a number between two of
+	// its values, as it did when 0.3.0 bound a Float64.
+	for _, op := range []string{"lt", "lte"} {
+		sel, total := db.granules("nk", filterOn("u", op, n("3.5")), nil)
+		assert.Less(t, sel, total/4, "%s: %d/%d granules", op, sel, total)
+	}
+
+	// A caller's number narrows a row filter and never widens it, and a claim
+	// the column cannot hold still matches nothing.
+	for claim, want := range map[string][]int{"5": {5}, "18446744073709551621": {}, "5.0": {}, "-1": {}} {
+		scoped := db.as("nk", "u", policy.Filter{Eq: new(claim)}, nil)
+		for op, all := range map[string]bool{"neq": true, "lt": true, "lte": true, "gt": false, "gte": false, "eq": false} {
+			got, err := scoped.ids("nk", filterOn("u", op, n("1e30")), nil)
+			require.NoError(t, err)
+			admitted := want
+			if !all {
+				admitted = []int{}
+			}
+			assert.Equal(t, admitted, got, "claim %s, u %s 1e30", claim, op)
+		}
+	}
+}
+
+// TestIntegration_ClaimListsUseThePrimaryKey: a policy's _in over a claim's
+// list reads only the granules that hold its values, at sizes ClickHouse
+// takes no parameter per value for.
+func TestIntegration_ClaimListsUseThePrimaryKey(t *testing.T) {
+	t.Parallel()
+	db := &filterDB{t: t, target: startFilterClickHouse(t), ch: newCHReader(readerHTTPClient)}
+	for typ, value := range map[string]string{
+		"UInt64": "toString(number)", "LowCardinality(UInt64)": "toString(number)", "Nullable(Int128)": "toString(number)", "String": "leftPad(toString(number), 9, '0')",
+		"UUID": "concat('00000000-0000-0000-0000-', leftPad(toString(number), 12, '0'))", "DateTime": "toString(toDateTime(1700000000 + number, 'UTC'))", "Decimal(18, 2)": "toString(number)",
+	} {
+		table := "pk_" + strings.ToLower(regexp.MustCompile(`\W+`).ReplaceAllString(typ, "_"))
+		db.exec("CREATE TABLE " + table + " (id UInt32, c " + typ + ") ENGINE = MergeTree ORDER BY c SETTINGS index_granularity = 1000, allow_nullable_key = 1, allow_suspicious_low_cardinality_types = 1")
+		db.exec("INSERT INTO " + table + " SELECT number, " + value + " FROM numbers(200000)")
+		data, err := db.ch.do(t.Context(), db.target, 1, chRequest{sql: "SELECT groupArray(" + value + ") AS vs FROM numbers(10000)", settings: chReadSettings(chQueryLimits{})})
+		require.NoError(t, err)
+		var rows []struct {
+			Vs []any `json:"vs"`
+		}
+		require.NoError(t, json.Unmarshal(data, &rows))
+		for _, n := range []int{1, 900, 1_100, 3_000, 10_000} {
+			scoped := db.as(table, "c", policy.Filter{In: new("{{ jwt.ids }}")}, map[string]any{"ids": rows[0].Vs[:n]})
+			got, err := scoped.ids(table, nil, nil)
+			require.NoError(t, err)
+			assert.Equal(t, idSpan(0, n-1), got, "%s, %d values", typ, n)
+			sel, total := scoped.granules(table, nil, nil)
+			assert.LessOrEqual(t, sel, n/1000+1, "%s, %d values: %d/%d granules", typ, n, sel, total)
+		}
+	}
 }

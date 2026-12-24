@@ -865,6 +865,7 @@ func readBy(lib *chtypes.Library, srv *chtypes.Server, cols []colDecl, name stri
 type filterColumn struct {
 	ident   string        // lib.QuoteIdentifier's spelling
 	intType chsql.IntType // "" unless the claim binds through chsql.StrictInt
+	list    bool          // an `in` list binds as one array (chsql.ListType)
 }
 
 // declaredColumns maps every column name the compiled schema knows, of every
@@ -884,7 +885,7 @@ func declaredColumns(lib *chtypes.Library, desc []chtypes.Column) (map[string]fi
 		if err != nil {
 			return nil, fmt.Sprintf("cannot quote column %q: %s", c.Name, err)
 		}
-		col := filterColumn{ident: q}
+		col := filterColumn{ident: q, list: chsql.ListType(c.Type)}
 		if it, ok := chsql.IntegerType(c.Type); ok {
 			col.intType = it
 		}
