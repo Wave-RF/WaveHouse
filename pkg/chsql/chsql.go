@@ -96,11 +96,10 @@ var intTypes = map[string]IntType{
 // and the chtypes library spell it — is an integer type, possibly wrapped in
 // the wrappers BaseType strips, and returns the bare integer type.
 //
-// It only picks the integer form of a policy claim's comparison (StrictInt);
-// ClaimType covers the other types. The wrappers are stripped because
-// accurateCastOrNull to a LowCardinality type is refused by the server (code
-// 455) and the bare type answers identically on a Nullable column (measured
-// on 26.6.3.62 and the 26.6 chtypes artifact).
+// The wrappers are stripped because accurateCastOrNull to a LowCardinality
+// type is refused by the server (code 455) and the bare type answers
+// identically on a Nullable column (measured on 26.6.3.62 and the 26.6 chtypes
+// artifact).
 func IntegerType(colType string) (IntType, bool) {
 	it, ok := intTypes[BaseType(colType)]
 	return it, ok
