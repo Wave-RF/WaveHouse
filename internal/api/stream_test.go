@@ -686,52 +686,65 @@ func (r cutReplayer) ReplaySince(ctx context.Context, _ mq.Topic, _ time.Time, s
 // A replay the stream's end cuts short writes nothing after it: neither the
 // next replayed row nor a live one already queued, whose id would move the
 // client's resume point past the rows it was never sent. A select picks any
-// ready case, so each end is tried several times.
+// ready case, so each end is tried several times, at once: a token's expiry is
+// up to a second away.
 func TestSSE_AReplayCutShortIsFollowedByNothing(t *testing.T) {
 	t.Parallel()
 	topic := mq.Topic{Tenant: tenant.Default, Table: "clicks"}
+	type try struct {
+		w        *httptest.ResponseRecorder
+		accepted chan bool
+		done     chan struct{}
+	}
+	start := func(t *testing.T, end string) try {
+		t.Helper()
+		hub := stream.NewHub(nil, nil, nil)
+		closing := make(chan struct{})
+		replayer := cutReplayer{accepted: make(chan bool, 1), broadcast: func() {
+			hub.Broadcast(topic, []byte(clickEvent("2026-11-23T10:00:09Z", 9)))
+			switch end {
+			case endShutdown:
+				close(closing)
+			case endEvicted:
+				hub.EvictAll()
+			}
+		}}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		if end == endTokenExpired {
+			claims, _ := expiringSoon()
+			ctx = auth.WithClaims(ctx, claims)
+		}
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)
+		req.Header.Set("Last-Event-ID", "2026-11-23T10:00:00Z")
+		r := try{w: httptest.NewRecorder(), accepted: replayer.accepted, done: make(chan struct{})}
+		go func() {
+			defer close(r.done)
+			(&StreamHandler{Hub: hub, Replayer: replayer, Closing: closing}).Handle(r.w, withTenant(req))
+		}()
+		return r
+	}
 	for _, end := range []string{endTokenExpired, endShutdown, endEvicted} {
-		for i := range 8 {
-			t.Run(fmt.Sprintf("%s/%d", end, i), func(t *testing.T) {
-				t.Parallel()
-				hub := stream.NewHub(nil, nil, nil)
-				closing := make(chan struct{})
-				replayer := cutReplayer{accepted: make(chan bool, 1), broadcast: func() {
-					hub.Broadcast(topic, []byte(clickEvent("2026-11-23T10:00:09Z", 9)))
-					switch end {
-					case endShutdown:
-						close(closing)
-					case endEvicted:
-						hub.EvictAll()
-					}
-				}}
-				ctx, cancel := context.WithCancel(context.Background())
-				t.Cleanup(cancel)
-				if end == endTokenExpired {
-					claims, _ := expiringSoon()
-					ctx = auth.WithClaims(ctx, claims)
-				}
-				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)
-				req.Header.Set("Last-Event-ID", "2026-11-23T10:00:00Z")
-				w := httptest.NewRecorder()
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					(&StreamHandler{Hub: hub, Replayer: replayer, Closing: closing}).Handle(w, withTenant(req))
-				}()
+		t.Run(end, func(t *testing.T) {
+			t.Parallel()
+			var tries [8]try
+			for i := range tries {
+				tries[i] = start(t, end)
+			}
+			for i, r := range tries {
 				select {
-				case <-done:
+				case <-r.done:
 				case <-time.After(10 * time.Second):
-					t.Fatal("the stream did not end")
+					t.Fatalf("stream %d did not end", i)
 				}
-				assert.False(t, <-replayer.accepted, "the replay is told to stop")
-				frames := rowFrames(w.Body.String())
+				assert.False(t, <-r.accepted, "the replay is told to stop")
+				frames := rowFrames(r.w.Body.String())
 				assert.Contains(t, frames, "[1]")
 				assert.NotContains(t, frames, "[2]", "a replayed row was written after the end")
 				assert.NotContains(t, frames, "[9]", "a live row was written after a replay cut short")
-				assert.Empty(t, resumePoints(w.Body.String()), "no resume point: the client keeps the one it came with")
-			})
-		}
+				assert.Empty(t, resumePoints(r.w.Body.String()), "no resume point: the client keeps the one it came with")
+			}
+		})
 	}
 }
 

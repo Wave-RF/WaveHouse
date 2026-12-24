@@ -14,6 +14,7 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/settings"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
+	"github.com/Wave-RF/WaveHouse/internal/typelayer/typelayertest"
 	"github.com/Wave-RF/WaveHouse/pkg/policy"
 )
 
@@ -51,17 +52,22 @@ func dedupeIDTables(t testing.TB) *discovery.SchemaRegistry {
 	})
 }
 
-// dedupeIDHandler is a handler over dedupeIDTables that dedupes every table
-// on event_id: a record with an id goes to stage under it, any other to pub.
-func dedupeIDHandler(t *testing.T, requireID bool) (h *IngestHandler, pub, stage *testutil.MockPublisher) {
+// dedupeIDHandlers builds handlers over reg's tables that dedupe every one of
+// them on event_id: a record with an id goes to stage under it, any other to
+// pub. They share one engine, since compiling the tables is what these tests
+// cost.
+func dedupeIDHandlers(t *testing.T, reg *discovery.SchemaRegistry) func(requireID bool) (h *IngestHandler, pub, stage *testutil.MockPublisher) {
 	t.Helper()
-	pub, stage = &testutil.MockPublisher{}, &testutil.MockPublisher{}
-	h = newTestIngestHandler(t, dedupeIDTables(t), pub)
-	h.Dedupe = stage
-	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-		return settings.Dedupe{Enabled: true, IDField: "event_id", RequireID: requireID}
+	types := typelayertest.TestEngine(t, reg.List()...)
+	return func(requireID bool) (h *IngestHandler, pub, stage *testutil.MockPublisher) {
+		pub, stage = &testutil.MockPublisher{}, &testutil.MockPublisher{}
+		h = NewIngestHandler(fixedRegistry(reg), pub)
+		h.Types, h.Dedupe = types, stage
+		h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
+			return settings.Dedupe{Enabled: true, IDField: "event_id", RequireID: requireID}
+		}
+		return h, pub, stage
 	}
-	return h, pub, stage
 }
 
 func handle(h *IngestHandler, r *http.Request) *httptest.ResponseRecorder {
@@ -100,11 +106,12 @@ var dedupeIDOptional = []struct {
 // numeric one and the DEFAULT's own value included.
 func TestIngest_DedupeIDNotSentIsMissing(t *testing.T) {
 	t.Parallel()
+	handlers := dedupeIDHandlers(t, dedupeIDTables(t))
 	for _, c := range dedupeIDOptional {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", c.table, requireID), func(t *testing.T) {
 				t.Parallel()
-				h, pub, stage := dedupeIDHandler(t, requireID)
+				h, pub, stage := handlers(requireID)
 
 				lines := []string{`{"page":"/a"}`, `{"page":"/b","event_id":null}`}
 				if c.emptyString {
@@ -141,11 +148,12 @@ func TestIngest_DedupeIDNotSentIsMissing(t *testing.T) {
 // single-object response shape.
 func TestIngest_DedupeIDNotSentIsMissingSingleObject(t *testing.T) {
 	t.Parallel()
+	handlers := dedupeIDHandlers(t, dedupeIDTables(t))
 	for _, c := range dedupeIDOptional {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", c.table, requireID), func(t *testing.T) {
 				t.Parallel()
-				h, pub, stage := dedupeIDHandler(t, requireID)
+				h, pub, stage := handlers(requireID)
 				bodies := []string{`{"page":"/a"}`, `{"page":"/a","event_id":null}`}
 				if c.emptyString {
 					bodies = append(bodies, `{"page":"/a","event_id":""}`)
@@ -178,11 +186,12 @@ func TestIngest_DedupeIDNotSentIsMissingSingleObject(t *testing.T) {
 // its zero refuses them, as it refuses any record without an id.
 func TestIngest_DedupeIDTheRoleMayNotWriteIsMissing(t *testing.T) {
 	t.Parallel()
+	handlers := dedupeIDHandlers(t, dedupeIDTables(t))
 	for table, optional := range map[string]bool{"ids_nstr": true, "ids_lcnstr": true, "ids_default": true, "ids_uuid": true, "ids_str": false, "ids_uint": false} {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", table, requireID), func(t *testing.T) {
 				t.Parallel()
-				h, pub, stage := dedupeIDHandler(t, requireID)
+				h, pub, stage := handlers(requireID)
 				h.PolicySource = staticPolicy(&policy.Policy{Tables: map[string]policy.TablePolicy{
 					table: {"writer": {Insert: &policy.InsertPermissions{AllowColumns: []string{"page"}}}},
 				}})
@@ -220,11 +229,12 @@ func TestIngest_DedupeIDTheRoleMayNotWriteIsMissing(t *testing.T) {
 // whole tenant does not refuse every record of such a table.
 func TestIngest_DedupeIDNoRecordCanStore(t *testing.T) {
 	t.Parallel()
+	handlers := dedupeIDHandlers(t, dedupeIDTables(t))
 	for _, table := range []string{"ids_mat", "ids_alias", "ids_eph", "ids_none"} {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", table, requireID), func(t *testing.T) {
 				t.Parallel()
-				h, pub, stage := dedupeIDHandler(t, requireID)
+				h, pub, stage := handlers(requireID)
 				w := handle(h, rawIngestRequest(t, table, "application/json", `{"page":"/a"}`))
 				if requireID {
 					require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
@@ -246,6 +256,7 @@ func TestIngest_DedupeIDNoRecordCanStore(t *testing.T) {
 // require_id off too. One that sends the zero itself is keyed on it.
 func TestIngest_DedupeIDNotSentToANonNullableColumnIsRefused(t *testing.T) {
 	t.Parallel()
+	handlers := dedupeIDHandlers(t, dedupeIDTables(t))
 	tables := []struct{ table, zero, other string }{
 		{"ids_uint", `0`, `7`},
 		{"ids_uuidv", `"00000000-0000-0000-0000-000000000000"`, `"6f1c1f0e-0000-4000-8000-000000000001"`},
@@ -256,7 +267,7 @@ func TestIngest_DedupeIDNotSentToANonNullableColumnIsRefused(t *testing.T) {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", c.table, requireID), func(t *testing.T) {
 				t.Parallel()
-				h, pub, stage := dedupeIDHandler(t, requireID)
+				h, pub, stage := handlers(requireID)
 				zero, other := strings.Trim(c.zero, `"`), strings.Trim(c.other, `"`)
 
 				w := handle(h, ndjsonRequest(t, c.table, `{"page":"/a"}`, `{"page":"/b","event_id":`+c.zero+`}`,
@@ -339,16 +350,11 @@ func TestIngest_DedupeIDLeftOutOfEveryType(t *testing.T) {
 	for i, c := range types {
 		tables[i] = &discovery.TableSchema{Name: fmt.Sprintf("ids_%d", i), Columns: []discovery.Column{{Name: "event_id", Type: c.typ}, {Name: "page", Type: "String"}}}
 	}
-	registry := testutil.NewTestSchemaRegistry(t, tables)
+	handlers := dedupeIDHandlers(t, testutil.NewTestSchemaRegistry(t, tables))
 	for i, c := range types {
 		t.Run(c.typ, func(t *testing.T) {
 			t.Parallel()
-			pub, stage := &testutil.MockPublisher{}, &testutil.MockPublisher{}
-			h := newTestIngestHandler(t, registry, pub)
-			h.Dedupe = stage
-			h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-				return settings.Dedupe{Enabled: true, IDField: "event_id"}
-			}
+			h, pub, stage := handlers(false)
 			w := handle(h, ndjsonRequest(t, tables[i].Name, `{"page":"/a"}`, `{"page":"/b","event_id":`+c.zero+`}`, `{"page":"/c","event_id":null}`))
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			resp := decodeBatchResult(t, w)
@@ -368,6 +374,7 @@ func TestIngest_DedupeIDLeftOutOfEveryType(t *testing.T) {
 // reads an empty CSV field as left out and one in quotes as the empty string.
 func TestIngest_DedupeIDEmptyInAString(t *testing.T) {
 	t.Parallel()
+	handlers := dedupeIDHandlers(t, dedupeIDTables(t))
 	for _, c := range []struct {
 		table     string
 		requireID bool
@@ -375,7 +382,7 @@ func TestIngest_DedupeIDEmptyInAString(t *testing.T) {
 		requireID := c.requireID
 		t.Run(fmt.Sprintf("%s/require_id=%t", c.table, requireID), func(t *testing.T) {
 			t.Parallel()
-			h, pub, stage := dedupeIDHandler(t, requireID)
+			h, pub, stage := handlers(requireID)
 			accepted := 0
 			for _, r := range []*http.Request{
 				ndjsonRequest(t, c.table, `{"page":"/a"}`, `{"page":"/b","event_id":null}`, `{"page":"/c","event_id":""}`, `{"page":"/d","event_id":""}`),
@@ -404,7 +411,8 @@ func TestIngest_DedupeIDEmptyInAString(t *testing.T) {
 // gives the record an id, its zero included.
 func TestIngest_DedupeIDFilledByTheRoleIsAnID(t *testing.T) {
 	t.Parallel()
-	h, _, stage := dedupeIDHandler(t, true)
+	handlers := dedupeIDHandlers(t, dedupeIDTables(t))
+	h, _, stage := handlers(true)
 	h.PolicySource = staticPolicy(&policy.Policy{Tables: map[string]policy.TablePolicy{
 		"ids_uint": {"writer": {Insert: &policy.InsertPermissions{Check: map[string]policy.Filter{"event_id": {Eq: new("0")}}}}},
 	}})
@@ -419,6 +427,7 @@ func TestIngest_DedupeIDFilledByTheRoleIsAnID(t *testing.T) {
 // for it, so 0 is the id.
 func TestIngest_DedupeIDEmptyStringInANumberIsZero(t *testing.T) {
 	t.Parallel()
+	handlers := dedupeIDHandlers(t, dedupeIDTables(t))
 	tests := []struct {
 		name, table, first, second, key string
 	}{
@@ -429,7 +438,7 @@ func TestIngest_DedupeIDEmptyStringInANumberIsZero(t *testing.T) {
 		for _, requireID := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/require_id=%t", tt.name, requireID), func(t *testing.T) {
 				t.Parallel()
-				h, pub, stage := dedupeIDHandler(t, requireID)
+				h, pub, stage := handlers(requireID)
 
 				w := handle(h, rawIngestRequest(t, tt.table, "application/json", tt.first))
 				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
