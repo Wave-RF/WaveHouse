@@ -98,7 +98,7 @@ func (db *filterDB) schema(table string) *discovery.TableSchema {
 	require.NoError(db.t, err)
 	var cols []discovery.Column
 	require.NoError(db.t, json.Unmarshal(data, &cols))
-	return &discovery.TableSchema{Name: table, Columns: cols}
+	return &discovery.TableSchema{Name: table, Columns: cols, Timezone: "Europe/Berlin"} // startFilterClickHouse's
 }
 
 // bound builds q the way the structured query handler does.
