@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/ingest"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
+	"github.com/Wave-RF/WaveHouse/internal/observability"
 	"github.com/Wave-RF/WaveHouse/internal/typelayer"
 	"github.com/Wave-RF/WaveHouse/pkg/policy"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
@@ -55,6 +57,9 @@ type Hub struct {
 	// which withholds and logs once. It is a field rather than a fresh value per
 	// call so the "no engine" report really is once per Hub.
 	unwired engineEvaluator
+
+	// notices rate-limits withhold's log line.
+	notices observability.Notices
 }
 
 // rowEvaluator returns the Hub's RowEvaluator, or the fail-closed default when
@@ -342,15 +347,32 @@ func deliver(sub *Subscriber, plan rolePlan) {
 func (h *Hub) rowAdmitted(id tenant.ID, p *policy.Policy, role string, ev *eventView, claims map[string]any, view RowView, prepErr error) bool {
 	if prepErr != nil || view == nil {
 		// view == nil with no error is a broken evaluator, not a verdict: withhold.
-		h.metric.RowWithheld(id, ev.evt.TableName, role, WithheldReason(prepErr))
+		h.withhold(id, ev.evt.TableName, role, WithheldReason(prepErr))
 		return false
 	}
 	perms := policy.Evaluate(p, role, ev.evt.TableName, "select", claims)
 	if visible, reason := view.Visible(perms); !visible {
-		h.metric.RowWithheld(id, ev.evt.TableName, role, reason)
+		h.withhold(id, ev.evt.TableName, role, reason)
 		return false
 	}
 	return true
+}
+
+// withhold counts one row withheld from one subscriber. A reason that is no
+// verdict on the row is also logged, or a role whose filter can never answer
+// (one over a MATERIALIZED column, say) would only see a quiet stream: a WARN,
+// at most once a minute per table, role and reason, without the cause, whose
+// text can quote the row or a claim. ReasonFilter is the ordinary case, and
+// ReasonUnavailable is logged where the outage is found.
+func (h *Hub) withhold(id tenant.ID, table, role, reason string) {
+	h.metric.RowWithheld(id, table, role, reason)
+	switch reason {
+	case ReasonError, ReasonDecline, ReasonDrift:
+		if h.notices.Due(strings.Join([]string{id.String(), table, role, reason}, "\x00")) {
+			slog.Warn("stream rows withheld: the role's row filter reached no verdict",
+				"tenant", id, "table", table, "role", role, "reason", reason)
+		}
+	}
 }
 
 // eventView is one published event decoded once per Broadcast: cells, the raw

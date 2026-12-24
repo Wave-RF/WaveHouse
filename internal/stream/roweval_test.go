@@ -1,15 +1,18 @@
 package stream
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
+	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
 	"github.com/Wave-RF/WaveHouse/internal/typelayer"
 	"github.com/Wave-RF/WaveHouse/internal/typelayer/typelayertest"
 	"github.com/Wave-RF/WaveHouse/pkg/policy"
@@ -21,6 +24,7 @@ import (
 // the seam — and that each path parses once and closes what it parsed.
 type recordingEvaluator struct {
 	visible  bool
+	reason   string // of a row that is not visible; "" is ReasonFilter
 	panics   bool
 	prepErr  error
 	prepares int
@@ -48,7 +52,7 @@ func (v *recordingView) Visible(*policy.ResolvedPermissions) (bool, string) {
 	if v.e.visible {
 		return true, ""
 	}
-	return false, ReasonFilter
+	return false, cmp.Or(v.e.reason, ReasonFilter)
 }
 
 func (v *recordingView) Close() { v.e.closes++ }
@@ -65,6 +69,52 @@ func filteredPolicy() *policy.Policy {
 				}},
 			},
 		},
+	}
+}
+
+// TestHub_WithheldWithoutAVerdictIsLogged: a row withheld for want of a verdict
+// writes one WARN a minute per table, role and reason, live and replayed alike,
+// naming no value of the row. An ordinary filter miss, and an outage logged
+// where it is found, write none. Not parallel: it captures the process-wide
+// default logger.
+func TestHub_WithheldWithoutAVerdictIsLogged(t *testing.T) {
+	tests := []struct {
+		name string
+		eval *recordingEvaluator
+		want string // the reason logged; "" for no line
+	}{
+		{"visible", &recordingEvaluator{visible: true}, ""},
+		{"filter", &recordingEvaluator{}, ""},
+		{"error", &recordingEvaluator{reason: ReasonError}, ReasonError},
+		{"decline", &recordingEvaluator{reason: ReasonDecline}, ReasonDecline},
+		{"drift", &recordingEvaluator{prepErr: classifyPrepare(typelayer.ErrColumnsDrift)}, ReasonDrift},
+		{"a parse refused", &recordingEvaluator{prepErr: errors.New("cannot read s3cret")}, ReasonError},
+		{"unavailable", &recordingEvaluator{prepErr: classifyPrepare(&typelayer.Unavailable{Cause: "c"})}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			buf := logtest.Capture(t, slog.LevelDebug)
+			hub := NewHub(staticPolicy(filteredPolicy()), nil, nil)
+			hub.RowEvaluator = tt.eval
+			sub := NewSubscriber(map[string]any{"tenant": "s3cret"}, nil)
+			hub.Add(topicOf("clicks"), "viewer", sub)
+			raw := rawEvent(t, "clicks", "t", map[string]any{"tenant_id": "s3cret"})
+			for range 3 {
+				hub.Broadcast(topicOf("clicks"), raw)
+				hub.ReplayProjector(tenant.Default, "viewer", sub)(raw)
+			}
+			if tt.want == "" {
+				assert.Empty(t, buf.String())
+				return
+			}
+			var line map[string]any
+			require.NoError(t, json.Unmarshal(buf.Bytes(), &line), "one line: %s", buf)
+			delete(line, "time")
+			assert.Equal(t, map[string]any{
+				"level": "WARN", "msg": "stream rows withheld: the role's row filter reached no verdict",
+				"tenant": string(tenant.Default), "table": "clicks", "role": "viewer", "reason": tt.want,
+			}, line)
+		})
 	}
 }
 
