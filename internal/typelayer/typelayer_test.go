@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -113,6 +114,29 @@ func TestBind_DroppedTableBecomesUnavailable(t *testing.T) {
 	_, err := eng.Table(tenant.Default, "events")
 	require.Error(t, err)
 	assert.True(t, IsUnavailable(err))
+}
+
+// TestBind_APanicLeavesTheTenantBindable: the router recovers a panic in a
+// manual refresh, so the tenant's next bind must not wait for the one that
+// panicked.
+func TestBind_APanicLeavesTheTenantBindable(t *testing.T) {
+	eng := testEngine(t)
+	bind := func(tables ...*discovery.TableSchema) { eng.Bind(tenant.Default, testServerVersion, "UTC", tables) }
+	require.Panics(t, func() { bind(nil) })
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		bind(eventsTable())
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the bind after the panic never got the tenant's lock")
+	}
+	tbl, err := eng.Table(tenant.Default, "events")
+	require.NoError(t, err)
+	tbl.Release()
 }
 
 // TestBind_MissingArtifact_UnavailableWithSDKMessage: with autofetch off, the

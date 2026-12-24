@@ -373,17 +373,25 @@ func (e *Engine) Bind(id tenant.ID, serverVersion, serverTZ string, tables []*di
 		if set == nil {
 			return // closed
 		}
-		set.bindMu.Lock()
-		if set.retired {
-			// Forgotten between the lookup and the lock: start over, on the
-			// fresh set a lookup now creates.
-			set.bindMu.Unlock()
-			continue
+		if set.bindUnlessRetired(serverVersion, serverTZ, tables) {
+			return
 		}
-		set.bind(serverVersion, serverTZ, tables)
-		set.bindMu.Unlock()
-		return
+		// Forgotten between the lookup and the lock: start over, on the fresh
+		// set a lookup now creates.
 	}
+}
+
+// bindUnlessRetired runs bind under s.bindMu, or reports false for a set that
+// is torn down. The unlock is deferred because the router recovers a panic in
+// a manual refresh, and a lock left held would block every later one.
+func (s *tenantSet) bindUnlessRetired(serverVersion, serverTZ string, tables []*discovery.TableSchema) bool {
+	s.bindMu.Lock()
+	defer s.bindMu.Unlock()
+	if s.retired {
+		return false
+	}
+	s.bind(serverVersion, serverTZ, tables)
+	return true
 }
 
 // tenantForBind returns id's set, creating it, or nil once the engine is
