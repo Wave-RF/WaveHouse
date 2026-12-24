@@ -81,10 +81,11 @@ const (
 	// the exact instant, and a zone-less value reads in the column's declared
 	// zone, else the server's — as it does compared to the column directly.
 	parseTime
-	// parseDate and parseDate32 take the calendar date of parseTime's
-	// instant, in the server's zone.
+	// parseDate takes the calendar date of parseTime's instant, in the
+	// server's zone. It is a Date32 for a Date column too: toDate wraps a day
+	// Date cannot hold, so 1950-01-01 became 2129-06-07 and `>=` it matched
+	// nothing (measured on 26.3.60.2, 26.8.34.13 and 26.10.2.103).
 	parseDate
-	parseDate32
 	// castTo converts each element of an `in` list to the column's type with
 	// accurateCastOrNull. A subquery's set keeps its own type and ClickHouse
 	// casts the column to it, so a set of Strings would compare text:
@@ -92,13 +93,16 @@ const (
 	// instead wrapped '256' to 0 on a UInt8 column; accurateCastOrNull turns
 	// it into NULL, which matches nothing, as the literal list did.
 	castTo
+	// parseDecimal parses at Decimal's widest precision, for a number with
+	// more digits than the column's type declares.
+	parseDecimal
 )
 
 // conversion is how ClickHouse turns a filter's bound String into the
 // filtered column's type, read off the column's type in the schema.
 type conversion struct {
 	kind  conversionKind
-	scale int    // parseTime: the parse's scale
+	scale int    // parseTime, parseDecimal: the parse's scale
 	zone  string // parseTime: the column's declared zone, "" for the server's
 	typ   string // castTo: the column's type without Nullable/LowCardinality
 }
@@ -122,10 +126,8 @@ const (
 func conversionFor(colType string) conversion {
 	t := chsql.BaseType(colType)
 	switch {
-	case t == "Date":
+	case t == "Date" || t == "Date32":
 		return conversion{kind: parseDate}
-	case t == "Date32":
-		return conversion{kind: parseDate32}
 	case t == "DateTime":
 		return conversion{kind: parseTime, scale: timeScale}
 	case strings.HasPrefix(t, "DateTime(") || strings.HasPrefix(t, "DateTime64("):
@@ -184,11 +186,25 @@ func dateTimeConversion(t string) (conversion, bool) {
 // parse it, as written otherwise.
 func (c conversion) scalar(v any) any {
 	switch c.kind {
-	case parseTime, parseDate, parseDate32:
+	case parseTime:
+		return convertedParam{Value: unixSeconds(v), Conv: c}
+	case parseDate:
 		return convertedParam{Value: v, Conv: c}
-	case asString, castTo:
+	case asString, castTo, parseDecimal:
 	}
 	return v
+}
+
+// unixSeconds pads a JSON number to the ten digits parseDateTime64BestEffort
+// reads as Unix seconds. It reads a shorter one as a calendar date (1 is the
+// first of January this year) or refuses it (0).
+func unixSeconds(v any) any {
+	n, ok := v.(json.Number)
+	if !ok || strings.ContainsAny(n.String(), "-eE") {
+		return v
+	}
+	whole, _, _ := strings.Cut(n.String(), ".")
+	return strings.Repeat("0", max(0, 10-len(whole))) + n.String()
 }
 
 // expr is the SQL converting arg, a String, to the column's type. For
@@ -202,9 +218,9 @@ func (c conversion) expr(arg string) string {
 		}
 		return fmt.Sprintf("parseDateTime64BestEffort(%s, %d, %s)", arg, c.scale, sqlString(c.zone))
 	case parseDate:
-		return fmt.Sprintf("toDate(parseDateTime64BestEffort(%s, %d))", arg, timeScale)
-	case parseDate32:
 		return fmt.Sprintf("toDate32(parseDateTime64BestEffort(%s, %d))", arg, timeScale)
+	case parseDecimal:
+		return fmt.Sprintf("toDecimal256(%s, %d)", arg, c.scale)
 	case asString, castTo:
 	}
 	return arg
@@ -229,12 +245,11 @@ func sqlString(s string) string {
 // form ClickHouse's HTTP interface takes, and renders each bound value as the
 // text ClickHouse reads it back from. Placeholder i is named pN with N = i:
 //
-//   - a scalar binds as {pN:String}. String is not a weaker binding than the
-//     column's own type: ClickHouse converts the parameter to the column's
-//     type for the comparison, so `UInt8 = {p:String}` with "256" is false
-//     and with "1.5" is a type error, matching what the server answers for
-//     the same literal. One rule, shared with the row filters the type layer
-//     compiles.
+//   - a scalar binds as {pN:String}, which ClickHouse converts to the
+//     column's type before it compares: `UInt8 = {p:String}` with "1.5" is a
+//     type error, but a number the type cannot hold can wrap or truncate into
+//     one it can (a UInt64 0 equals "18446744073709551616"). Build never binds
+//     such a caller's number as it stands (compare).
 //   - a value on a Date or DateTime column binds the same way and expands to
 //     the parse its conversion names, so ClickHouse reads the caller's own
 //     spelling — an RFC 3339 instant, or a zone-less time in the column's

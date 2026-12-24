@@ -701,7 +701,7 @@ func TestConversionFor(t *testing.T) {
 		{"Nullable(DateTime64(6, 'Etc/GMT+5'))", conversion{kind: parseTime, scale: 8, zone: "Etc/GMT+5"}},
 		{"LowCardinality(Nullable(DateTime('America/Argentina/Buenos_Aires')))", conversion{kind: parseTime, scale: 8, zone: "America/Argentina/Buenos_Aires"}},
 		{"Date", conversion{kind: parseDate}},
-		{"Nullable(Date32)", conversion{kind: parseDate32}},
+		{"Nullable(Date32)", conversion{kind: parseDate}},
 		{"String", conversion{kind: asString}},
 		{"LowCardinality(String)", conversion{kind: asString}},
 		{"", conversion{kind: asString}},
@@ -782,7 +782,7 @@ func TestBuild_TimestampValuesParseInClickHouse(t *testing.T) {
 		{"lc", "lte", rfc, "`lc` <= parseDateTime64BestEffort({p0:String}, 8)", []string{rfc}, nil},
 		{"dtz", "eq", "2026-04-02 16:02:07", "`dtz` = parseDateTime64BestEffort({p0:String}, 8, 'Europe/Berlin')", []string{"2026-04-02 16:02:07"}, nil},
 		{"dt", "gt", json.Number("1782014400"), "`dt` > parseDateTime64BestEffort({p0:String}, 8)", []string{"1782014400"}, nil},
-		{"day", "eq", rfc, "`day` = toDate(parseDateTime64BestEffort({p0:String}, 8))", []string{rfc}, nil},
+		{"day", "eq", rfc, "`day` = toDate32(parseDateTime64BestEffort({p0:String}, 8))", []string{rfc}, nil},
 		{"day32", "eq", "1950-01-01", "`day32` = toDate32(parseDateTime64BestEffort({p0:String}, 8))", []string{"1950-01-01"}, nil},
 		{"label", "eq", rfc, "`label` = {p0:String}", []string{rfc}, nil},
 		{"dt", "like", "2026-%", "`dt` LIKE {p0:String}", []string{"2026-%"}, nil},
@@ -792,7 +792,7 @@ func TestBuild_TimestampValuesParseInClickHouse(t *testing.T) {
 			"`dt64` IN (SELECT parseDateTime64BestEffort(v, 8, 'UTC') FROM _p0)", nil,
 			rowBinary(rfc, "2026-04-02 16:02:07"),
 		},
-		{"day", "in", []any{"2026-04-02"}, "`day` IN (SELECT toDate(parseDateTime64BestEffort(v, 8)) FROM _p0)", nil, rowBinary("2026-04-02")},
+		{"day", "in", []any{"2026-04-02"}, "`day` IN (SELECT toDate32(parseDateTime64BestEffort(v, 8)) FROM _p0)", nil, rowBinary("2026-04-02")},
 		{"label", "in", []any{rfc}, "`label` IN (SELECT v FROM _p0)", nil, rowBinary(rfc)},
 	}
 	for _, tt := range tests {
