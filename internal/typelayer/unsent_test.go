@@ -502,9 +502,36 @@ func TestIngest_UnsentColumnBesideADefault(t *testing.T) {
 	}
 }
 
+// TestIngest_UnsentColumnOutOfTime: what reads the column is looked for within a
+// time limit. After it a body can go without an answer, never with a guess.
+func TestIngest_UnsentColumnOutOfTime(t *testing.T) {
+	t.Parallel()
+	const id = "6f1c1f0e-0000-4000-8000-000000000001"
+	eng := testEngine(t, &discovery.TableSchema{
+		Name: "ids",
+		DDL:  "CREATE TABLE db.ids (`id` String DEFAULT toString(generateUUIDv4()), `n.a` Array(String), `n.b` Array(String) DEFAULT `n.a`, `u` UUID DEFAULT toUUID(id), CONSTRAINT c CHECK length(id) = 36) ENGINE = MergeTree ORDER BY id",
+		Columns: []discovery.Column{
+			{Name: "id", Type: "String", Position: 1, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "toString(generateUUIDv4())"},
+			{Name: "n.a", Type: "Array(String)", Position: 2},
+			{Name: "n.b", Type: "Array(String)", Position: 3, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "`n.a`"},
+			{Name: "u", Type: "UUID", Position: 4, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "toUUID(id)"},
+		},
+	})
+	tbl, err := eng.Table(tenant.Default, "ids")
+	require.NoError(t, err)
+	tbl.c.alone.probing = 0
+	tbl.Release()
+	b, err := eng.IngestRole(t.Context(), tenant.Default, "ids", RoleShape{}, FormatJSONEachRow, IngestOptions{Unsent: askUnsent("id", "String")}, []byte(`{"id":"`+id+`","n.a":["x"]}`+"\n"+`{"n.a":["y"]}`))
+	require.NoError(t, err)
+	assert.Empty(t, b.Rows)
+	assert.Contains(t, b.Declined, `chtypes could not say which records sent "id": `)
+}
+
 // TestIngest_UnsentColumnBesideAnEphemeral: an EPHEMERAL column that only the
 // id's DEFAULT reads takes no part once the id has another default, and one
-// that reads a computed column adds no field to a positional line.
+// that reads a computed column adds no field to a positional line. One that
+// nothing reads isn't computed, so its expression can't refuse a record: the
+// CHECK leaves only the columns' types to say so.
 func TestIngest_UnsentColumnBesideAnEphemeral(t *testing.T) {
 	t.Parallel()
 	eng := testEngine(
@@ -520,6 +547,15 @@ func TestIngest_UnsentColumnBesideAnEphemeral(t *testing.T) {
 			{Name: "s", Type: "String", Position: 3},
 			{Name: "m", Type: "UInt8", Position: 4, HasDefault: true, DefaultKind: "MATERIALIZED", DefaultExpression: "1"},
 		}},
+		&discovery.TableSchema{
+			Name: "unread",
+			DDL:  "CREATE TABLE db.unread (`a` Nullable(String), `id` String DEFAULT toString(generateUUIDv4()), `raw` String EPHEMERAL concat(toString(a), '!'), CONSTRAINT c CHECK length(id) = 36) ENGINE = MergeTree ORDER BY id",
+			Columns: []discovery.Column{
+				{Name: "a", Type: "Nullable(String)", Position: 1},
+				{Name: "id", Type: "String", Position: 2, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "toString(generateUUIDv4())"},
+				{Name: "raw", Type: "String", Position: 3, HasDefault: true, DefaultKind: "EPHEMERAL", DefaultExpression: "concat(toString(a), '!')"},
+			},
+		},
 	)
 	for _, tt := range []struct {
 		table, typ string
@@ -529,6 +565,7 @@ func TestIngest_UnsentColumnBesideAnEphemeral(t *testing.T) {
 	}{
 		{"hashed", "String", FormatJSONEachRow, `{"a":"x"}` + "\n" + `{"a":"y","raw":"z","id":""}`, []bool{true, false}},
 		{"hashed", "String", FormatCSVWithNames, "a\nx\n", []bool{true}},
+		{"unread", "String", FormatJSONEachRow, `{"a":null}` + "\n" + `{"id":"6f1c1f0e-0000-4000-8000-000000000001"}`, []bool{true, false}},
 		// A line may end in one comma more than it has fields.
 		{"computed", "UInt64", FormatCSV, ",0,\n0,,\n", []bool{true, false}},
 	} {

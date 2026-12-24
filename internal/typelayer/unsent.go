@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wave-rf/chtypes/go/v2/chtypes"
 
@@ -106,19 +107,20 @@ func (t *Table) readAgain(c *cursor, ask *UnsentColumn, n int, win []byte, recor
 		limits = append(limits, chtypes.WithMemoryLimit(wholeMemory))
 	}
 	// The column's cell doesn't depend on the others, so any table with the same
-	// columns to read has the answer, if it accepts the window. The table itself
-	// may not, since a CHECK can refuse the value, so it is asked last. The first
-	// table keeps each DEFAULT that doesn't read this column: one left out may
-	// have no other value that fits.
+	// columns to read has the answer, if it accepts the window. The columns' types
+	// alone do for nearly every table. Where another column left out has no other
+	// value that fits than its DEFAULT's, the table itself does, unless a CHECK or
+	// an expression refuses this column's value. The last keeps the DEFAULTs and
+	// drops what can refuse, but finding that takes many compiles.
 	listed := slices.Concat(limits, []chtypes.RowsOption{chtypes.WithColumns(t.listedColumns(c.format))})
 	var err error
 	for _, from := range []struct {
 		schema func() *chtypes.Schema
 		insert []chtypes.RowsOption
 	}{
-		{func() *chtypes.Schema { return t.c.alone.schema(ask.Name) }, listed},
 		{func() *chtypes.Schema { return t.c.alone.schema("") }, listed},
 		{func() *chtypes.Schema { return t.c.schema }, append(t.insertOptions(c.format), limits...)},
+		{func() *chtypes.Schema { return t.c.alone.schema(ask.Name) }, listed},
 	} {
 		schema := from.schema()
 		if schema == nil {
@@ -146,9 +148,14 @@ type alone struct {
 	cols    []colDecl
 	compile func(cols []colDecl) (*compiled, string)
 	reads   func(cols []colDecl, name string) bool // readBy, any kind
+	probing time.Duration                          // how long schema may go on asking reads
 	tables  sync.Map                               // *lazyTable, by schema's argument
 	stored  sync.Map                               // unlikelyStored's answers, by column
 }
+
+// readsProbing is alone.probing: a compile is a millisecond or a few, and other
+// requests for the table wait for all of them.
+const readsProbing = time.Second
 
 type lazyTable struct {
 	once sync.Once
@@ -166,7 +173,12 @@ func (a *alone) schema(unread string) *chtypes.Schema {
 		if unread == "" {
 			l.c, _ = a.compile(typesOnly(a.cols))
 		} else {
-			l.c, _ = a.compile(withoutReaders(a.cols, unread, a.reads))
+			// Out of time, the rest keep their expressions: the table can then
+			// refuse the window, which is no answer rather than a wrong one.
+			until := time.Now().Add(a.probing)
+			l.c, _ = a.compile(withoutReaders(a.cols, unread, func(cols []colDecl, name string) bool {
+				return time.Now().Before(until) && a.reads(cols, name)
+			}))
 		}
 	})
 	if l.c == nil {

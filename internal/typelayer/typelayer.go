@@ -559,7 +559,7 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 		decl := declsOf(ts.Columns)
 		p.c, p.cause = compileSchema(s.id, lib, srv, ts, decl)
 		if p.cause == "" {
-			p.c.alone.cols = decl
+			p.c.alone.cols, p.c.alone.probing = decl, readsProbing
 			p.c.alone.compile = func(cols []colDecl) (*compiled, string) { return compileColumns(lib, srv, cols) }
 			p.c.alone.reads = func(cols []colDecl, name string) bool {
 				return readBy(lib, srv, cols, name, "DEFAULT", "MATERIALIZED", "ALIAS")
