@@ -293,6 +293,7 @@ func TestBind_TenantsInDifferentZonesAreBothServed(t *testing.T) {
 // image zone is neither tenant's, so a schema that read the image zone
 // anywhere would store another value there.
 func TestServer_ImageZoneIsNeverRead(t *testing.T) {
+	t.Parallel()
 	if os.Getenv(imageZoneEnv) != "" {
 		t.Skip("already the subprocess")
 	}

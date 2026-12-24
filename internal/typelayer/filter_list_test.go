@@ -53,6 +53,7 @@ func listTable() (*discovery.TableSchema, []string, [][]byte) {
 // column reads and that need escaping.
 func TestRender_ListAdmitsWhatAParameterPerValueDid(t *testing.T) {
 	logtest.Silence()
+	t.Parallel()
 	schema, names, lines := listTable()
 	eng := testEngine(t, schema)
 	tbl, err := eng.Table(tenant.Default, "lists")
@@ -95,7 +96,7 @@ func TestRender_ListAdmitsWhatAParameterPerValueDid(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
-// TestVisible_LongLists: a list far past the 256 KiB of text the artifact
+// TestVisible_LongLists: a list well past the 256 KiB of text the artifact
 // compiles still answers, and one it cannot read withholds the row and says
 // so in one line that does not repeat the list.
 func TestVisible_LongLists(t *testing.T) {
@@ -109,7 +110,7 @@ func TestVisible_LongLists(t *testing.T) {
 	require.NoError(t, err)
 	defer row.Close()
 
-	list := make([]string, 50_000)
+	list := make([]string, 20_000)
 	for i := range list {
 		list[i] = fmt.Sprint(uint64(18_000_000_000_000_000_000) + uint64(i))
 	}

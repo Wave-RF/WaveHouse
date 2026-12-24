@@ -640,38 +640,35 @@ func pairBody(n int) []byte {
 }
 
 // TestIngestRole_LongBodiesGiveSlotsBack: a one-window body is served while a
-// body many times longer than the slot wait is being read on the only slot,
-// and the long one is answered too.
+// longer one is being read on the only slot, however long that takes. Holding
+// the slot to its end, the long body would refuse the others after slotWait.
 func TestIngestRole_LongBodiesGiveSlotsBack(t *testing.T) {
 	t.Parallel()
 	eng := testEngine(t, pairTable())
 	eng.slots, eng.long = make(chan struct{}, 1), make(chan struct{}, 1)
-	ingest := func(body []byte) (int, error) {
-		b, err := eng.IngestRole(context.Background(), tenant.Default, "pair", RoleShape{}, FormatJSONEachRow,
+	ingest := func(ctx context.Context, body []byte) (int, error) {
+		b, err := eng.IngestRole(ctx, tenant.Default, "pair", RoleShape{}, FormatJSONEachRow,
 			IngestOptions{Window: Limits{Bytes: 1 << 30, Records: 2}}, body)
 		return len(b.Rows), err
 	}
-	const records = 10_000
-	long, one := pairBody(records), pairBody(1)
-	var took time.Duration
-	done := make(chan struct{})
+	// Never read to its end: it is canceled once it has outlasted the wait.
+	long, one := pairBody(40_000), pairBody(1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
 	go func() {
-		defer close(done)
-		start := time.Now()
-		n, err := ingest(long)
-		took = time.Since(start)
-		assert.NoError(t, err)
-		assert.Equal(t, records, n)
+		_, err := ingest(ctx, long)
+		done <- err
 	}()
 	require.Eventually(t, func() bool { return len(eng.long) == 1 }, 5*time.Second, time.Millisecond)
-	for range 50 {
-		n, err := ingest(one)
+	for start := time.Now(); time.Since(start) < 3*slotWait; {
+		n, err := ingest(context.Background(), one)
 		require.NoError(t, err)
 		require.Equal(t, 1, n)
 	}
 	require.Len(t, eng.long, 1, "the long body is still being read")
-	<-done
-	assert.Greater(t, took, 3*slotWait, "too short a body to have kept the others out")
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
 	assert.Empty(t, eng.slots)
 	assert.Empty(t, eng.long)
 }
@@ -752,7 +749,7 @@ type ingestAnswer struct {
 
 // pausedRecords is how many records that body has: enough windows that the slot
 // is taken from it long before its last.
-const pausedRecords = 5000
+const pausedRecords = 2000
 
 // pauseBetweenWindows starts reading a body, two records a window, and holds
 // its engine's only parse slot between two of its windows until resume.

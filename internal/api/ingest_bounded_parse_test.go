@@ -13,11 +13,24 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/settings"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
 	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
 	"github.com/Wave-RF/WaveHouse/internal/typelayer"
 )
+
+// wideRegistry is clicks at 64 columns, where a parse window's 20,480 values
+// are 320 records, so twoWindows of them need two.
+func wideRegistry(t testing.TB) *discovery.SchemaRegistry {
+	cols := []discovery.Column{{Name: "page", Type: "String"}, {Name: "count", Type: "UInt64"}}
+	for i := len(cols); i < 64; i++ {
+		cols = append(cols, discovery.Column{Name: fmt.Sprintf("c%d", i), Type: "Nullable(String)", IsNullable: true})
+	}
+	return testutil.NewTestSchemaRegistry(t, []*discovery.TableSchema{{Name: "clicks", Columns: cols}})
+}
+
+const twoWindows = 330
 
 // manyClicks is n NDJSON click records, page "/<i>", with bad put in place of
 // record bad (1-based) when bad > 0.
@@ -39,13 +52,13 @@ func manyClicks(n, bad int, badLine string) string {
 func TestIngest_ParseWindowsRefuseTheWholeBody(t *testing.T) {
 	t.Parallel()
 	pub := &testutil.MockPublisher{}
-	h := newTestIngestHandler(t, testRegistry(t), pub)
-	body := manyClicks(9000, 8500, `{"page":"/bad","count":"many"}`)
+	h := newTestIngestHandler(t, wideRegistry(t), pub)
+	body := manyClicks(twoWindows, 325, `{"page":"/bad","count":"many"}`)
 	w := httptest.NewRecorder()
 	h.Handle(w, withTenant(rawIngestRequest(t, "clicks", "application/x-ndjson", body)))
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	testutil.AssertJSONContains(t, w, http.StatusBadRequest, map[string]any{"code": codeCHRejected})
-	assert.Contains(t, w.Body.String(), `"error":"record 8500: `)
+	assert.Contains(t, w.Body.String(), `"error":"record 325: `)
 	assert.Empty(t, pub.Messages)
 }
 
@@ -70,28 +83,13 @@ func TestIngest_ParseSlotsWaitThenBusy(t *testing.T) {
 			t.Parallel()
 			pub := &testutil.MockPublisher{}
 			h := newTestIngestHandler(t, testRegistry(t), pub)
-			var held []func()
-			for {
-				release, err := h.Types.TakeParseSlot(context.Background())
-				if err != nil {
-					require.ErrorIs(t, err, typelayer.ErrBusy)
-					break
-				}
-				held = append(held, release)
-			}
-			require.NotEmpty(t, held)
-			defer func() {
-				for _, release := range held {
-					release()
-				}
-			}()
+			held := takeSlots(t, h)
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			switch {
 			case tt.freeAfter > 0:
 				time.AfterFunc(tt.freeAfter, held[0])
-				held = held[1:]
 			case tt.cancel:
 				time.AfterFunc(10*time.Millisecond, cancel)
 			}
@@ -122,20 +120,7 @@ func TestIngest_ParseSlotWaitDeadline(t *testing.T) {
 	buf := logtest.Capture(t, slog.LevelDebug)
 	pub := &testutil.MockPublisher{}
 	h := newTestIngestHandler(t, testRegistry(t), pub)
-	var held []func()
-	for {
-		release, err := h.Types.TakeParseSlot(context.Background())
-		if err != nil {
-			require.ErrorIs(t, err, typelayer.ErrBusy)
-			break
-		}
-		held = append(held, release)
-	}
-	defer func() {
-		for _, release := range held {
-			release()
-		}
-	}()
+	takeSlots(t, h)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
@@ -164,16 +149,15 @@ func TestIngest_ParseTimeLimit(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			buf := logtest.Capture(t, slog.LevelWarn)
 			pub := &testutil.MockPublisher{}
-			h := newTestIngestHandler(t, testRegistry(t), pub)
+			h := newTestIngestHandler(t, wideRegistry(t), pub)
 			h.ParseTimeout = func(*settings.Store) time.Duration { return tt.limit }
-			// More records than one default window holds, so the limit is
-			// checked between two.
-			body := manyClicks(9000, 0, "")
+			// The limit is checked between two windows.
+			body := manyClicks(twoWindows, 0, "")
 			w := httptest.NewRecorder()
 			h.Handle(w, withTenant(rawIngestRequest(t, "clicks", "application/x-ndjson", body)))
 			require.Equal(t, tt.status, w.Code, w.Body.String())
 			if tt.status == http.StatusOK {
-				assert.Len(t, pub.Messages, 9000)
+				assert.Len(t, pub.Messages, twoWindows)
 				return
 			}
 			testutil.AssertJSONResponse(t, w, http.StatusUnprocessableEntity, map[string]any{"error": "ingest validation took longer than the time limit (0.000000001s)"})

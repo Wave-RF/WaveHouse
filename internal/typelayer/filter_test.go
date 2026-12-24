@@ -181,6 +181,7 @@ func intDomain(typ string) (*big.Int, *big.Int) {
 // is the canonical spelling of a value the column can hold, and false
 // otherwise — never an over-admit, and never a thrown row.
 func TestVisible_IntegerClaimsMatchExactlyWhatFits(t *testing.T) {
+	t.Parallel()
 	eng := testEngine(t, intsTable())
 	tbl, err := eng.Table(tenant.Default, "ints")
 	require.NoError(t, err)

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -39,16 +40,23 @@ func snowRegistry(t *testing.T) *discovery.SchemaRegistry {
 	}})
 }
 
-// takeSlots takes every parse slot of h's engine until the test ends.
-func takeSlots(t *testing.T, h *IngestHandler) {
+// takeSlots takes every parse slot of h's engine until the test ends, or until
+// the slot's own release. A canceled context gets a free slot and, once none is
+// left, its error at once instead of after the wait.
+func takeSlots(t *testing.T, h *IngestHandler) (releases []func()) {
 	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
 	for {
-		release, err := h.Types.TakeParseSlot(context.Background())
+		release, err := h.Types.TakeParseSlot(ctx)
 		if err != nil {
-			require.ErrorIs(t, err, typelayer.ErrBusy)
-			return
+			require.ErrorIs(t, err, context.Canceled)
+			require.NotEmpty(t, releases)
+			return releases
 		}
+		release = sync.OnceFunc(release)
 		t.Cleanup(release)
+		releases = append(releases, release)
 	}
 }
 
@@ -104,6 +112,7 @@ func TestIngestRefusals_EveryReason(t *testing.T) {
 		t.Cleanup(cancel)
 		return one(t).WithContext(ctx)
 	}
+	busy := func(t *testing.T, h *IngestHandler) { takeSlots(t, h) }
 	tests := []struct {
 		name   string
 		setup  func(*testing.T, *IngestHandler)
@@ -123,10 +132,12 @@ func TestIngestRefusals_EveryReason(t *testing.T) {
 		}, 400, refusalUnreadable},
 		{"no bytes", nil, send("application/json", " \n"), 400, refusalEmpty},
 		{"no record", nil, send("application/json", ";"), 400, refusalEmpty},
-		{"every parse slot taken", takeSlots, one, 503, refusalBusy},
-		{"past the time limit", func(_ *testing.T, h *IngestHandler) {
+		{"every parse slot taken", busy, one, 503, refusalBusy},
+		{"past the time limit", func(t *testing.T, h *IngestHandler) {
+			reg := wideRegistry(t)
+			h.Registry, h.Types = fixedRegistry(reg), typelayertest.TestEngine(t, reg.List()...)
 			h.ParseTimeout = func(*settings.Store) time.Duration { return time.Nanosecond }
-		}, send("application/x-ndjson", manyClicks(9000, 0, "")), 422, refusalTimeLimit},
+		}, send("application/x-ndjson", manyClicks(twoWindows, 0, "")), 422, refusalTimeLimit},
 		{"a body the engine cannot judge", func(t *testing.T, h *IngestHandler) {
 			reg := snowRegistry(t)
 			h.Registry, h.Types = fixedRegistry(reg), typelayertest.TestEngine(t, reg.List()...)
@@ -138,8 +149,8 @@ func TestIngestRefusals_EveryReason(t *testing.T) {
 		}, func(t *testing.T) *http.Request {
 			return viewerIngestRequest(t, "clicks", map[string]any{"page": "/a"})
 		}, 500, refusalRoleRefused},
-		{"the deadline passed while waiting", takeSlots, expired, 500, refusalFailed},
-		{"the client left while waiting", takeSlots, canceled, statusClientClosedRequest, refusalCanceled},
+		{"the deadline passed while waiting", busy, expired, 500, refusalFailed},
+		{"the client left while waiting", busy, canceled, statusClientClosedRequest, refusalCanceled},
 		{"accepted", nil, one, 200, ""},
 		{"refused by the parser", nil, send("application/json", `{"nope":1}`), 400, ""},
 	}
