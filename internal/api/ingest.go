@@ -623,8 +623,8 @@ const (
 	retryAfterLongBusy = "5"
 )
 
-// busyAbort is the 503 for a body err (typelayer.ErrBusy) refused before any
-// of it was read.
+// busyAbort is the 503 for a body err (typelayer.ErrBusy) refused. None of it
+// is published.
 func busyAbort(err error) *requestAbort {
 	abort := &requestAbort{
 		Status: http.StatusServiceUnavailable, Message: "ingest validation is busy",
@@ -1078,8 +1078,10 @@ func (h *IngestHandler) prepareVerdict(ctx context.Context, run *ingestRun, i in
 		return pendingRecord{reject: run.checkGuard}, nil
 	}
 	if verdict.CheckReason != "" {
-		slog.WarnContext(ctx, "check clause failed", "columns", run.checkColumns,
-			"reason", verdict.CheckReason, "cause", verdict.Message, "table", run.table)
+		if id := run.store.Tenant(); h.notices.Due("check failed:" + id.String() + "/" + run.table + "/" + verdict.CheckReason) {
+			slog.WarnContext(ctx, "check clause failed", "columns", run.checkColumns,
+				"reason", verdict.CheckReason, "cause", verdict.Message, "tenant", id, "table", run.table)
+		}
 		return pendingRecord{reject: checkReject(verdict.CheckReason, run.checkColumns)}, nil
 	}
 

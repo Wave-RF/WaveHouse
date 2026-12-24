@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -169,6 +170,7 @@ func TestIngest_UninjectableCheckValueFailsTheCheck(t *testing.T) {
 	assert.Equal(t, `check failed for column "count"`, jsonErrorMessage(t, w))
 	assert.Empty(t, pub.Messages)
 	assert.Contains(t, buf.String(), "insert check values cannot be used as column defaults")
+	assert.NotContains(t, buf.String(), "abc", "the value can be a token's claim")
 
 	for _, tc := range []struct{ contentType, body string }{
 		{"text/csv; header=present", "page\n/a\n"},
@@ -181,6 +183,24 @@ func TestIngest_UninjectableCheckValueFailsTheCheck(t *testing.T) {
 		assert.Equal(t, recordResult{Index: 1, Error: `check failed for column "count"`}, resultAt(t, decodeBatchResult(t, w), 1), tc.contentType)
 	}
 	assert.Empty(t, pub.Messages)
+}
+
+// TestIngest_FailedChecksAreLoggedOnce: every record can fail its check, so the
+// line is written once a minute per table and reason, not once per record.
+func TestIngest_FailedChecksAreLoggedOnce(t *testing.T) {
+	buf := logtest.Capture(t, slog.LevelWarn)
+	h := newTestIngestHandler(t, testRegistry(t), &testutil.MockPublisher{})
+	required := "/mine"
+	h.PolicySource = viewerInsertPolicy(&policy.InsertPermissions{
+		Check: map[string]policy.Filter{"page": {Eq: &required}},
+	})
+	for range 2 {
+		w := httptest.NewRecorder()
+		h.Handle(w, withTenant(viewerRaw(t, "clicks", "application/x-ndjson", strings.Repeat(`{"page":"/other"}`+"\n", 20))))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Equal(t, 20, decodeBatchResult(t, w).Failed)
+	}
+	assert.Equal(t, 1, strings.Count(buf.String(), "check clause failed"))
 }
 
 // visitsDenyingID grants the viewer insert on uuidRegistry's visits, whose id

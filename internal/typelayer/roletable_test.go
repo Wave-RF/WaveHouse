@@ -296,7 +296,8 @@ func TestRoleTable_UnreadableDefaultFailsClosed(t *testing.T) {
 		require.True(t, ok, "format %d: %T: %v", f, err, err)
 		assert.False(t, IsUnavailable(err))
 		assert.Equal(t, "orders", refused.Table)
-		assert.Contains(t, refused.Cause, "amount", "format %d", f)
+		assert.Contains(t, refused.Cause, `"amount"`, "format %d", f)
+		assert.NotContains(t, refused.Cause, "abc", "the value can be a token's claim")
 		assert.Empty(t, batch.Rows)
 	}
 }

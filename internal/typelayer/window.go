@@ -41,8 +41,8 @@ type Limits struct {
 var defaultLimits = Limits{Bytes: 4 << 20, Records: 4096, Cells: 20 << 10}
 
 // wholeMemory bounds a call over the rest of a body that cannot be cut:
-// about twice what the most demanding default window was measured to take
-// (135 MiB, on 26.10). chtypes declines a call that reaches it.
+// more than the most demanding default window was measured to take (180 MiB,
+// on 26.10). chtypes declines a call that reaches it.
 const wholeMemory = 256 << 20
 
 // tailMargin is how far before a window's end a refusal must sit to be taken
@@ -596,8 +596,9 @@ func (t *Table) closeAt(c *cursor, res chtypes.BatchResult, lead, j int, chk *ch
 var ErrBusy = errors.New("typelayer: ingest validation is busy")
 
 // ErrLongBusy is ErrBusy for a body of more than one window, when as many of
-// those as there are parse slots are being read. Each takes seconds, so a
-// retry should wait longer than one after ErrBusy alone.
+// those as there are parse slots are being read, or when the body waited
+// between its windows for as long as IngestOptions.TimeLimit in all. Each
+// takes seconds, so a retry should wait longer than one after ErrBusy alone.
 var ErrLongBusy = fmt.Errorf("%w with other long bodies", ErrBusy)
 
 // ErrTimeLimit is Engine.IngestRole's answer for a body whose windows took
@@ -619,8 +620,8 @@ func parseSlots() int { return min(runtime.GOMAXPROCS(0), 8) }
 // for one window, so a body waits this long only behind a queue.
 const slotWait = 100 * time.Millisecond
 
-// take takes a place in sem, in arrival order: a full channel serves its
-// blocked senders first come, first served, and a new one never passes them.
+// take takes a place in sem, in arrival order: Go's runtime serves a full
+// channel's blocked senders first come, first served.
 // It waits up to wait, then returns busy; a wait of 0 lasts until ctx ends.
 func take(ctx context.Context, sem chan struct{}, wait time.Duration, busy error) error {
 	select {
@@ -665,13 +666,15 @@ func (e *Engine) TakeParseSlot(ctx context.Context) (release func(), err error) 
 // more than one window also holds one of e.long, of which there are as many
 // as slots, from before its first window to its end: at most that many long
 // bodies hold results between windows or queue for a slot, and one refused
-// has cost no parse. Only the first wait for each can be refused (ErrBusy,
-// ErrLongBusy), so a body that has started is never dropped for load. A
-// context that ends stops a wait and the walk between windows; with a slot
-// free at once, the first window runs whatever its state, as one call did.
+// has cost no parse. A body that has started waits for its next slot instead
+// of being refused after slotWait. A context that ends stops a wait and the
+// walk between windows; with a slot free at once, the first window runs
+// whatever its state, as one call did.
 //
-// opts.TimeLimit counts the time inside windows, not the waits, so load alone
-// spends none of it. It is checked between windows.
+// opts.TimeLimit counts the time inside windows, checked between them, and
+// apart from that the waits for a slot (ErrLongBusy), so a body is answered,
+// and gives its place back, within about twice the limit however busy the
+// process is.
 func (e *Engine) IngestRole(ctx context.Context, id tenant.ID, table string, shape RoleShape, format Format, opts IngestOptions, body []byte, checks ...Predicate) (Batch, error) {
 	c, err := newCursor(format, opts, body)
 	if err != nil {
@@ -690,13 +693,19 @@ func (e *Engine) IngestRole(ctx context.Context, id tenant.ID, table string, sha
 
 	var out Batch
 	var handle *compiled
-	var spent time.Duration
+	var spent, waited time.Duration
 	window := func() (Batch, error) {
-		wait := slotWait
+		wait, busy := slotWait, ErrBusy
 		if handle != nil {
-			wait = 0
+			wait, busy = 0, ErrLongBusy
+			if opts.TimeLimit > 0 {
+				wait = max(opts.TimeLimit-waited, 1)
+			}
 		}
-		if err := take(ctx, e.slots, wait, ErrBusy); err != nil {
+		queued := time.Now()
+		err := take(ctx, e.slots, wait, busy)
+		waited += time.Since(queued)
+		if err != nil {
 			return Batch{}, err
 		}
 		defer func() { <-e.slots }()

@@ -260,8 +260,14 @@ func (t *Table) parse(c *cursor, win []byte, settings map[string]string, chk *ch
 		// A view's other options were checked when it was built, so a call
 		// chtypes refuses is its Defaults: a value its column cannot read,
 		// refused before any byte of the body. That is the role's standing
-		// condition, not this body's.
-		return res, &RoleRefused{Tenant: t.tenant, Table: t.Name, Cause: err.Error()}
+		// condition, not this body's. The error's message quotes the value,
+		// which can be a token's claim.
+		names := make([]string, len(t.role.defaults))
+		for i, d := range t.role.defaults {
+			names[i] = d.name
+		}
+		return res, &RoleRefused{Tenant: t.tenant, Table: t.Name, Cause: fmt.Sprintf(
+			"a check value cannot be its column's default, among %s: %s", joinQuoted(names), callCode(err))}
 	}
 	return res, err
 }
@@ -460,7 +466,12 @@ func rowVerdict(r chtypes.RowResult, line []byte, filtered bool) RowVerdict {
 				return RowVerdict{Accepted: true, CheckReason: ReasonDecline}
 			}
 			if ok, reason := verdictBool(*r.Verdict); !ok {
-				return RowVerdict{Accepted: true, CheckReason: reason, Message: r.VerdictErr}
+				v := RowVerdict{Accepted: true, CheckReason: reason}
+				if r.VerdictCode != 0 || r.VerdictReason != "" {
+					// VerdictErr quotes the claim or the record's value.
+					v.Message = strings.TrimSpace(fmt.Sprintf("code %d %s", r.VerdictCode, r.VerdictReason))
+				}
+				return v
 			}
 		}
 		if line == nil {

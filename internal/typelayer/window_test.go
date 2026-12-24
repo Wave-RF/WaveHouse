@@ -777,23 +777,34 @@ func pauseBetweenWindows(ctx context.Context, t *testing.T, eng *Engine, limit t
 }
 
 // TestIngestRole_WaitsBetweenWindows: a body that has started waits for its
-// next slot as long as it takes. The wait is neither refused as busy nor
-// counted against the time limit, and only the caller's context ends it.
+// next slot past slotWait, until it has waited as long as its time limit or
+// the caller goes away. Either way it gives its place back.
 func TestIngestRole_WaitsBetweenWindows(t *testing.T) {
 	t.Parallel()
 	const limit = 500 * time.Millisecond
 	t.Run("until a slot frees", func(t *testing.T) {
 		t.Parallel()
-		resume, done := pauseBetweenWindows(context.Background(), t, testEngine(t, pairTable()), limit)
+		resume, done := pauseBetweenWindows(context.Background(), t, testEngine(t, pairTable()), time.Minute)
 		select {
 		case got := <-done:
 			t.Fatalf("answered without a slot: %+v", got)
-		case <-time.After(limit + slotWait):
+		case <-time.After(3 * slotWait):
 		}
 		resume()
 		got := <-done
 		require.NoError(t, got.err)
 		assert.Equal(t, 50, got.rows)
+	})
+	t.Run("until the time limit", func(t *testing.T) {
+		t.Parallel()
+		eng := testEngine(t, pairTable())
+		start := time.Now()
+		_, done := pauseBetweenWindows(context.Background(), t, eng, limit)
+		got := <-done
+		require.ErrorIs(t, got.err, ErrLongBusy)
+		assert.Zero(t, got.rows)
+		assert.GreaterOrEqual(t, time.Since(start), limit)
+		assert.Empty(t, eng.long)
 	})
 	t.Run("until the caller goes away", func(t *testing.T) {
 		t.Parallel()

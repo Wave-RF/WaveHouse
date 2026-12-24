@@ -167,7 +167,7 @@ func TestIngestChecks_FailsClosed(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{e, e}, checkReasons(t, batch),
 			"a thrown predicate is 'we could not tell' (422), not 'the data says no' (403)")
-		assert.Contains(t, batch.Rows[0].Message, "abc", "the predicate's own error rides along for the log")
+		assert.Equal(t, "code 72", batch.Rows[0].Message, "the log gets the error's code, not the claim its message quotes")
 	})
 
 	t.Run("a filter closed between lookup and use", func(t *testing.T) {
