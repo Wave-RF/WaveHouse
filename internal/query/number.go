@@ -69,7 +69,7 @@ func (c conversion) numberRange() (r numberRange, ok bool) {
 // 26.10.2.103). Text that is no number is left for ClickHouse to refuse.
 func (c conversion) compare(op string, v any) (string, any) {
 	r, ranged := c.numberRange()
-	if b, isBool := v.(bool); isBool && (ranged && c.typ != "Bool" || strings.HasPrefix(c.typ, "Float")) {
+	if b, isBool := v.(bool); isBool && (ranged && c.typ != "Bool" || c.isFloat()) {
 		v = json.Number("0")
 		if b {
 			v = json.Number("1")
@@ -114,7 +114,7 @@ func (c conversion) compare(op string, v any) (string, any) {
 // its values. accurateCastOrNull refuses 1.0 for an integer, and truncates
 // 1.505 to a Decimal(9, 2)'s 1.50.
 func (c conversion) elements(vals []any) []any {
-	if _, ranged := c.numberRange(); !ranged && !strings.HasPrefix(c.typ, "Float") {
+	if _, ranged := c.numberRange(); !ranged && !c.isFloat() {
 		return vals
 	}
 	out := make([]any, 0, len(vals))
@@ -130,6 +130,9 @@ func (c conversion) elements(vals []any) []any {
 	}
 	return out
 }
+
+// isFloat covers Float32, Float64 and BFloat16.
+func (c conversion) isFloat() bool { return c.kind == castTo && strings.Contains(c.typ, "Float") }
 
 func pow10(n int) *big.Int {
 	return new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(n)), nil)

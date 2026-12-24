@@ -203,7 +203,7 @@ func TestIngest_CheckThatCannotRunSaysWhy(t *testing.T) {
 		message string
 	}{
 		{"will not compile", Predicate{Column: "at", Op: "=", Values: []string{""}}, ReasonDecline, "the check will not compile: *chtypes.UnsupportedError string-reading"},
-		{"cannot be written", Predicate{Column: "gone", Op: "=", Values: []string{"someone"}}, ReasonFilter, "the check names an unknown column or operator, or no value"},
+		{"cannot be written", Predicate{Column: "gone", Op: "=", Values: []string{"someone"}}, ReasonFilter, "the check names an unknown column or operator, or no value its column can hold"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

@@ -864,6 +864,7 @@ func readBy(lib *chtypes.Library, srv *chtypes.Server, cols []colDecl, name stri
 // filterColumn is how render writes a predicate over one column.
 type filterColumn struct {
 	ident   string        // lib.QuoteIdentifier's spelling
+	typ     string        // as the library spells it
 	intType chsql.IntType // "" unless the claim binds through chsql.StrictInt
 	list    bool          // an `in` list binds as one array (chsql.ListType)
 }
@@ -885,7 +886,7 @@ func declaredColumns(lib *chtypes.Library, desc []chtypes.Column) (map[string]fi
 		if err != nil {
 			return nil, fmt.Sprintf("cannot quote column %q: %s", c.Name, err)
 		}
-		col := filterColumn{ident: q, list: chsql.ListType(c.Type)}
+		col := filterColumn{ident: q, typ: c.Type, list: chsql.ListType(c.Type)}
 		if it, ok := chsql.IntegerType(c.Type); ok {
 			col.intType = it
 		}

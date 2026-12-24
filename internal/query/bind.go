@@ -272,8 +272,9 @@ func sqlString(s string) string {
 //     element was wider: it read "2026-06-21 04:00:00" as a Date, and
 //     "20260621" as a DateTime. arrayConcat is there to fold: without it the
 //     subquery is a set of one array. Past 1 MiB of values ClickHouse does not
-//     fold it and refuses the query, or for a String column reads every
-//     granule (all measured on 26.3.60.2, 26.8.34.13 and 26.10.2.103).
+//     fold it: a String column reads every granule, and any other type
+//     refuses the query or matches too few rows, so bind refuses that list
+//     (all measured on 26.3.60.2, 26.8.34.13 and 26.10.2.103).
 //
 // The rewrite is a left-to-right scan for `?`, which is exact for this SQL and
 // only for this SQL: Build never renders a value or a string literal, and
@@ -313,6 +314,10 @@ func (r *BuildResult) Bind() (*Bound, error) {
 	return out, nil
 }
 
+// maxFoldedList is the most memory, 8 bytes a value and its text, that an
+// array ClickHouse folds to a constant takes: 1 MiB, less a margin.
+const maxFoldedList = 1<<20 - 1<<12
+
 // bind adds v, bound under name, to out, and returns the SQL its placeholder
 // becomes.
 func (out *Bound) bind(name string, v any) (string, error) {
@@ -334,6 +339,9 @@ func (out *Bound) bind(name string, v any) (string, error) {
 		out.Tables = append(out.Tables, Table{Name: table, Data: data, Rows: len(val.Values)})
 		if it, ok := chsql.IntegerType(val.Type); ok {
 			return "(SELECT " + chsql.StrictInt("v", it) + " FROM " + table + ")", nil
+		}
+		if len(data)+8*len(val.Values) > maxFoldedList && chsql.BaseType(val.Type) != "String" {
+			return "", fmt.Errorf("the role's _in list is too long to query with: %d values", len(val.Values))
 		}
 		return "arrayConcat((SELECT groupArray(v) FROM " + table + "))", nil
 	case chsql.IntParam:

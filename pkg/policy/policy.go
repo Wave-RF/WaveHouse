@@ -404,7 +404,8 @@ func resolvePredicates(filters map[string]Filter, claims map[string]any) []Predi
 // splice into the builder's WHERE. colType returns a column's ClickHouse type
 // ("" when unknown, or colType nil): a claim compared against an integer
 // column binds as a chsql.IntParam — the strict cast, so a claim that does not
-// fit the column matches nothing instead of wrapping — a whole _in list as one
+// fit the column matches nothing instead of wrapping (chsql.UsableClaims does
+// the same for a Decimal's and a time's extra digits) — a whole _in list as one
 // chsql.ListParam where chsql.ListType allows it, and every other value as a
 // plain string.
 //
@@ -432,28 +433,29 @@ func predicatesToSQL(preds []Predicate, colType func(string) string) ([]string, 
 				bind = func(v string) any { return chsql.IntParam{Value: v, Type: it} }
 			}
 		}
+		values := chsql.UsableClaims(typ, p.Op, p.Values)
 		switch p.Op {
 		case "in":
 			switch {
-			case len(p.Values) == 0:
+			case len(values) == 0:
 				// An empty/unresolvable set fails closed: a row filter scoped to no
 				// values matches no rows, never widening to all of them (the #224
 				// fail-open). `IN ()` is not valid SQL, so emit a constant false.
 				clauses = append(clauses, "1 = 0")
 			case chsql.ListType(typ):
 				clauses = append(clauses, qcol+" IN ?")
-				params = append(params, chsql.ListParam{Values: p.Values, Type: typ})
+				params = append(params, chsql.ListParam{Values: values, Type: typ})
 			default:
 				// A type ListType leaves out, or an unknown one: ClickHouse converts
 				// each element on its own.
-				placeholders := strings.TrimSuffix(strings.Repeat("?,", len(p.Values)), ",")
+				placeholders := strings.TrimSuffix(strings.Repeat("?,", len(values)), ",")
 				clauses = append(clauses, fmt.Sprintf("%s IN (%s)", qcol, placeholders))
-				for _, v := range p.Values {
+				for _, v := range values {
 					params = append(params, v)
 				}
 			}
 		default:
-			if len(p.Values) == 0 {
+			if len(values) == 0 {
 				// An unresolvable claim fails closed: binding the '' it renders to
 				// would emit a real predicate against the empty string — `col != ''`
 				// or `col > ''` matches essentially every row, erasing the
@@ -463,7 +465,7 @@ func predicatesToSQL(preds []Predicate, colType func(string) string) ([]string, 
 				continue
 			}
 			clauses = append(clauses, fmt.Sprintf("%s %s ?", qcol, p.Op))
-			params = append(params, bind(p.Values[0]))
+			params = append(params, bind(values[0]))
 		}
 	}
 	return clauses, params

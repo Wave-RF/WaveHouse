@@ -24,6 +24,11 @@ import (
 // filters, reached only with 4096 distinct pairs live on it.
 const filterCacheSize = 4096
 
+// filterCacheBytes bounds the text of those filters, values included: a long
+// _in list makes its filter large, 200,000 values taking 25 to 35 MiB and
+// about a tenth of that as text.
+const filterCacheBytes = 32 << 20
+
 // Predicate is one resolved row-filter clause. Values are the canonical strings
 // policy already resolved for the SQL path, so the stream and the query answer
 // off one resolution; len(Values)==0 means "matches nothing" and never widens.
@@ -211,8 +216,8 @@ func verdictBool(v chtypes.Verdict) (bool, string) {
 // ClickHouse's own comparison-time coercion (a typed parameter disagreed with
 // the server on UInt8, Int64 and Float32 columns; the String binding matched
 // it on every column family measured): a spelling the column cannot read
-// (`abc` on a Float32 column, the server's own code 72; on a Decimal, 53)
-// errors at evaluation, which withholds the row. A bare String binding still wraps an
+// (`abc` on a Float32 column, the server's own code 72) errors at evaluation,
+// which withholds the row. A bare String binding still wraps an
 // integer value at or past 2^64 before comparing (and a 128/256-bit column at
 // its own width), so on an integer column the parameter is compared through
 // chsql.StrictInt instead: a claim that is not the canonical spelling of a
@@ -256,7 +261,8 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 	}
 	for i, p := range preds {
 		col, known := t.cols[p.Column]
-		if !known || len(p.Values) == 0 {
+		values := chsql.UsableClaims(col.typ, p.Op, p.Values)
+		if !known || len(values) == 0 {
 			return "", nil, false
 		}
 		if i > 0 {
@@ -265,16 +271,16 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 		b.WriteString(col.ident)
 		switch p.Op {
 		case "=", "!=", ">", "<":
-			if len(p.Values) != 1 {
+			if len(values) != 1 {
 				return "", nil, false
 			}
 			fmt.Fprintf(&b, " %s ", p.Op)
-			bind(col, p.Values[0])
+			bind(col, values[0])
 		case "in":
 			if col.list {
 				name := fmt.Sprintf("p%d", n)
 				n++
-				params[name] = chsql.ArrayParam(p.Values)
+				params[name] = chsql.ArrayParam(values)
 				arg := "{" + name + ":Array(String)}"
 				if col.intType != "" {
 					arg = "arrayMap(x -> " + chsql.StrictInt("x", col.intType) + ", " + arg + ")"
@@ -283,7 +289,7 @@ func (t *Table) render(preds []Predicate) (string, map[string]string, bool) {
 				continue
 			}
 			b.WriteString(" IN (")
-			for j, v := range p.Values {
+			for j, v := range values {
 				if j > 0 {
 					b.WriteString(", ")
 				}
@@ -343,18 +349,13 @@ func (t *Table) filterFor(expr string, params map[string]string) (*chtypes.Filte
 	landed = true
 
 	c.mu.Lock()
-	el := c.order.PushFront(&filterEntry{key: key, filter: f, cause: cause})
-	c.index[key] = el
+	evicted := c.addLocked(&filterEntry{key: key, filter: f, cause: cause})
 	delete(c.inflight, key)
 	close(done)
-	var evicted *chtypes.Filter
-	if c.order.Len() > c.cap {
-		evicted = c.evictOldestLocked()
-	}
 	c.mu.Unlock()
 	// Outside the lock: Close waits for the evaluations inside that filter.
-	if evicted != nil {
-		_ = evicted.Close()
+	for _, f := range evicted {
+		_ = f.Close()
 	}
 	return f, cause
 }
@@ -410,6 +411,7 @@ type filterEntry struct {
 type filterCache struct {
 	mu    sync.Mutex
 	cap   int
+	bytes int        // of the keys held, at most filterCacheBytes
 	order *list.List // front = most recently used
 	index map[string]*list.Element
 	// inflight holds the keys being compiled, outside mu, by a lookup that
@@ -428,8 +430,22 @@ func newFilterCache(capacity int) *filterCache {
 	}
 }
 
-// evictOldestLocked drops the least recently used entry and returns the filter
-// the caller must close once it has released the lock.
+// addLocked adds e as the most recently used entry, drops the oldest ones
+// while the cache holds too many or too much, and returns their filters, which
+// the caller must close once it has released the lock. e itself always stays.
+func (c *filterCache) addLocked(e *filterEntry) (evicted []*chtypes.Filter) {
+	c.index[e.key] = c.order.PushFront(e)
+	c.bytes += len(e.key)
+	for c.order.Len() > 1 && (c.order.Len() > c.cap || c.bytes > filterCacheBytes) {
+		if f := c.evictOldestLocked(); f != nil {
+			evicted = append(evicted, f)
+		}
+	}
+	return evicted
+}
+
+// evictOldestLocked drops the least recently used entry and returns its
+// filter.
 func (c *filterCache) evictOldestLocked() *chtypes.Filter {
 	el := c.order.Back()
 	if el == nil {
@@ -438,6 +454,7 @@ func (c *filterCache) evictOldestLocked() *chtypes.Filter {
 	c.order.Remove(el)
 	e := el.Value.(*filterEntry)
 	delete(c.index, e.key)
+	c.bytes -= len(e.key)
 	return e.filter
 }
 
@@ -453,5 +470,6 @@ func (c *filterCache) closeAll() {
 		}
 	}
 	c.order.Init()
+	c.bytes = 0
 	c.index = make(map[string]*list.Element)
 }

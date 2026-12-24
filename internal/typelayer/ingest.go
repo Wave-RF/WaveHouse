@@ -419,7 +419,7 @@ func (t *Table) checkFilter(checks []Predicate) *checkState {
 	}
 	expr, params, ok := t.render(checks)
 	if !ok {
-		return &checkState{uniform: ReasonFilter, cause: "the check names an unknown column or operator, or no value"}
+		return &checkState{uniform: ReasonFilter, cause: "the check names an unknown column or operator, or no value its column can hold"}
 	}
 	f, cause := t.filterFor(expr, params)
 	if f == nil {

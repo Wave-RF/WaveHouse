@@ -30,12 +30,13 @@ type claimListTable struct {
 
 const claimListRole = "claim_list"
 
-// claimListTables creates a table per type, one row per value, and grants
-// claimListRole each of them through the list.
-func claimListTables(t *testing.T, types map[string][]string) ([]*claimListTable, *policy.Policy) {
+var claimIDs = "{{ jwt.ids }}"
+
+// claimTables creates a table per type, one row per value, and grants
+// claimListRole each of them through f on v, reads and inserts alike.
+func claimTables(t *testing.T, types map[string][]string, f policy.Filter) ([]*claimListTable, *policy.Policy) {
 	t.Helper()
-	ids := "{{ jwt.ids }}"
-	in := map[string]policy.Filter{"v": {In: &ids}}
+	filter := map[string]policy.Filter{"v": f}
 	p := &policy.Policy{Tables: map[string]policy.TablePolicy{}}
 	var tables []*claimListTable
 	for ddl, rows := range types {
@@ -45,8 +46,8 @@ func claimListTables(t *testing.T, types map[string][]string) ([]*claimListTable
 			tbl.lines = append(tbl.lines, rowFilterStoredLine(t, tbl.name, uint32(id)))
 		}
 		p.Tables[tbl.name] = policy.TablePolicy{claimListRole: {
-			Select: &policy.SelectPermissions{Filter: in},
-			Insert: &policy.InsertPermissions{Check: in},
+			Select: &policy.SelectPermissions{Filter: filter},
+			Insert: &policy.InsertPermissions{Check: filter},
 		}}
 		tables = append(tables, tbl)
 	}
@@ -115,11 +116,16 @@ func (c *claimListTable) inserted(t *testing.T, auth string) []int {
 }
 
 // perValue is the ids ClickHouse itself returns for the list written out as
-// one parameter per value, each integer through the strict cast: what a list
-// admitted before it was bound whole. A refusal admits nothing.
+// one parameter per value, each integer through the strict cast and without
+// the claims no value equals (TestClaim_ExtraDigitsMatchNothing). A refusal
+// admits nothing.
 func (c *claimListTable) perValue(t *testing.T, list []string) []int {
 	t.Helper()
 	it, isInt := chsql.IntegerType(c.ddl)
+	list = chsql.UsableClaims(c.ddl, "in", list)
+	if len(list) == 0 {
+		return []int{}
+	}
 	q := url.Values{"database": {testCHDatabase}}
 	args := make([]string, len(list))
 	for i, v := range list {
@@ -180,7 +186,7 @@ func TestClaimList_EverySurfaceAdmitsWhatClickHouseDoes(t *testing.T) {
 	types["Nullable(UInt64)"] = slices.Concat(types["UInt64"], []string{"null"})
 	types["LowCardinality(UInt64)"] = types["UInt64"]
 
-	tables, p := claimListTables(t, types)
+	tables, p := claimTables(t, types, policy.Filter{In: &claimIDs})
 	eval := stream.NewRowEvaluator(env(t).types)
 	admitted, lists := 0, 0
 	for _, tbl := range tables {
@@ -219,6 +225,42 @@ func TestClaimList_EverySurfaceAdmitsWhatClickHouseDoes(t *testing.T) {
 	t.Logf("%d lists over %d types, %d rows admitted", lists, len(types), admitted)
 }
 
+// TestClaim_ExtraDigitsMatchNothing: ClickHouse cuts a claim's digits past the
+// column's scale, and reads "-" as a Decimal's 0, so each of these claims
+// would match a row that holds another value. None does, on any surface.
+func TestClaim_ExtraDigitsMatchNothing(t *testing.T) {
+	t.Parallel()
+	types := map[string][]string{
+		"Decimal(9, 2)": {`1.5`, `0`, `-1.5`}, "Nullable(Decimal(38, 2))": {`1.5`, `0`, `-1.5`, `null`},
+		"DateTime": {`"2026-06-21 04:00:00"`}, "DateTime64(3)": {`"2026-06-21 04:00:00.123"`, `"2026-06-21 04:00:00"`},
+	}
+	decimal := map[string][]int{
+		"1.5": {0}, "1.50": {0}, "15e-1": {0}, "0": {1}, "-1.500": {2},
+		"1.505": {}, "1.509": {}, "-1.505": {}, "0.001": {}, "1.5e-3": {}, "-": {}, ".": {}, "abc": {},
+	}
+	claims := map[string]map[string][]int{
+		"Decimal(9, 2)": decimal, "Nullable(Decimal(38, 2))": decimal,
+		"DateTime": {"2026-06-21 04:00:00": {0}, "2026-06-21 04:00:00.5": {}, "2026-06-21 04:00:00.999": {}, "1782014400": {0}, "1782014400.7": {}, "1782014400123456": {}},
+		"DateTime64(3)": {
+			"2026-06-21 04:00:00.123": {0}, "2026-06-21 04:00:00.1230": {0}, "2026-06-21 04:00:00.1239": {}, "2026-06-21 04:00:00.0001": {},
+			"1782014400.123": {0}, "1782014400.1239": {}, "1782014400123456": {},
+		},
+	}
+	eval := stream.NewRowEvaluator(env(t).types)
+	for op, f := range map[string]policy.Filter{"_eq": {Eq: &claimIDs}, "_in": {In: &claimIDs}} {
+		tables, p := claimTables(t, types, f)
+		for _, tbl := range tables {
+			for v, want := range claims[tbl.ddl] {
+				claims := map[string]any{"ids": v}
+				auth := bearer(t, claimListRole, claims)
+				assert.Equal(t, want, tbl.queried(t, auth), "/v1/query: %s %s %q", tbl.ddl, op, v)
+				assert.Equal(t, want, tbl.streamed(t, eval, p, claims), "stream: %s %s %q", tbl.ddl, op, v)
+				assert.Equal(t, want, tbl.inserted(t, auth), "insert check: %s %s %q", tbl.ddl, op, v)
+			}
+		}
+	}
+}
+
 // TestClaimList_Sizes: a claim's list keeps working at sizes past the form
 // fields ClickHouse takes in a request (about 990 values) and past the text it
 // parses in a filter (about 2,000 integers), with an element that fits nothing
@@ -237,7 +279,7 @@ func TestClaimList_Sizes(t *testing.T) {
 	for ddl, f := range spell {
 		types[ddl] = []string{string(mustJSON(f(0))), string(mustJSON(f(20_000)))} // in every list, in none
 	}
-	tables, p := claimListTables(t, types)
+	tables, p := claimTables(t, types, policy.Filter{In: &claimIDs})
 	eval := stream.NewRowEvaluator(env(t).types)
 	for _, tbl := range tables {
 		for _, n := range []int{1, 900, 1_100, 3_000, 10_000} {

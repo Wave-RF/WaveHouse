@@ -1805,3 +1805,30 @@ func TestWhereSQL_IntegerColumnsBindThroughTheStrictCast(t *testing.T) {
 		assert.IsType(t, "", v, "no column types: every claim is a plain string")
 	}
 }
+
+// TestWhereSQL_ClaimsNoValueEquals: a claim chsql.UsableClaims leaves out is no
+// parameter, and a predicate left without one matches nothing.
+func TestWhereSQL_ClaimsNoValueEquals(t *testing.T) {
+	t.Parallel()
+	where := func(f Filter) (string, []any) {
+		p := &Policy{Tables: map[string]TablePolicy{"t": {"r": {Select: &SelectPermissions{Filter: map[string]Filter{"d": f}}}}}}
+		perms := Evaluate(p, "r", "t", "select", map[string]any{"cut": "1.505", "junk": "-", "list": []any{"1.505", "1.5", "-"}, "cuts": []any{"1.505", "-"}})
+		return perms.Select.WhereSQL(func(string) string { return "Decimal(9, 2)" })
+	}
+	for _, tt := range []struct {
+		name   string
+		filter Filter
+		clause string
+		params []any
+	}{
+		{"equal", Filter{Eq: new("{{ jwt.cut }}")}, "1 = 0", nil},
+		{"ordered", Filter{Gt: new("{{ jwt.cut }}")}, "`d` > ?", []any{"1.505"}},
+		{"no number, ordered", Filter{Gt: new("{{ jwt.junk }}")}, "1 = 0", nil},
+		{"some of a list", Filter{In: new("{{ jwt.list }}")}, "`d` IN ?", []any{chsql.ListParam{Values: []string{"1.5"}, Type: "Decimal(9, 2)"}}},
+		{"none of a list", Filter{In: new("{{ jwt.cuts }}")}, "1 = 0", nil},
+	} {
+		clause, params := where(tt.filter)
+		assert.Equal(t, tt.clause, clause, tt.name)
+		assert.Equal(t, tt.params, params, tt.name)
+	}
+}

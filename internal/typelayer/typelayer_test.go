@@ -296,14 +296,28 @@ func TestFilterCache_EvictsAndClosesOldest(t *testing.T) {
 	t.Parallel()
 	c := newFilterCache(2)
 	for i := range 3 {
-		key := fmt.Sprintf("k%d", i)
-		c.index[key] = c.order.PushFront(&filterEntry{key: key})
-		if c.order.Len() > c.cap {
-			c.evictOldestLocked()
-		}
+		c.addLocked(&filterEntry{key: fmt.Sprintf("k%d", i)})
 	}
 	assert.Equal(t, 2, c.order.Len())
 	assert.NotContains(t, c.index, "k0")
+	assert.Equal(t, 4, c.bytes)
+
+	// Two that together pass the limit do not both stay, and one past it on
+	// its own does until the next.
+	c = newFilterCache(8)
+	long := strings.Repeat("v", filterCacheBytes/2)
+	for _, key := range []string{"a" + long, "small", "b" + long} {
+		c.addLocked(&filterEntry{key: key})
+	}
+	assert.Equal(t, 2, c.order.Len())
+	assert.Contains(t, c.index, "small")
+	assert.Contains(t, c.index, "b"+long)
+	c.addLocked(&filterEntry{key: long + long + "c"})
+	assert.Equal(t, 1, c.order.Len())
+	assert.Equal(t, filterCacheBytes+1, c.bytes)
+	c.addLocked(&filterEntry{key: "next"})
+	assert.Equal(t, 1, c.order.Len())
+	assert.Equal(t, len("next"), c.bytes)
 }
 
 // TestBind_WireColumnsComeFromTheCompiledHandle: the wire list is read off

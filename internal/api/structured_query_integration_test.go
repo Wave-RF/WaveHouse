@@ -429,8 +429,8 @@ func TestIntegration_NumberFiltersAgainstClickHouse(t *testing.T) {
 
 	for _, stmt := range []string{
 		// An id is its u, and the row a day-numbered one from 2020-01-01.
-		"CREATE TABLE nk (id UInt32, u UInt64, d Decimal(18, 2), f Nullable(Float64), b Bool, day Date, ts DateTime) ENGINE = MergeTree ORDER BY u SETTINGS index_granularity = 1",
-		"INSERT INTO nk SELECT number, toUInt64(number), number / 2, toFloat64(number), number % 2, toDate('2020-01-01') + number, number * 20000000 FROM numbers(40)",
+		"CREATE TABLE nk (id UInt32, u UInt64, d Decimal(18, 2), f Nullable(Float64), b Bool, day Date, ts DateTime, bf BFloat16) ENGINE = MergeTree ORDER BY u SETTINGS index_granularity = 1",
+		"INSERT INTO nk SELECT number, toUInt64(number), number / 2, toFloat64(number), number % 2, toDate('2020-01-01') + number, number * 20000000, toBFloat16(number) FROM numbers(40)",
 		"CREATE TABLE ns (id UInt32, d Decimal(9, 2)) ENGINE = SummingMergeTree ORDER BY id",
 		"INSERT INTO ns VALUES (1, 9999999.99), (2, 1.5)",
 		"INSERT INTO ns VALUES (1, 9999999.99), (2, 1.5)",
@@ -459,6 +459,8 @@ func TestIntegration_NumberFiltersAgainstClickHouse(t *testing.T) {
 		{"in reads a number as eq does", "nk", filterOn("u", "in", []any{n("3.0"), n("2e0"), "4.0", true}), []int{1, 2, 3, 4}},
 		{"in, a boolean on a Decimal", "nk", filterOn("d", "in", []any{true}), []int{2}},
 		{"in, a boolean on a Float", "nk", filterOn("f", "in", []any{true}), []int{1}},
+		{"a boolean on a BFloat16", "nk", filterOn("bf", "eq", true), []int{1}},
+		{"in, a boolean on a BFloat16", "nk", filterOn("bf", "in", []any{true, n("2.0")}), []int{1, 2}},
 		{"in, a boolean on a Bool", "nk", filterOn("b", "in", []any{true}), odd},
 		{"in with nothing left matches nothing", "nk", filterOn("d", "in", []any{"1.505"}), []int{}},
 		{"a day before Date's first", "nk", filterOn("day", "gte", "1950-01-01"), idSpan(0, 39)},

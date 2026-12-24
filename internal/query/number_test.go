@@ -240,3 +240,24 @@ func TestBuild_ClaimListBindsAsOneTable(t *testing.T) {
 		assert.Equal(t, []Table{{Name: "_p0", Data: []byte("\x011\x00\x081 OR 1=1"), Rows: 3}}, b.Tables)
 	}
 }
+
+// TestBind_ClaimListPastTheFold: past 1 MiB ClickHouse keeps the list no
+// constant, and a type other than a String then matches too few rows.
+func TestBind_ClaimListPastTheFold(t *testing.T) {
+	t.Parallel()
+	bind := func(typ string, n int) error {
+		vals := make([]string, n)
+		for i := range vals {
+			vals[i] = "2026-06-21"
+		}
+		_, err := (&BuildResult{SQL: "SELECT 1 WHERE `c` IN ?", Params: []any{chsql.ListParam{Values: vals, Type: typ}}}).Bind()
+		return err
+	}
+	for _, typ := range []string{"Date", "Nullable(FixedString(10))", "Enum8('2026-06-21' = 1)"} {
+		require.NoError(t, bind(typ, 54_000), typ)
+		require.EqualError(t, bind(typ, 58_000), "the role's _in list is too long to query with: 58000 values", typ)
+	}
+	for _, typ := range []string{"String", "LowCardinality(Nullable(String))", "UInt64"} {
+		require.NoError(t, bind(typ, 200_000), typ)
+	}
+}
