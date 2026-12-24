@@ -347,11 +347,11 @@ func TestIngest_UnsentColumnAsksTheTable(t *testing.T) {
 	tbl, err := eng.Table(tenant.Default, "ids")
 	require.NoError(t, err)
 	compile := tbl.c.alone.compile
-	tbl.c.alone.compile = func(only string) (*compiled, string) {
-		if only == "" {
+	tbl.c.alone.compile = func(cols []colDecl) (*compiled, string) {
+		if len(cols) > 1 {
 			return nil, "no"
 		}
-		return compile(only)
+		return compile(cols)
 	}
 	tbl.Release()
 	b, err := eng.IngestRole(t.Context(), tenant.Default, "ids", RoleShape{}, FormatJSONEachRow, IngestOptions{Unsent: askUnsent("id", "UInt64")}, []byte(`{"id":0}`+"\n"+`{"s":"a"}`))
@@ -464,4 +464,59 @@ func TestCanAskUnsent(t *testing.T) {
 	for _, typ := range []string{"AggregateFunction(sum, UInt8)", "Array(AggregateFunction(sum, UInt8))", `Enum8('a\q' = 0)`, `Enum8('a`} {
 		assert.False(t, CanAskUnsent(typ), typ)
 	}
+}
+
+// TestIngest_UnsentColumnBesideADefault: where a CHECK refuses the second
+// read's value, the read keeps the DEFAULT another column needs, here for as
+// many elements as its Nested group sends, and drops one that reads the id.
+func TestIngest_UnsentColumnBesideADefault(t *testing.T) {
+	t.Parallel()
+	const id = "6f1c1f0e-0000-4000-8000-000000000001"
+	ids := []discovery.Column{
+		{Name: "id", Type: "String", Position: 1, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "toString(generateUUIDv4())"},
+		{Name: "n.a", Type: "Array(String)", Position: 2},
+		{Name: "n.b", Type: "Array(String)", Position: 3, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "arrayMap(x -> upper(x), `n.a`)"},
+	}
+	const ddl = "CREATE TABLE db.%s (`id` String DEFAULT toString(generateUUIDv4()), `n.a` Array(String), `n.b` Array(String) DEFAULT arrayMap(x -> upper(x), `n.a`), %sCONSTRAINT c CHECK length(id) = 36) ENGINE = MergeTree ORDER BY id"
+	tables := []*discovery.TableSchema{
+		{Name: "kept", DDL: fmt.Sprintf(ddl, "kept", ""), Columns: ids},
+		{Name: "dropped", DDL: fmt.Sprintf(ddl, "dropped", "`u` UUID DEFAULT toUUID(id), "), Columns: append(slices.Clone(ids), discovery.Column{
+			Name: "u", Type: "UUID", Position: 4, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "toUUID(id)",
+		})},
+	}
+	eng := testEngine(t, tables...)
+	for _, table := range tables {
+		for role, shape := range map[string]RoleShape{"any": {}, "restricted": {Columns: []string{"id", "n.a"}}} {
+			for format, body := range map[Format]string{
+				FormatJSONEachRow:  `{"id":"` + id + `","n.a":["x"]}` + "\n" + `{"n.a":["y","z"]}`,
+				FormatCSVWithNames: "n.a,id\n['x']," + id + "\n\"['y','z']\",\n",
+				FormatTSVWithNames: "n.a\tid\n['x']\t" + id + "\n['y','z']\t\\N\n",
+			} {
+				got, err := eng.IngestRole(t.Context(), tenant.Default, table.Name, shape, format, IngestOptions{Unsent: askUnsent("id", "String")}, []byte(body))
+				require.NoError(t, err)
+				require.Nil(t, got.Refused, "%s, %s, format %d", table.Name, role, format)
+				require.Empty(t, got.Declined, "%s, %s, format %d", table.Name, role, format)
+				assert.Equal(t, []bool{false, true}, unsentRows(got), "%s, %s, format %d", table.Name, role, format)
+			}
+		}
+	}
+}
+
+// TestWithoutReaders: an expression goes with what it reads, step by step, and
+// a name inside a longer one isn't that name.
+func TestWithoutReaders(t *testing.T) {
+	t.Parallel()
+	cols := []colDecl{
+		{Name: "id", Type: "String", DefaultKind: "DEFAULT", DefaultExpression: "toString(generateUUIDv4())"},
+		{Name: "u", Type: "UUID", DefaultKind: "DEFAULT", DefaultExpression: "toUUID(id)"},
+		{Name: "v", Type: "String", DefaultKind: "EPHEMERAL", DefaultExpression: "toString(`u`)"},
+		{Name: "width", Type: "UInt8", DefaultKind: "DEFAULT", DefaultExpression: "id2 + 1"},
+		{Name: "id2", Type: "UInt8"},
+		{Name: "day", Type: "Date", DefaultKind: "ALIAS", DefaultExpression: "today()"},
+		{Name: "m", Type: "UInt8", DefaultKind: "MATERIALIZED", DefaultExpression: "width"},
+		{Name: "month", Type: "UInt8", DefaultKind: "DEFAULT", DefaultExpression: "toMonth(day)"},
+	}
+	plain := func(i int) colDecl { return colDecl{Name: cols[i].Name, Type: cols[i].Type} }
+	assert.Equal(t, []colDecl{cols[0], cols[1], cols[2], cols[3], cols[4], plain(7)}, withoutReaders(cols, ""))
+	assert.Equal(t, []colDecl{cols[0], plain(1), plain(2), cols[3], cols[4], plain(7)}, withoutReaders(cols, "id"))
 }

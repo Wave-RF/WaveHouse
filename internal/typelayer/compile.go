@@ -218,7 +218,7 @@ func (c *compiled) close() {
 	if c == nil {
 		return
 	}
-	c.alone.c.close()
+	c.alone.close()
 	c.filters.closeAll()
 	_ = c.schema.Close()
 }
