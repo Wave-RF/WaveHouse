@@ -106,6 +106,8 @@ type Engine struct {
 	autoFetch bool
 	// open is reg.ForContext; a test swaps it to fake what chtypes answers.
 	open func(context.Context, string) (*chtypes.Library, error)
+	// closeServer is Server.Close; a test swaps it to fail one.
+	closeServer func(*chtypes.Server) error
 	// ctx bounds every fetch; Close cancels it, so shutdown never waits on
 	// a download.
 	ctx    context.Context
@@ -297,7 +299,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	slots := cmp.Or(max(cfg.ParseSlots, 0), parseSlots())
 	return &Engine{
-		reg: reg, autoFetch: cfg.AutoFetch, open: reg.ForContext, ctx: ctx, cancel: cancel,
+		reg: reg, autoFetch: cfg.AutoFetch, open: reg.ForContext, closeServer: (*chtypes.Server).Close, ctx: ctx, cancel: cancel,
 		tenants: make(map[tenant.ID]*tenantSet),
 		slots:   make(chan struct{}, slots),
 		long:    make(chan struct{}, slots),
@@ -480,8 +482,17 @@ func (s *tenantSet) retire(cause string) {
 	for _, t := range tables {
 		t.close(cause)
 	}
-	_ = s.srv.Close() // nil-safe
-	s.srv = nil
+	s.replaceServer(nil, "")
+}
+
+// replaceServer makes srv, in zone, the set's server, then closes the one
+// before it. In that order, since a panic in a manual refresh is recovered: a
+// close that panicked first would leave the next bind compiling on a closed
+// server.
+func (s *tenantSet) replaceServer(srv *chtypes.Server, zone string) {
+	old := s.srv
+	s.srv, s.zone = srv, zone
+	_ = s.eng.closeServer(old) // nil-safe
 }
 
 // bind is Bind's body, run under s.bindMu.
@@ -605,8 +616,7 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 	if srv != s.srv {
 		// Every table that compiled on the old server is swapped or closed by
 		// now, each after its readers let go, so nothing can compile on it.
-		_ = s.srv.Close() // nil-safe
-		s.srv, s.zone = srv, tz
+		s.replaceServer(srv, tz)
 	}
 }
 

@@ -521,6 +521,33 @@ func TestBind_UnknownZoneIsThatTenantsUnavailable(t *testing.T) {
 	assert.Equal(t, gen, generation(t, eng, "mover", "events"), "and the handles")
 }
 
+// TestBind_SwapsTheServerBeforeClosingTheOldOne: a close that panics leaves the
+// tenant on its new server, so the next bind compiles on an open one.
+func TestBind_SwapsTheServerBeforeClosingTheOldOne(t *testing.T) {
+	eng := testEngine(t, eventsTable())
+	tables := []*discovery.TableSchema{eventsTable()}
+	eng.Bind("mover", testServerVersion, "UTC", tables)
+	old := serverOf(eng, "mover")
+
+	eng.closeServer = func(srv *chtypes.Server) error {
+		_ = srv.Close()
+		panic("close failed")
+	}
+	require.PanicsWithValue(t, "close failed", func() { eng.Bind("mover", testServerVersion, "Asia/Tokyo", tables) })
+	eng.closeServer = (*chtypes.Server).Close
+
+	requireServerClosed(t, boundLib(eng, "mover"), old)
+	assert.NotSame(t, old, serverOf(eng, "mover"))
+	for _, zone := range []string{"Asia/Tokyo", "UTC"} {
+		eng.Bind("mover", testServerVersion, zone, tables)
+		answers(t, eng, "mover")
+		tbl, err := eng.Table("mover", "events")
+		require.NoError(t, err)
+		assert.Equal(t, zone, describedZone(t, tbl))
+		tbl.Release()
+	}
+}
+
 // waitWriterPending polls until a writer is queued on tbl's lock: TryRLock
 // fails only then, because the caller holds a read lock.
 func waitWriterPending(t *testing.T, tbl *Table) {
