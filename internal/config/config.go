@@ -183,11 +183,11 @@ type ClickHouse struct {
 	ChtypesArtifactsURL string `yaml:"chtypes_artifacts_url" env:"WH_CHTYPES_ARTIFACTS_URL"`
 }
 
-// Ingest bounds how long an API process spends validating one ingest
-// request's body, counted from when the body takes a parse slot. A tenant's
-// own ingest.parse_timeout (the settings directory) replaces ParseTimeout for
-// its requests, up to MaxParseTimeout; the rest of the settings directory's
-// ingest block is the worker's batching.
+// Ingest bounds how long an API process spends parsing one ingest request's
+// body. Its waits for a parse slot are not counted; between windows they have
+// the same limit, apart. A tenant's own ingest.parse_timeout (the settings
+// directory) replaces ParseTimeout for its requests, up to MaxParseTimeout;
+// the rest of the settings directory's ingest block is the worker's batching.
 type Ingest struct {
 	// ParseTimeout is the limit for a tenant that sets none. A body still
 	// being read past it stops at the next parse window and is a 422; a

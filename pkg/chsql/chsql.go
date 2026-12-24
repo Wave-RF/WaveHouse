@@ -1,8 +1,9 @@
 // Package chsql holds ClickHouse SQL helpers shared across packages that build
 // or read SQL: safe identifier quoting, the encoding a value needs to survive
 // a `{p:String}` query parameter, and the strict cast an integer column's
-// claims are compared through (chsql.go), and the lexer-faithful reading
-// behind the write classifier and the pipes template check (scan.go). It is
+// claims are compared through (chsql.go), how a policy claim compares with
+// each column type (claim.go), and the lexer-faithful reading behind the
+// write classifier and the pipes template check (scan.go). It is
 // dependency-free so internal/query, internal/api, internal/typelayer,
 // pkg/policy and pkg/pipes can all use it without an import cycle.
 package chsql
@@ -95,13 +96,11 @@ var intTypes = map[string]IntType{
 // and the chtypes library spell it — is an integer type, possibly wrapped in
 // the wrappers BaseType strips, and returns the bare integer type.
 //
-// It only picks which expression form a policy claim is compared through
-// (StrictInt for an integer column, a plain {p:String} for everything else);
-// it models no ClickHouse semantics. The wrappers are stripped because
+// It only picks the integer form of a policy claim's comparison (StrictInt);
+// ClaimType covers the other types. The wrappers are stripped because
 // accurateCastOrNull to a LowCardinality type is refused by the server (code
 // 455) and the bare type answers identically on a Nullable column (measured
-// on 26.6.3.62 and the 26.6 chtypes artifact). A type it does not recognise
-// keeps the {p:String} form.
+// on 26.6.3.62 and the 26.6 chtypes artifact).
 func IntegerType(colType string) (IntType, bool) {
 	it, ok := intTypes[BaseType(colType)]
 	return it, ok
