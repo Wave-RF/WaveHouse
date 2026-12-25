@@ -248,7 +248,7 @@ func NewNATS(ctx context.Context, cfg NATSConfig) (*ExternalNATS, error) {
 		e.nc.Close()
 		return nil, fmt.Errorf("register mq gauges: %w", err)
 	}
-	e.stopping, e.stop = context.WithCancel(context.Background()) //nolint:gosec // G118: Close calls it
+	e.stopping, e.stop = context.WithCancel(context.Background())
 	go func() {
 		defer observability.Crash("mq_external")
 		e.watch(orDefault(cfg.recheckEvery, topologyRecheck))
@@ -938,7 +938,7 @@ func (e *ExternalNATS) unitStates(ctx context.Context, configured []natsUnit, ex
 		info := c.CachedInfo()
 		states = append(states, UnitState{
 			Unit:        u.id(),
-			Pending:     int(min(info.NumPending, uint64(math.MaxInt))), //nolint:gosec // G115: clamped
+			Pending:     int(min(info.NumPending, uint64(math.MaxInt))),
 			AckPending:  info.NumAckPending,
 			Redelivered: info.NumRedelivered,
 			Held:        pinnedClient(info) != "" || e.recentlyActive(info),
@@ -1143,7 +1143,7 @@ func (e *ExternalNATS) Stats() (observability.MQStats, error) {
 // capInt64 converts a cumulative count for an int64 instrument, capped far
 // above anything a process reaches.
 func capInt64(n uint64) int64 {
-	return int64(min(n, uint64(1<<62))) //nolint:gosec // capped
+	return int64(min(n, uint64(1<<62)))
 }
 
 // Close stops every consumer, so none reports failed, then drains the

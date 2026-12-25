@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/Wave-RF/WaveHouse/internal/auth"
+	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
 	"github.com/Wave-RF/WaveHouse/pkg/policy"
@@ -23,7 +24,8 @@ import (
 
 // TestIngestRecords_EveryResult: each record POST /v1/ingest reads is counted
 // once under its result, in single and batch bodies, and a refusal before any
-// record is read counts nothing (#896). Not parallel: it swaps the counter,
+// record is read counts nothing (#896). A body the parser refuses counts its
+// records up to the one refused as invalid_body, and none of it is published. Not parallel: it swaps the counter,
 // which binds to the first global provider.
 func TestIngestRecords_EveryResult(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
@@ -51,7 +53,7 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 	}
 
 	plain := func(t *testing.T, pub *testutil.MockPublisher) *IngestHandler {
-		return NewIngestHandler(fixedRegistry(testRegistry(t)), pub)
+		return newTestIngestHandler(t, testRegistry(t), pub)
 	}
 	// deduped has dedupe on, with pub as the dedupe stage: a case's pubErr
 	// then fails the stage, and an id-less record goes to an ingest queue
@@ -69,6 +71,31 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 		return h
 	}
 	asWriter := func(r *http.Request) *http.Request { return r.WithContext(auth.WithRole(r.Context(), "writer")) }
+	org := "o1"
+	checkedPolicy := staticPolicy(&policy.Policy{Tables: map[string]policy.TablePolicy{
+		"clicks": {"writer": {Insert: &policy.InsertPermissions{Check: map[string]policy.Filter{"org_id": {Eq: &org}}}}},
+	}})
+	checked := func(t *testing.T, pub *testutil.MockPublisher) *IngestHandler {
+		h := plain(t, pub)
+		h.PolicySource = checkedPolicy
+		return h
+	}
+	// undecidable has a check chtypes will not compile: a UUID in a list that
+	// holds none.
+	undecidable := func(t *testing.T, pub *testutil.MockPublisher) *IngestHandler {
+		h := newTestIngestHandler(t, testutil.NewTestSchemaRegistry(t, []*discovery.TableSchema{{Name: "clicks", Columns: []discovery.Column{
+			{Name: "page", Type: "String", Position: 1}, {Name: "owner", Type: "UUID", Position: 2},
+		}}}), pub)
+		h.PolicySource = staticPolicy(&policy.Policy{Tables: map[string]policy.TablePolicy{
+			"clicks": {"writer": {Insert: &policy.InsertPermissions{Check: map[string]policy.Filter{"owner": {In: new("not-a-uuid")}}}}},
+		}})
+		return h
+	}
+	checkedDeduped := func(t *testing.T, pub *testutil.MockPublisher) *IngestHandler {
+		h := dedupHandler(t, &testutil.MockPublisher{}, pub, false)
+		h.PolicySource = checkedPolicy
+		return h
+	}
 
 	tests := []struct {
 		name    string
@@ -87,12 +114,21 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 		{"unparsable single", plain, nil, 0, func(t *testing.T) *http.Request {
 			return rawIngestRequest(t, "clicks", "application/json", `{"page":`)
 		}, map[string]int64{resultInvalidBody: 1}, false},
-		{"schema", plain, nil, 0, func(t *testing.T) *http.Request {
+		{"unknown column", plain, nil, 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a", "nope": 1})
-		}, map[string]int64{resultSchema: 1}, false},
-		{"forbidden column", writer, nil, 0, func(t *testing.T) *http.Request {
+		}, map[string]int64{resultInvalidBody: 1}, false},
+		{"denied column", writer, nil, 0, func(t *testing.T) *http.Request {
 			return asWriter(ingestRequest(t, "clicks", map[string]any{"page": "/a", "button": "b"}))
+		}, map[string]int64{resultInvalidBody: 1}, false},
+		{"check failed", checked, nil, 0, func(t *testing.T) *http.Request {
+			return asWriter(ingestRequest(t, "clicks", map[string]any{"page": "/a", "org_id": "o2"}))
 		}, map[string]int64{resultForbidden: 1}, false},
+		{"no verdict", undecidable, nil, 0, func(t *testing.T) *http.Request {
+			return asWriter(ingestRequest(t, "clicks", map[string]any{"page": "/a"}))
+		}, map[string]int64{resultDeclined: 1}, false},
+		{"no record", plain, nil, 0, func(t *testing.T) *http.Request {
+			return rawIngestRequest(t, "clicks", "application/json", ";")
+		}, map[string]int64{}, false},
 		{"missing id", deduped(true), nil, 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"})
 		}, map[string]int64{resultMissingID: 1}, false},
@@ -117,15 +153,22 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 		{"publish failed", plain, errors.New("nats: bad subject"), 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"})
 		}, map[string]int64{resultPublishFailed: 1}, false},
-		{"mixed batch", deduped(false), nil, 0, func(t *testing.T) *http.Request {
+		{"mixed batch", checkedDeduped, nil, 0, func(t *testing.T) *http.Request {
+			return asWriter(ndjsonRequest(t, "clicks",
+				jsonLine(t, map[string]any{"page": "/a", "event_id": "b1", "org_id": "o1"}),
+				jsonLine(t, map[string]any{"page": "/a", "event_id": "b1", "org_id": "o1"}),
+				jsonLine(t, map[string]any{"page": "/a", "org_id": "o2"}),
+				jsonLine(t, map[string]any{"page": "/b", "org_id": "o1"}),
+			))
+		}, map[string]int64{resultQueued: 3, resultForbidden: 1}, false},
+		{"batch refused at its third record", plain, nil, 0, func(t *testing.T) *http.Request {
 			return ndjsonRequest(t, "clicks",
-				jsonLine(t, map[string]any{"page": "/a", "event_id": "b1"}),
-				jsonLine(t, map[string]any{"page": "/a", "event_id": "b1"}),
-				jsonLine(t, map[string]any{"page": "/a", "nope": 1}),
-				"{ not json",
+				jsonLine(t, map[string]any{"page": "/a"}),
 				jsonLine(t, map[string]any{"page": "/b"}),
+				jsonLine(t, map[string]any{"page": "/c", "nope": 1}),
+				jsonLine(t, map[string]any{"page": "/d"}),
 			)
-		}, map[string]int64{resultQueued: 3, resultSchema: 1, resultInvalidBody: 1}, false},
+		}, map[string]int64{resultInvalidBody: 3}, false},
 		{"batch cut short by a full queue", plain, fmt.Errorf("%w: maximum bytes exceeded", mq.ErrQueueFull), 1, func(t *testing.T) *http.Request {
 			return ndjsonRequest(t, "clicks",
 				jsonLine(t, map[string]any{"page": "/a"}),
@@ -158,11 +201,11 @@ func TestIngestRecords_EveryResult(t *testing.T) {
 		{"client gone mid-batch", plain, errors.New("nats: context canceled"), 1, func(t *testing.T) *http.Request {
 			return ndjsonRequest(t, "clicks",
 				jsonLine(t, map[string]any{"page": "/a"}),
-				jsonLine(t, map[string]any{"page": "/a", "nope": 1}),
 				jsonLine(t, map[string]any{"page": "/b"}),
 				jsonLine(t, map[string]any{"page": "/c"}),
+				jsonLine(t, map[string]any{"page": "/d"}),
 			)
-		}, map[string]int64{resultQueued: 1, resultSchema: 1, resultRecordsCanceled: 2}, true},
+		}, map[string]int64{resultQueued: 1, resultRecordsCanceled: 3}, true},
 		{"client gone as the queue refused", plain, fmt.Errorf("%w: maximum bytes exceeded", mq.ErrQueueFull), 0, func(t *testing.T) *http.Request {
 			return ingestRequest(t, "clicks", map[string]any{"page": "/a"})
 		}, map[string]int64{resultRecordsCanceled: 1}, true},
