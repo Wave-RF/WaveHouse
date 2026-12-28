@@ -1,6 +1,7 @@
 package query
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -327,15 +328,22 @@ func buildWhere(filters []Filter, timeRange *TimeRange, bucketSeconds int) ([]st
 		params = append(params, p...)
 	}
 
-	if timeRange != nil && timeRange.Column != "" && timeRange.Since != "" {
-		col := chsql.QuoteIdent(timeRange.Column)
-		sinceTime, err := resolveTimeValue(timeRange.Since, bucketSeconds)
-		if err != nil {
-			return nil, nil, fmt.Errorf("time_range since: %w", err)
+	// Each bound binds on its own: an until without a since is a window with
+	// no start, not no window (#395). A bound with no column to apply it to
+	// is refused, where dropping it would answer with rows from all time.
+	if timeRange != nil && (timeRange.Since != "" || timeRange.Until != "") {
+		if timeRange.Column == "" {
+			return nil, nil, errors.New("time_range: since or until without a column")
 		}
-		parts = append(parts, fmt.Sprintf("%s >= ?", col))
-		params = append(params, sinceTime)
-
+		col := chsql.QuoteIdent(timeRange.Column)
+		if timeRange.Since != "" {
+			sinceTime, err := resolveTimeValue(timeRange.Since, bucketSeconds)
+			if err != nil {
+				return nil, nil, fmt.Errorf("time_range since: %w", err)
+			}
+			parts = append(parts, fmt.Sprintf("%s >= ?", col))
+			params = append(params, sinceTime)
+		}
 		if timeRange.Until != "" {
 			untilTime, err := resolveTimeValue(timeRange.Until, bucketSeconds)
 			if err != nil {

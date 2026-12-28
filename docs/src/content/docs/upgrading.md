@@ -7,6 +7,10 @@ sidebar:
 
 WaveHouse is pre-1.0, so a minor release can change configuration, wire formats and on-disk state without an automatic migration. This page lists what to do for each upgrade, in order. The [changelog](https://github.com/Wave-RF/WaveHouse/blob/main/CHANGELOG.md) has the full list of changes behind each step.
 
+## From 0.3.0 to 0.4.0
+
+1. **Check clients that write the `/v1/query` body themselves.** A key the query does not have is now refused with `400 unknown field "<key>"`, where it used to be dropped and the rest of the query run: a misspelled `filter` returned every row. So is anything after the query object, and a `time_range` with a `since` or `until` but no `column`. A `time_range` with an `until` and no `since` now applies its `until`, where it used to apply no window at all ([Structured Query](/api#post-v1querytabletable--structured-query)). Both SDKs send only keys the server has.
+
 ## From 0.2.1 to 0.3.0
 
 The message queue changes shape on both brokers ([The replay history](/ingest-pipeline#the-replay-history)), so the embedded queue has to be drained first, and an external NATS needs its permissions and manifests applied again. Check these before you roll out 0.3.0:

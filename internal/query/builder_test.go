@@ -621,6 +621,49 @@ func TestBuild_TimeRange_SinceOnly(t *testing.T) {
 	assert.NotContains(t, result.SQL, "`ts` <= ?")
 }
 
+// An until with no since is a window with no start (#395): it used to be
+// dropped whole, and the query read rows from all time.
+func TestBuild_TimeRange_UntilOnly(t *testing.T) {
+	t.Parallel()
+	sq := &StructuredQuery{
+		Columns:   []string{"page"},
+		TimeRange: &TimeRange{Column: "ts", Until: "2024-01-01T00:00:00Z"},
+	}
+	result, err := Build("clicks", sq, testSchema(), nil, 0, DefaultMaxRows)
+	require.NoError(t, err)
+	assert.Contains(t, result.SQL, "`ts` <= ?")
+	assert.NotContains(t, result.SQL, "`ts` >= ?")
+	assert.Equal(t, []any{"2024-01-01 00:00:00"}, result.Params)
+}
+
+// A bound with no column has nothing to apply to, and is refused instead of
+// dropped (#395). A time_range that sets no bound is still no window.
+func TestBuild_TimeRange_BoundWithoutColumn(t *testing.T) {
+	t.Parallel()
+	for name, tr := range map[string]*TimeRange{
+		"since": {Since: "1h"},
+		"until": {Until: "2024-01-01T00:00:00Z"},
+		"both":  {Since: "2h", Until: "1h"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			sq := &StructuredQuery{Columns: []string{"page"}, TimeRange: tr}
+			_, err := Build("clicks", sq, testSchema(), nil, 0, DefaultMaxRows)
+			require.ErrorContains(t, err, "time_range: since or until without a column")
+		})
+	}
+
+	for name, tr := range map[string]*TimeRange{"empty": {}, "column only": {Column: "ts"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			sq := &StructuredQuery{Columns: []string{"page"}, TimeRange: tr}
+			result, err := Build("clicks", sq, testSchema(), nil, 0, DefaultMaxRows)
+			require.NoError(t, err)
+			assert.NotContains(t, result.SQL, "WHERE")
+		})
+	}
+}
+
 func TestBuild_TimeRange_ClickHouseDateTimeFormat(t *testing.T) {
 	t.Parallel()
 	sq := &StructuredQuery{
