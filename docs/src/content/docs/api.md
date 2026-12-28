@@ -599,6 +599,7 @@ The inbound request body is capped at 1 MiB; a body over the cap is rejected wit
 | ------ | ---- | ----- |
 | 400 | `{"error":"..."}` | Schema validation error (unknown column, bad aggregation, an unparseable `time_range` `since`/`until` — neither a relative duration nor an RFC3339 timestamp — or a `since`/`until` without a `column`) |
 | 400 | `{"error":"unknown field \"x\""}` | A key the query does not have, at any level |
+| 400 | `{"error":"invalid json"}` | Malformed request body, or anything after the query object |
 | 403 | `{"error":"forbidden"}` | Role lacks select permission on table |
 | 403 | `{"error":"column \"x\" not allowed"}` | Column denied by policy |
 | 403 | `{"error":"aggregation \"x\" not allowed"}` | Aggregation fn denied by policy |
