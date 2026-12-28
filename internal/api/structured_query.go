@@ -122,8 +122,16 @@ func (h *StructuredQueryHandler) Handle(w http.ResponseWriter, r *http.Request) 
 		var rest json.RawMessage
 		if err = dec.Decode(&rest); errors.Is(err, io.EOF) {
 			err = nil
-		} else if err == nil {
-			err = errors.New("trailing json value")
+		} else {
+			if err == nil {
+				err = errors.New("trailing json value")
+			}
+			// The decoder stops at the first byte it cannot read, so read
+			// what is left: a body over the cap is a 413 whatever follows
+			// the query, as it is when the query itself runs past the cap.
+			if _, tooLarge := io.Copy(io.Discard, r.Body); tooLarge != nil {
+				err = tooLarge
+			}
 		}
 	}
 	if err != nil {

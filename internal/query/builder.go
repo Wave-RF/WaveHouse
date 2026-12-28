@@ -60,6 +60,11 @@ func Build(table string, q *StructuredQuery, schema *discovery.TableSchema, perm
 	if q.SelectAll && len(q.Aggregations) > 0 {
 		return nil, fmt.Errorf("select_all cannot be combined with aggregations")
 	}
+	// Before the projection is resolved, so a query that selects nothing is
+	// refused for it too, not answered as a request for no data.
+	if tr := q.TimeRange; tr != nil && tr.Column == "" && (tr.Since != "" || tr.Until != "") {
+		return nil, errTimeRangeNoColumn
+	}
 
 	colSet := schemaColumnSet(schema)
 
@@ -311,6 +316,10 @@ func resolveProjection(q *StructuredQuery, schema *discovery.TableSchema, perms 
 	}
 }
 
+// errTimeRangeNoColumn refuses a time_range bound with no column to apply it
+// to (#395): dropped, the query would answer with rows from all time.
+var errTimeRangeNoColumn = errors.New("time_range: since or until without a column")
+
 func buildWhere(filters []Filter, timeRange *TimeRange, bucketSeconds int) ([]string, []any, error) {
 	var parts []string
 	var params []any
@@ -329,11 +338,11 @@ func buildWhere(filters []Filter, timeRange *TimeRange, bucketSeconds int) ([]st
 	}
 
 	// Each bound binds on its own: an until without a since is a window with
-	// no start, not no window (#395). A bound with no column to apply it to
-	// is refused, where dropping it would answer with rows from all time.
+	// no start, not no window (#395). Build has refused a bound with no
+	// column; the check here keeps one from being dropped if it ever does not.
 	if timeRange != nil && (timeRange.Since != "" || timeRange.Until != "") {
 		if timeRange.Column == "" {
-			return nil, nil, errors.New("time_range: since or until without a column")
+			return nil, nil, errTimeRangeNoColumn
 		}
 		col := chsql.QuoteIdent(timeRange.Column)
 		if timeRange.Since != "" {

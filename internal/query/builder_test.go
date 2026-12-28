@@ -650,6 +650,12 @@ func TestBuild_TimeRange_BoundWithoutColumn(t *testing.T) {
 			sq := &StructuredQuery{Columns: []string{"page"}, TimeRange: tr}
 			_, err := Build("clicks", sq, testSchema(), nil, 0, DefaultMaxRows)
 			require.ErrorContains(t, err, "time_range: since or until without a column")
+
+			// A query that selects nothing is refused for it too, where it
+			// would otherwise be answered as a request for no data.
+			_, err = Build("clicks", &StructuredQuery{TimeRange: tr}, testSchema(), nil, 0, DefaultMaxRows)
+			require.ErrorContains(t, err, "time_range: since or until without a column")
+			require.NotErrorIs(t, err, ErrEmptyProjection)
 		})
 	}
 

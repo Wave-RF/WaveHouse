@@ -172,6 +172,30 @@ func TestStructuredQuery_TrailingJSON(t *testing.T) {
 	}
 }
 
+// A body over the cap is a 413 whatever follows the query: the decoder stops
+// at the first byte of a trailing value it cannot read, short of the cap, and
+// would answer "invalid json" for a body that is too large.
+func TestStructuredQuery_TrailingJSONOverCap(t *testing.T) {
+	t.Parallel()
+	const testCap = 64
+	for name, rest := range map[string]string{
+		"malformed": " x" + strings.Repeat("y", testCap),
+		"valid":     `{"limit":1}` + strings.Repeat(" ", testCap),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newStructuredQueryHandler(t)
+			h.maxRequestBytes = testCap
+			r := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/query?table=clicks", strings.NewReader(`{"columns":["page"]}`+rest))
+			w := httptest.NewRecorder()
+			h.Handle(w, withTenant(r))
+
+			require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+			assert.Contains(t, w.Body.String(), "request body exceeded")
+		})
+	}
+}
+
 // TestStructuredQuery_RequestBodyCap pins the control-plane body cap on the
 // public read path. The handler wraps r.Body in http.MaxBytesReader before the
 // decode (#315), so a well-formed-but-oversized query returns 413 — distinct
