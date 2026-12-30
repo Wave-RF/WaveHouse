@@ -110,8 +110,10 @@ R2=docs-reviewer
 # ── review-marker.sh driver ──
 
 # review <name> <agent_type> <cwd> <start-offset> <mode> <report>: write the
-# subagent's transcript (its first entry stamped at T+start-offset) and run the
-# SubagentStop hook. <mode>: text (the report is the last assistant message),
+# subagent's transcript (its prompt stamped at T+start-offset) and run the
+# SubagentStop hook. LEAD=<offset> puts an attachment stamped at T+offset
+# ahead of the prompt, as a session's queued messages lead its reviewers'
+# transcripts. <mode>: text (the report is the last assistant message),
 # handback (the report went through SubagentHandback and closing text
 # followed), handback-only (nothing followed the hand-back), handback-verdict
 # (the closing text repeats only the VERDICT line), handback-iterate (the
@@ -119,8 +121,11 @@ R2=docs-reviewer
 review() {
   local name=$1 type=$2 cwd=$3 start=$4 mode=$5 report=$6 tr last=""
   tr=$scratch/transcript-$name.jsonl
+  : > "$tr"
+  [ -z "${LEAD:-}" ] || jq -nc --argjson t $((T + LEAD)) '{type: "attachment", timestamp: ($t | todate | sub("Z$"; ".900Z")),
+    attachment: {type: "queued_command"}}' >> "$tr"
   jq -nc --argjson t $((T + start)) '{type: "user", timestamp: ($t | todate | sub("Z$"; ".250Z")),
-    message: {role: "user", content: "Review the branch."}}' > "$tr"
+    message: {role: "user", content: "Review the branch."}}' >> "$tr"
   case $mode in
     text) last=$report ;;
     handback | handback-only | handback-verdict | handback-iterate)
@@ -256,6 +261,17 @@ fi
 
 review abbreviated "$R2" "$repo" 500 text "$(report "${A2:0:12}")"
 expect_marker "a fresh review naming the new HEAD by a short sha writes the full marker" "$repo" "$R2" "$A2"
+
+# The review begins at its prompt, not at an attachment the session that
+# started it left ahead of the prompt: a commit made between the two is one
+# the reviewer read from its first step.
+at 600 "$wtb" commit -q --allow-empty -m b2
+B2=$(git -C "$wtb" rev-parse HEAD)
+LEAD=550 review inherited "$R1" "$repo" 650 text "$(report "$B2")"
+expect_marker "an attachment older than the commit, ahead of the prompt, does not void the review" "$wtb" "$R1" "$B2"
+LEAD=550 review inherited-moved "$R2" "$repo" 580 text "$(report "$B2")"
+expect_no_marker "…and a commit made after the prompt still does" "$wtb" "$R2" "$B2" "moved while the review ran"
+at 700 "$wtb" reset -q --hard "$B1" # the cases below push feat-b as it was
 
 echo "agent-bash-gate.sh:"
 

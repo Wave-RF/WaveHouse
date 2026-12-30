@@ -15,9 +15,12 @@
 #      it reviewed on a `REVIEWED: <sha>` line (an unambiguous prefix will do).
 #   2. Some worktree of the repository is on that commit now.
 #   3. That worktree's HEAD was on that commit when the review began and has
-#      not pointed anywhere else since (its HEAD reflog, against the first
-#      timestamp of the reviewer's transcript). A commit made while a reviewer
-#      runs therefore voids the review instead of inheriting its ship_it.
+#      not pointed anywhere else since (its HEAD reflog, against the
+#      timestamp of the reviewer's prompt: the transcript's first entry that
+#      is not an attachment, since attachments copied from the session that
+#      started the reviewer lead the transcript and carry that session's
+#      earlier times). A commit made while a reviewer runs therefore voids
+#      the review instead of inheriting its ship_it.
 # The marker goes into each such worktree's tmp/, so a review of a sibling
 # worktree marks that worktree, not the session's.
 #
@@ -155,7 +158,7 @@ reviewed=$full
 short=${reviewed:0:8}
 
 start=""
-[ -f "$transcript" ] && start=$(jq -Rrn 'first(inputs | fromjson? | .timestamp // empty)
+[ -f "$transcript" ] && start=$(jq -Rrn 'first(inputs | fromjson? | select(.type != "attachment") | .timestamp // empty)
     | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 | floor' "$transcript" 2>/dev/null)
 case $start in
   '' | *[!0-9]*)
