@@ -70,8 +70,8 @@ Here `since` defaults to `2024-01-01` and `limit` to `100` when the caller omits
 For each `{{name}}` occurrence, WaveHouse picks the first available of:
 
 1. The value the caller **supplied** (query string or request body).
-2. The **declared default** (`parameters[].default`), if a formal parameter exists.
-3. The **inline default** (`{{name:default}}`), if one is given.
+2. The **declared default** (`parameters[].default`), if the parameter is declared with one. A declaration without a `default`, or with `"default": null`, has none.
+3. The **inline default** (`{{name:default}}`), if one is given. `{{name:}}` is an inline default of the empty string.
 4. Otherwise → `400 missing required parameter: name`.
 
 Independently, every `required` declared parameter must be supplied regardless of whether it appears in the SQL — so you can require a parameter that gates execution even if it's only referenced in some branches.

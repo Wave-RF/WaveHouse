@@ -10,6 +10,7 @@ WaveHouse is pre-1.0, so a minor release can change configuration, wire formats 
 ## From 0.3.0 to 0.4.0
 
 1. **Check clients that write the `/v1/query` body themselves.** A key the query does not have is now refused with `400 unknown field "<key>"`, where it used to be dropped and the rest of the query run: a misspelled `filter` returned every row. So is anything after the query object, and a `time_range` with a `since` or `until` but no `column`. A `time_range` with an `until` and no `since` now applies its `until`, where it used to apply no window at all ([Structured Query](/api#post-v1querytabletable--structured-query)). Both SDKs send only keys the server has.
+2. **Check pipes that declare a parameter without a `default`.** Such a parameter used to bind `NULL` when the caller left it out. It now uses the placeholder's inline default (`{{name:default}}`) if there is one, and otherwise the request is refused with `400 missing required parameter`. `"default": null` reads the same as no default, so a pipe that relied on it to bind `NULL` now needs the caller to send the value. A placeholder written `{{name:}}` now binds the empty string when the caller leaves it out, where it used to be refused ([How a value is resolved](/pipes#how-a-value-is-resolved)).
 
 ## From 0.2.1 to 0.3.0
 
