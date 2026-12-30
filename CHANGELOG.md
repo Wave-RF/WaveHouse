@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **`POST /v1/query` refuses a key it does not have, and applies an `until` without a `since`** (`internal/api/structured_query.go`, `internal/query/{builder,ast}.go` (+ tests), `docs/src/content/docs/{api,upgrading}.md`): closes [#1048](https://github.com/Wave-RF/WaveHouse/issues/1048) and [#395](https://github.com/Wave-RF/WaveHouse/issues/395). Both dropped part of a query and answered `200` with the rows the caller asked to leave out.
+  - A key the query does not have answers `400 unknown field "<key>"`, at every level of the body: a misspelled `filter` or `limits` used to be dropped and the rest of the query run. Anything after the query object answers `400 invalid json`, as on `/v1/ops/query`.
+  - `time_range` binds `since` and `until` each on its own, so an `until` without a `since` is a window with no start. It used to be no window at all. A `since` or `until` without a `column` answers `400`.
+  - A client that sends an extra key, or a bound without a column, now gets the `400` ([Upgrading](https://wavehouse.dev/upgrading/)).
 - **The SDK guide covers `@wavehouse/sdk` 0.4.0 and the Go SDK's 0.2.0, and the e2e suite and the docs site use `@wavehouse/sdk` 0.4.0** (`docs/src/content/docs/sdk/{queries,reference,streaming}.mdx`, `docs/src/content/docs/{api,development,upgrading}.md`, `docs/src/content/docs/reverse-proxy.mdx`, `tests/e2e/sdk/package.json`, `docs/package.json`, `pnpm-lock.yaml`): both SDKs take the server's resume point, retry once when a reconnect is refused with `401`, skip an unreadable frame wherever it is in a replay, and no longer have fields for duplicates in an insert result. The Resumption section now also says that a resume can repeat rows received before the resume point, on a table with dedupe on by as long as the dedupe stage was behind.
 
 ### Fixed

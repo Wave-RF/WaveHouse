@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,6 +123,77 @@ func TestStructuredQuery_InvalidJSON(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Contains(t, w.Body.String(), "invalid json")
 	testutil.AssertJSONErrorResponse(t, w)
+}
+
+// A key the query does not have is refused by name, at every level (#1048).
+// Dropped instead, each of these bodies ran without its filter, limit or
+// window and answered 200.
+func TestStructuredQuery_UnknownField(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ body, field string }{
+		"top level":   {`{"columns":["page"],"filter":[{"column":"page","op":"eq","value":"b"}]}`, "filter"},
+		"limit":       {`{"columns":["page"],"limits":1}`, "limits"},
+		"filter":      {`{"columns":["page"],"filters":[{"col":"page","op":"eq","value":"b"}]}`, "col"},
+		"aggregation": {`{"aggregations":[{"fn":"max","col":"count","alias":"m"}]}`, "col"},
+		"order":       {`{"columns":["page"],"order_by":[{"column":"page","direction":"desc"}]}`, "direction"},
+		"time range":  {`{"columns":["page"],"time_range":{"column":"ts","from":"1h"}}`, "from"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newStructuredQueryHandler(t)
+			r := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/query?table=clicks", strings.NewReader(tc.body))
+			w := httptest.NewRecorder()
+			h.Handle(w, withTenant(r))
+
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.JSONEq(t, `{"error":"unknown field \"`+tc.field+`\""}`, w.Body.String())
+		})
+	}
+}
+
+// Anything after the query is refused, as /v1/ops/query refuses it: a second
+// value would be dropped as silently as an unknown key.
+func TestStructuredQuery_TrailingJSON(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{
+		"second query": `{"columns":["page"]}{"columns":["page"],"limit":1}`,
+		"garbage":      `{"columns":["page"]} x`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newStructuredQueryHandler(t)
+			r := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/query?table=clicks", strings.NewReader(body))
+			w := httptest.NewRecorder()
+			h.Handle(w, withTenant(r))
+
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.JSONEq(t, `{"error":"invalid json"}`, w.Body.String())
+		})
+	}
+}
+
+// A body over the cap is a 413 whatever follows the query: the decoder stops
+// at the first byte of a trailing value it cannot read, short of the cap, and
+// would answer "invalid json" for a body that is too large.
+func TestStructuredQuery_TrailingJSONOverCap(t *testing.T) {
+	t.Parallel()
+	const testCap = 64
+	for name, rest := range map[string]string{
+		"malformed": " x" + strings.Repeat("y", testCap),
+		"valid":     `{"limit":1}` + strings.Repeat(" ", testCap),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newStructuredQueryHandler(t)
+			h.maxRequestBytes = testCap
+			r := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/query?table=clicks", strings.NewReader(`{"columns":["page"]}`+rest))
+			w := httptest.NewRecorder()
+			h.Handle(w, withTenant(r))
+
+			require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+			assert.Contains(t, w.Body.String(), "request body exceeded")
+		})
+	}
 }
 
 // TestStructuredQuery_RequestBodyCap pins the control-plane body cap on the

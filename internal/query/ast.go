@@ -96,7 +96,7 @@ type OrderClause struct {
 
 // TimeRange constrains a query to a time window.
 type TimeRange struct {
-	Column string `json:"column"` // timestamp column name
-	Since  string `json:"since"`  // RFC3339 or relative (e.g. "1h", "30m", "7d", "2w")
-	Until  string `json:"until"`  // RFC3339, relative (e.g. "1h"), or empty (=now)
+	Column string `json:"column"` // timestamp column name; required when either bound is set
+	Since  string `json:"since"`  // RFC3339 or relative (e.g. "1h", "30m", "7d", "2w"); empty is no start
+	Until  string `json:"until"`  // RFC3339 or relative (e.g. "1h"); empty is no end
 }
