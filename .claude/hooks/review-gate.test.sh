@@ -265,12 +265,12 @@ expect_marker "a fresh review naming the new HEAD by a short sha writes the full
 # The review begins at its prompt, not at an attachment the session that
 # started it left ahead of the prompt: a commit made between the two is one
 # the reviewer read from its first step.
-at 600 "$wtb" commit -q --allow-empty -m b2
-B2=$(git -C "$wtb" rev-parse HEAD)
-LEAD=550 review inherited "$R1" "$repo" 650 text "$(report "$B2")"
-expect_marker "an attachment older than the commit, ahead of the prompt, does not void the review" "$wtb" "$R1" "$B2"
-LEAD=550 review inherited-moved "$R2" "$repo" 580 text "$(report "$B2")"
-expect_no_marker "…and a commit made after the prompt still does" "$wtb" "$R2" "$B2" "moved while the review ran"
+at 600 "$wtb" commit -q --allow-empty -m b-inherited
+BI=$(git -C "$wtb" rev-parse HEAD)
+LEAD=550 review inherited "$R1" "$repo" 650 text "$(report "$BI")"
+expect_marker "an attachment older than the commit, ahead of the prompt, does not void the review" "$wtb" "$R1" "$BI"
+LEAD=550 review inherited-moved "$R2" "$repo" 580 text "$(report "$BI")"
+expect_no_marker "…and a commit made after the prompt still does" "$wtb" "$R2" "$BI" "moved while the review ran"
 at 700 "$wtb" reset -q --hard "$B1" # the cases below push feat-b as it was
 
 echo "agent-bash-gate.sh:"
