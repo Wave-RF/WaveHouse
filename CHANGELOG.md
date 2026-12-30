@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - A client that sends an extra key, or a bound without a column, now gets the `400` ([Upgrading](https://wavehouse.dev/upgrading/)).
 - **The SDK guide covers `@wavehouse/sdk` 0.4.0 and the Go SDK's 0.2.0, and the e2e suite and the docs site use `@wavehouse/sdk` 0.4.0** (`docs/src/content/docs/sdk/{queries,reference,streaming}.mdx`, `docs/src/content/docs/{api,development,upgrading}.md`, `docs/src/content/docs/reverse-proxy.mdx`, `tests/e2e/sdk/package.json`, `docs/package.json`, `pnpm-lock.yaml`): both SDKs take the server's resume point, retry once when a reconnect is refused with `401`, skip an unreadable frame wherever it is in a replay, and no longer have fields for duplicates in an insert result. The Resumption section now also says that a resume can repeat rows received before the resume point, on a table with dedupe on by as long as the dedupe stage was behind.
 
+### Fixed
+
+- **A review is dated from the reviewer's prompt, not from an attachment ahead of it** (`.claude/hooks/review-marker.sh`, `.claude/hooks/review-gate.test.sh`, `docs/src/content/docs/claude-code.md`): `review-marker.sh` took the first timestamp in the reviewer's transcript as the start of the review. The session's queued messages are copied to the top of that transcript with their original times, so a commit made after such a message but before the reviewer started counted as HEAD moving during the review, and a `ship_it` wrote no marker. The hook now skips attachment entries and uses the prompt's time. A commit made after the prompt still voids the review.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added
