@@ -30,7 +30,9 @@ type ParamDef struct {
 	// the runtime value, and ClickHouse validates against the column type.
 	Type     string `json:"type"`
 	Required bool   `json:"required,omitempty"`
-	Default  any    `json:"default,omitempty"`
+	// Default is the value bound when the caller supplies none. Nil, absent
+	// or a JSON null alike, is no default.
+	Default any `json:"default,omitempty"`
 }
 
 // Source yields the named queries a request may run, read per call so a
@@ -264,6 +266,7 @@ func BindParams(q *NamedQuery, supplied, claims map[string]any) (string, []any, 
 		if bindErr != nil {
 			return match
 		}
+		loc := placeholderRe.FindStringSubmatchIndex(match)
 		sub := placeholderRe.FindStringSubmatch(match)
 		if path := sub[1]; path != "" {
 			vals, set, ok := policy.ResolveClaim(claims, path)
@@ -274,14 +277,20 @@ func BindParams(q *NamedQuery, supplied, claims map[string]any) (string, []any, 
 			return claimLiteral(vals, set)
 		}
 		name := sub[2]
-		inlineDefault := sub[3] // empty string if no :default
+		// The inline default is present whenever the placeholder has a colon:
+		// {{name:}} is the empty string, not no default (#363).
+		inlineDefault, hasInline := sub[3], loc[6] >= 0
 
+		// A declared default counts only when one was written: a declaration
+		// without one (or with "default": null, which JSON cannot tell from
+		// none) leaves the inline default, then the 400, to apply. It used to
+		// bind NULL ahead of both (#400).
 		var val any
 		if v, ok := supplied[name]; ok {
 			val = v
-		} else if p, ok := formal[name]; ok {
+		} else if p, ok := formal[name]; ok && p.Default != nil {
 			val = p.Default
-		} else if inlineDefault != "" {
+		} else if hasInline {
 			val = inlineDefault
 		} else {
 			bindErr = fmt.Errorf("missing required parameter: %s", name)

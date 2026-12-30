@@ -157,15 +157,54 @@ func TestBindParams_BooleanParam(t *testing.T) {
 	assert.Equal(t, "SELECT * FROM t WHERE active = 1", sql)
 }
 
-func TestBindParams_NilParam(t *testing.T) {
+// A declaration without a default is not a default of NULL (#400): the
+// inline default applies, and with none the parameter is missing. It used to
+// bind NULL ahead of both, so a forgotten `required` answered 200 with no
+// rows, and `LIMIT {{limit:100}}` ran as `LIMIT NULL`.
+func TestBindParams_DeclaredWithoutDefault(t *testing.T) {
 	t.Parallel()
 	q := &NamedQuery{
 		SQL:        "SELECT * FROM t WHERE col = {{val}}",
 		Parameters: []ParamDef{{Name: "val", Type: "string", Default: nil}},
 	}
+	_, _, err := BindParams(q, map[string]any{}, nil)
+	require.EqualError(t, err, "missing required parameter: val")
+
+	q = &NamedQuery{
+		SQL:        "SELECT * FROM t LIMIT {{limit:100}}",
+		Parameters: []ParamDef{{Name: "limit", Type: "number"}},
+	}
 	sql, _, err := BindParams(q, map[string]any{}, nil)
 	require.NoError(t, err)
-	assert.Equal(t, "SELECT * FROM t WHERE col = NULL", sql)
+	assert.Equal(t, "SELECT * FROM t LIMIT 100", sql)
+
+	// A declared default still comes ahead of the inline one.
+	q.Parameters[0].Default = 5
+	sql, _, err = BindParams(q, map[string]any{}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "SELECT * FROM t LIMIT 5", sql)
+}
+
+// {{name:}} is an inline default of the empty string, not a placeholder
+// without a default (#363).
+func TestBindParams_InlineEmptyDefault(t *testing.T) {
+	t.Parallel()
+	for name, params := range map[string][]ParamDef{
+		"undeclared":               nil,
+		"declared without default": {{Name: "division", Type: "string"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			q := &NamedQuery{SQL: "SELECT * FROM t WHERE division = {{division:}}", Parameters: params}
+			sql, _, err := BindParams(q, map[string]any{}, nil)
+			require.NoError(t, err)
+			assert.Equal(t, "SELECT * FROM t WHERE division = ''", sql)
+
+			sql, _, err = BindParams(q, map[string]any{"division": "a"}, nil)
+			require.NoError(t, err)
+			assert.Equal(t, "SELECT * FROM t WHERE division = 'a'", sql)
+		})
+	}
 }
 
 func TestFormatParamValue_OK(t *testing.T) {

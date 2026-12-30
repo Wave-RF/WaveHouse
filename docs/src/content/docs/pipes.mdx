@@ -70,8 +70,8 @@ Here `since` defaults to `2024-01-01` and `limit` to `100` when the caller omits
 For each `{{name}}` occurrence, WaveHouse picks the first available of:
 
 1. The value the caller **supplied** (query string or request body).
-2. The **declared default** (`parameters[].default`), if a formal parameter exists.
-3. The **inline default** (`{{name:default}}`), if one is given.
+2. The **declared default** (`parameters[].default`), if the parameter is declared with one. A declaration without a `default`, or with `"default": null`, has none.
+3. The **inline default** (`{{name:default}}`), if one is given. `{{name:}}` is an inline default of the empty string.
 4. Otherwise → `400 missing required parameter: name`.
 
 Independently, every `required` declared parameter must be supplied regardless of whether it appears in the SQL — so you can require a parameter that gates execution even if it's only referenced in some branches.
@@ -202,7 +202,7 @@ The response is a JSON array of rows. Results flow through the query cache (in-p
 | ------ | ---- | ----- |
 | 404 | `{"error":"pipe not found"}` | No pipe registered under that name |
 | 403 | `{"error":"forbidden"}` | Caller's role isn't in `allowed_roles` (and isn't admin) |
-| 400 | `{"error":"missing required parameter: x"}` | A required parameter wasn't supplied |
+| 400 | `{"error":"missing required parameter: x"}` | A parameter marked `required` was not supplied, or one the SQL uses was not supplied and has no default ([resolution order](#how-a-value-is-resolved)) |
 | 400 | `{"error":"parameter \"x\": unsupported parameter type object"}` | A non-scalar value with no SQL form — a JSON object (directly, or nested in an array). An empty array is likewise rejected (`array parameter must not be empty`). |
 | 403 | `{"error":"forbidden: claim \"x\" cannot be resolved from the token"}` | A [pipe that writes](#pipes-that-write) reads a claim the caller's token cannot bind |
 
