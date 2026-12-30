@@ -1,6 +1,7 @@
 package query
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -58,6 +59,11 @@ func Build(table string, q *StructuredQuery, schema *discovery.TableSchema, perm
 	}
 	if q.SelectAll && len(q.Aggregations) > 0 {
 		return nil, fmt.Errorf("select_all cannot be combined with aggregations")
+	}
+	// Before the projection is resolved, so a query that selects nothing is
+	// refused for it too, not answered as a request for no data.
+	if tr := q.TimeRange; tr != nil && tr.Column == "" && (tr.Since != "" || tr.Until != "") {
+		return nil, errTimeRangeNoColumn
 	}
 
 	colSet := schemaColumnSet(schema)
@@ -310,6 +316,10 @@ func resolveProjection(q *StructuredQuery, schema *discovery.TableSchema, perms 
 	}
 }
 
+// errTimeRangeNoColumn refuses a time_range bound with no column to apply it
+// to (#395): dropped, the query would answer with rows from all time.
+var errTimeRangeNoColumn = errors.New("time_range: since or until without a column")
+
 func buildWhere(filters []Filter, timeRange *TimeRange, bucketSeconds int) ([]string, []any, error) {
 	var parts []string
 	var params []any
@@ -327,15 +337,22 @@ func buildWhere(filters []Filter, timeRange *TimeRange, bucketSeconds int) ([]st
 		params = append(params, p...)
 	}
 
-	if timeRange != nil && timeRange.Column != "" && timeRange.Since != "" {
-		col := chsql.QuoteIdent(timeRange.Column)
-		sinceTime, err := resolveTimeValue(timeRange.Since, bucketSeconds)
-		if err != nil {
-			return nil, nil, fmt.Errorf("time_range since: %w", err)
+	// Each bound binds on its own: an until without a since is a window with
+	// no start, not no window (#395). Build has refused a bound with no
+	// column; the check here keeps one from being dropped if it ever does not.
+	if timeRange != nil && (timeRange.Since != "" || timeRange.Until != "") {
+		if timeRange.Column == "" {
+			return nil, nil, errTimeRangeNoColumn
 		}
-		parts = append(parts, fmt.Sprintf("%s >= ?", col))
-		params = append(params, sinceTime)
-
+		col := chsql.QuoteIdent(timeRange.Column)
+		if timeRange.Since != "" {
+			sinceTime, err := resolveTimeValue(timeRange.Since, bucketSeconds)
+			if err != nil {
+				return nil, nil, fmt.Errorf("time_range since: %w", err)
+			}
+			parts = append(parts, fmt.Sprintf("%s >= ?", col))
+			params = append(params, sinceTime)
+		}
 		if timeRange.Until != "" {
 			untilTime, err := resolveTimeValue(timeRange.Until, bucketSeconds)
 			if err != nil {

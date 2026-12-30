@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -107,12 +109,36 @@ func (h *StructuredQueryHandler) Handle(w http.ResponseWriter, r *http.Request) 
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, reqCap)
 
+	// A key the query does not have is refused, at every level of it: dropped
+	// instead, a misspelled "filter" or "limits" runs the rest of the query
+	// and answers 200 with rows the caller asked to leave out (#1048). So is
+	// anything after the query, as on /v1/ops/query: a second value would
+	// otherwise be dropped the same silent way.
 	var sq query.StructuredQuery
-	if err := json.NewDecoder(r.Body).Decode(&sq); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	err = dec.Decode(&sq)
+	if err == nil {
+		var rest json.RawMessage
+		if err = dec.Decode(&rest); errors.Is(err, io.EOF) {
+			err = nil
+		} else {
+			if err == nil {
+				err = errors.New("trailing json value")
+			}
+			// The decoder stops at the first byte it cannot read, so read
+			// what is left: a body over the cap is a 413 whatever follows
+			// the query, as it is when the query itself runs past the cap.
+			if _, tooLarge := io.Copy(io.Discard, r.Body); tooLarge != nil {
+				err = tooLarge
+			}
+		}
+	}
+	if err != nil {
 		if writeMaxBytesError(w, err, reqCap) {
 			return
 		}
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		writeJSONError(w, http.StatusBadRequest, queryDecodeError(err))
 		return
 	}
 
@@ -293,4 +319,14 @@ func (h *StructuredQueryHandler) Handle(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Cache", "MISS")
 	_, _ = w.Write(v.([]byte)) //nolint:gosec // G705: the tenant id on the key only selects the entry; the bytes are JSON the handler marshalled from ClickHouse rows
+}
+
+// queryDecodeError is the 400 body for a /v1/query body that did not decode:
+// the unknown key by name, which encoding/json reports only as text, and
+// "invalid json" for everything else.
+func queryDecodeError(err error) string {
+	if field, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
+		return "unknown field " + field
+	}
+	return "invalid json"
 }

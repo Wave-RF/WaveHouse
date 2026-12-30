@@ -579,7 +579,9 @@ Every column the query references — in `columns`, an aggregation argument, `fi
 | `group_by` | string[] | No | GROUP BY columns. |
 | `order_by` | object[] | No | ORDER BY clauses (`column`, `dir`). |
 | `limit` | int | No | Max rows. Omitted or above the configured `query.default_max_rows` (default 10,000) → silently capped at that value; a policy `max_rows` can lower it further (see [Access Control](/access-control#resource-limits)). |
-| `time_range` | object | No | Time window (`column`, `since`, `until`). `since`/`until` accept RFC3339 or Go-duration relative values ("1h", "30m", "7d", "2w" — day and week suffixes expand to hours). Relative values mean that long *ago*. Each bound is rounded down to `query.timestamp_bucket_seconds` (60 s by default). The window applies only when `column` and `since` are set — an `until` without `since` is ignored. |
+| `time_range` | object | No | Time window (`column`, `since`, `until`). `since`/`until` accept RFC3339 or Go-duration relative values ("1h", "30m", "7d", "2w" — day and week suffixes expand to hours). Relative values mean that long *ago*. Each bound is rounded down to `query.timestamp_bucket_seconds` (60 s by default). Each bound applies on its own: `since` alone has no end, and `until` alone has no start. A bound without a `column` is rejected with `400`. |
+
+A key that is not in this table is rejected with `400 unknown field "<key>"`, inside an aggregation, filter, `order_by` clause or `time_range` too, so a misspelled `filter` or `limits` never runs as a query without its filter or limit. Anything after the query object is rejected with `400 invalid json`.
 
 :::note[Identifier names]
 Table, column, and alias names may contain any characters ClickHouse accepts — dots, spaces, unicode, reserved keywords — because every identifier is backtick-quoted automatically. The one exception is a name containing a literal `?`, which is rejected with `400` (a clickhouse-go positional-binder limitation tracked in [#279](https://github.com/Wave-RF/WaveHouse/issues/279)).
@@ -595,7 +597,9 @@ The inbound request body is capped at 1 MiB; a body over the cap is rejected wit
 
 | Status | Body | Cause |
 | ------ | ---- | ----- |
-| 400 | `{"error":"..."}` | Schema validation error (unknown column, bad aggregation, or an unparseable `time_range` `since`/`until` — neither a relative duration nor an RFC3339 timestamp) |
+| 400 | `{"error":"..."}` | Schema validation error (unknown column, bad aggregation, an unparseable `time_range` `since`/`until` — neither a relative duration nor an RFC3339 timestamp — or a `since`/`until` without a `column`) |
+| 400 | `{"error":"unknown field \"x\""}` | A key the query does not have, at any level |
+| 400 | `{"error":"invalid json"}` | Malformed request body, or anything after the query object |
 | 403 | `{"error":"forbidden"}` | Role lacks select permission on table |
 | 403 | `{"error":"column \"x\" not allowed"}` | Column denied by policy |
 | 403 | `{"error":"aggregation \"x\" not allowed"}` | Aggregation fn denied by policy |
