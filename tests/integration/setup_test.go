@@ -48,6 +48,18 @@ const (
 	testCHUser     = "default"
 )
 
+// clickHouseImage is the server the suite runs against, unless
+// clickHouseVersionVar names another version, as the newer-clickhouse part does.
+//
+// Pinned: 26.8 reads bare numbers in DateTime64 columns as epoch seconds,
+// not ticks at column precision — CanonicalizeTimestamps still models the
+// pre-26.8 rule (TestTimestampCanonicalization_DifferentialAgainstClickHouse
+// catches the divergence). Bump the pin together with the canonicalizer (#536).
+const (
+	clickHouseImage      = "clickhouse/clickhouse-server:26.6.3.62"
+	clickHouseVersionVar = "WAVEHOUSE_TEST_CLICKHOUSE"
+)
+
 // testEnv holds the shared infrastructure available to every test.
 type testEnv struct {
 	ch         *chInstance
@@ -367,14 +379,20 @@ func (c *chInstance) httpURL() string    { return fmt.Sprintf("http://%s:%s", c.
 // connection before returning. Belt-and-suspenders against the readiness
 // race; the dominant flake mode tracked in #70.
 func startClickHouse(ctx context.Context) (*chInstance, error) {
+	image := clickHouseImage
+	if version := os.Getenv(clickHouseVersionVar); version != "" {
+		image = "clickhouse/clickhouse-server:" + version
+	}
 	chReq := testcontainers.ContainerRequest{
-		// Pinned: 26.8 reads bare numbers in DateTime64 columns as epoch seconds,
-		// not ticks at column precision — CanonicalizeTimestamps still models the
-		// pre-26.8 rule (TestTimestampCanonicalization_DifferentialAgainstClickHouse
-		// catches the divergence). Bump the pin together with the canonicalizer (#536).
-		Image:        "clickhouse/clickhouse-server:26.6.3.62",
+		Image:        image,
 		ExposedPorts: []string{"9000/tcp", "8123/tcp"},
 		Env:          map[string]string{"CLICKHOUSE_PASSWORD": testCHPassword},
+		// The default user stays without the right to manage users.
+		Files: []testcontainers.ContainerFile{{
+			Reader:            strings.NewReader(userAdminXML),
+			ContainerFilePath: "/etc/clickhouse-server/users.d/user-admin.xml",
+			FileMode:          0o644,
+		}},
 		WaitingFor: wait.ForAll(
 			wait.ForListeningPort("9000/tcp"),
 			wait.ForHTTP("/ping").WithPort("8123/tcp").WithStatusCodeMatcher(func(status int) bool {

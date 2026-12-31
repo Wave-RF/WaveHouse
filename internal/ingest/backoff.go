@@ -130,6 +130,21 @@ type backoff struct {
 	ceiling time.Duration
 	jitter  func(int64) int64
 	open    *atomic.Int32 // the set's outage count; nil in tests of one backoff
+	// timeouts counts a table's flushes in a row that ClickHouse stopped at
+	// its time limit, which is an outage of the pool's, not of this backoff's.
+	timeouts int
+}
+
+// timedOut counts one more failed flush of the table, and returns how many one
+// after the other ClickHouse has stopped at its time limit: none when limit is
+// false, for one that failed in another way.
+func (b *backoff) timedOut(limit bool) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.timeouts++; !limit {
+		b.timeouts = 0
+	}
+	return b.timeouts
 }
 
 // adopt folds a tenant's cap into an open backoff. Tenants on one ClickHouse
@@ -268,6 +283,7 @@ func (b *backoff) fail(now time.Time, ceiling time.Duration) (wait time.Duration
 func (b *backoff) succeed(now time.Time) (recovered bool, lasted time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.timeouts = 0
 	if b.failures == 0 {
 		return false, 0
 	}

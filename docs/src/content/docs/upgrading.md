@@ -9,7 +9,20 @@ WaveHouse is pre-1.0, so a minor release can change configuration, wire formats 
 
 ## From 0.3.0 to 0.4.0
 
-1. **Check clients that write the `/v1/query` body themselves.** A key the query does not have is now refused with `400 unknown field "<key>"`, where it used to be dropped and the rest of the query run: a misspelled `filter` returned every row. So is anything after the query object, and a `time_range` with a `since` or `until` but no `column`. A `time_range` with an `until` and no `since` now applies its `until`, where it used to apply no window at all ([Structured Query](/api#post-v1querytabletable--structured-query)). Both SDKs send only keys the server has.
+1. **Check the settings profile of WaveHouse's ClickHouse user.** Each `INSERT` now sets `async_insert = 0` and [nine other settings](/configuration#settings-of-the-ingest-user). Eight of the ten are there so that a success from ClickHouse means that every row is stored, and two so that one batch is stored as one block. If one of them has another value for that user and the profile forbids changing it (`CONST`, a `MIN` or `MAX` that excludes the value, or `readonly`), ClickHouse refuses every `INSERT`: the rows wait in the queue, and a `WARN` names the setting. Look at `async_insert` first, which ClickHouse 26.3 and later have on by default. This shows the current value of each and what the profile allows, to compare with [the values WaveHouse sends](/configuration#settings-of-the-ingest-user):
+
+   ```sql
+   SELECT name, value, readonly, min, max FROM system.settings
+   WHERE name IN ('async_insert', 'wait_for_async_insert', 'input_format_allow_errors_num', 'input_format_allow_errors_ratio', 'timeout_overflow_mode',
+                  'send_progress_in_http_headers', 'insert_deduplication_token', 'run_query_in_background',
+                  'min_insert_block_size_rows', 'min_insert_block_size_bytes')
+   ```
+
+   Run it as that user. `readonly = 1`, or a `min` or `max` that excludes the value WaveHouse sends, means that the profile forbids the change.
+2. **Expect more, smaller parts if ClickHouse merged the inserts.** With `async_insert` on, ClickHouse wrote `INSERT`s that arrived together as one part; now each batch is a part of its own. Raise `ingest.max_batch_bytes` and `ingest.max_batch_wait_ms` for fewer parts. **A batch of exactly the same rows as an earlier one can be dropped**, with a `200` and no line in the log, on a table with block deduplication (a replicated one, or one with `non_replicated_deduplication_window`). It takes rows without a time or an id that tells them apart. With ClickHouse's default settings, 26.6, 26.8 and 26.10 drop such a batch for 0.3.0 too, so nothing changes there. To have such batches stored, set `deduplicate_insert = 'disable'` in the profile, or `insert_deduplicate = 0` on a ClickHouse without that setting.
+3. **Check a proxy between WaveHouse and ClickHouse.** It has to pass on ClickHouse's `X-ClickHouse-*` response headers. Without them WaveHouse sends no rows to ClickHouse 26.8 or later. They wait in the queue, and a `WARN` says so.
+4. **Turn `run_query_in_background` off while two ClickHouse versions answer at one address.** This matters only if the profile turns the setting on, and servers of 26.8 or later and older ones are behind one address, for example during a ClickHouse upgrade. An `INSERT` can then run in the background, and its rows can be lost, as before this release. Until every server is on the newer version, set `run_query_in_background = 0` for the user on the newer servers, or remove the setting from the profile.
+5. **Check clients that write the `/v1/query` body themselves.** A key the query does not have is now refused with `400 unknown field "<key>"`, where it used to be dropped and the rest of the query run: a misspelled `filter` returned every row. So is anything after the query object, and a `time_range` with a `since` or `until` but no `column`. A `time_range` with an `until` and no `since` now applies its `until`, where it used to apply no window at all ([Structured Query](/api#post-v1querytabletable--structured-query)). Both SDKs send only keys the server has.
 
 ## From 0.2.1 to 0.3.0
 

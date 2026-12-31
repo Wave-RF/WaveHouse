@@ -158,9 +158,10 @@ func bodyBytes(msgs []parsedMsg) int {
 	return n
 }
 
-// insert sends one INSERT under timeout and records it: its duration and
-// result, and for a bulk INSERT its row count and its body's bytes. A tenant
-// with no ClickHouse connection makes no request, so it records nothing.
+// insert sends one INSERT under timeout and records it: its duration, with the
+// pool's check where one was due (knowsBackground), and its result, and for a
+// bulk INSERT its row count and its body's bytes. A tenant with no ClickHouse
+// connection makes no request, so it records nothing.
 // cutOff, when not nil, reports after a timeout whether it was the flush's
 // own, its deadline having ended the INSERT ahead of the tenant's timeout
 // (insertBy):
@@ -179,7 +180,7 @@ func (w *IngestWorker) insert(ctx context.Context, tableName string, columns []s
 		err = fmt.Errorf("%w: %w", errFlushDeadline, err)
 		result = retryDeadline
 	default:
-		result = chconn.Classify(err).String()
+		result = insertClass(err).String()
 	}
 	workerMetrics.insertSeconds.Record(ctx, time.Since(start).Seconds(), observability.MetricAttrs(ctx,
 		attribute.String("mode", mode),
