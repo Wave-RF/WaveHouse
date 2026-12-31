@@ -267,7 +267,8 @@ func transportFailure(err error) bool {
 }
 
 // HTTPError is a non-2xx answer from the ClickHouse HTTP interface. Its
-// message keeps the body verbatim — the dead-letter headers carry it.
+// message keeps the body verbatim, or, for the ingest worker's INSERTs, the
+// code, the row and the column (NewInsertError).
 type HTTPError struct {
 	StatusCode int
 	// Code is the ClickHouse exception code, 0 when the response carried
@@ -287,8 +288,10 @@ var bodyCodeRe = regexp.MustCompile(`^Code:\s*(\d+)\.`)
 // taking the exception code from the X-ClickHouse-Exception-Code header, or
 // failing that from the body's "Code: NNN." prefix. The caller closes the
 // body.
-func NewHTTPError(resp *http.Response) *HTTPError {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+func NewHTTPError(resp *http.Response) *HTTPError { return newHTTPError(resp, maxErrorBody) }
+
+func newHTTPError(resp *http.Response, limit int64) *HTTPError {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
 	e := &HTTPError{StatusCode: resp.StatusCode, Body: string(body)}
 	if c, err := strconv.ParseInt(resp.Header.Get("X-ClickHouse-Exception-Code"), 10, 32); err == nil && c > 0 {
 		e.Code = int32(c)

@@ -892,7 +892,7 @@ func (w *IngestWorker) parseMsg(ctx context.Context, m *mq.Message) (parsedMsg, 
 		scope:     envelope.Scope,
 		columns:   envelope.Columns,
 		colSig:    columnSignature(envelope.Columns),
-		row:       envelope.Row,
+		row:       envelope.StoredRow(cells),
 	}, true
 }
 
@@ -1300,7 +1300,7 @@ func (w *IngestWorker) insertToClickHouse(ctx context.Context, tableName string,
 	}()
 
 	if resp.StatusCode >= 300 {
-		return chconn.NewHTTPError(resp)
+		return chconn.NewInsertError(resp, columns)
 	}
 	return nil
 }

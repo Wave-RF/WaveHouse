@@ -239,7 +239,7 @@ func TestNewHTTPError(t *testing.T) {
 		})
 	}
 
-	// The message keeps the body verbatim (the DLQ headers carry it), capped.
+	// The message keeps the body verbatim (a query answers with it), capped.
 	e := readHTTPError(400, nil, "Code: 60. DB::Exception: Unknown table.")
 	assert.Equal(t, "HTTP 400: Code: 60. DB::Exception: Unknown table.", e.Error())
 	long := readHTTPError(500, nil, strings.Repeat("x", 10*maxErrorBody))
