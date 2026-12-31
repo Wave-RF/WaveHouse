@@ -135,12 +135,15 @@ type backoff struct {
 	timeouts int
 }
 
-// timedOut counts one more flush of the table stopped at ClickHouse's time
-// limit, and returns how many there were since one was written (succeed).
-func (b *backoff) timedOut() int {
+// timedOut counts one more failed flush of the table, and returns how many one
+// after the other ClickHouse has stopped at its time limit: none when limit is
+// false, for one that failed in another way.
+func (b *backoff) timedOut(limit bool) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.timeouts++
+	if b.timeouts++; !limit {
+		b.timeouts = 0
+	}
 	return b.timeouts
 }
 

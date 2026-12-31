@@ -165,6 +165,9 @@ func TestFlushTable_UnknownBackgroundSetting(t *testing.T) {
 		assert.Equal(t, step.want, sent(t, rt)[before:], "flush %d", i)
 	}
 	for i, r := range rt.Captured() {
+		u, err := url.Parse(r.URL)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"test_db"}, u.Query()["database"], sent(t, rt)[i])
 		if sent(t, rt)[i] != "check" {
 			assert.Equal(t, "[1]\n[2]\n", string(r.Body), "each INSERT carries the whole batch")
 		}
@@ -562,10 +565,14 @@ func TestFlushTable_EndlessRedirect(t *testing.T) {
 // batch is not split, and its rows stay in the queue.
 func TestFlushTable_WarnsOfAShortTimeLimit(t *testing.T) { //nolint:paralleltest // captures the default logger
 	logs := logtest.Capture(t, slog.LevelWarn)
-	fail := true
+	const stored, limit, other = 0, 159, 210
+	var code int
 	rt := &testutil.MockRoundTripper{Fn: func(*http.Request) (*http.Response, error) {
-		if fail {
-			return chAnswer(408, 159, "Timeout exceeded: elapsed 1000 ms, maximum: 1000 ms. (TIMEOUT_EXCEEDED)"), nil
+		switch code {
+		case limit:
+			return chAnswer(408, code, "Timeout exceeded: elapsed 1000 ms, maximum: 1000 ms. (TIMEOUT_EXCEEDED)"), nil
+		case other:
+			return chAnswer(503, code, "Connection reset by peer. (NETWORK_ERROR)"), nil
 		}
 		return okAnswer(), nil
 	}}
@@ -573,27 +580,30 @@ func TestFlushTable_WarnsOfAShortTimeLimit(t *testing.T) { //nolint:paralleltest
 	now := time.Now()
 	w.now = func() time.Time { return now }
 	for i, step := range []struct {
-		fail  bool
+		code  int
 		warns int // so far
 	}{
-		{true, 0},
-		{true, 0},
-		{true, 1},
-		{true, 1},
-		{true, 1},
-		{true, 2},
-		{true, 2},
-		{false, 2}, // a flush that writes starts the count again
-		{true, 2},
-		{true, 2},
-		{true, 3},
+		{limit, 0},
+		{limit, 0},
+		{limit, 1},
+		{limit, 1},
+		{limit, 1},
+		{limit, 2},
+		{limit, 2},
+		{stored, 2}, // a flush that writes starts the count again
+		{limit, 2},
+		{limit, 2},
+		{other, 2}, // and so does one that fails for another reason
+		{limit, 2},
+		{limit, 2},
+		{limit, 3},
 	} {
-		fail = step.fail
+		code = step.code
 		now = now.Add(testCap) // past any backoff
 		msgs := eventMsgs(t, "events", 2)
 		flush(context.Background(), w, "events", parseAll(t, w, msgs...))
 		wait()
-		if step.fail {
+		if step.code != stored {
 			requireHandedBack(t, msgs)
 		} else {
 			requireAcked(t, msgs)

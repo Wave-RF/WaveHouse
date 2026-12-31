@@ -1012,11 +1012,10 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 			return
 		}
 		class := insertClass(err)
-		if code, _ := chconn.ExceptionCode(err); code == timeoutExceeded {
-			if n := table.timedOut(); n%timeoutsPerWarning == 0 {
-				slog.WarnContext(ctx, "ClickHouse keeps stopping the table's INSERT at its time limit; max_execution_time in the settings profile of the ClickHouse user may be too short for a batch",
-					"tenant", id, "table", tableName, "setting", "max_execution_time", "user", t.Username, "failures_in_a_row", n, "rows", len(unsettled), "error", err)
-			}
+		code, _ := chconn.ExceptionCode(err)
+		if n := table.timedOut(code == timeoutExceeded); n > 0 && n%timeoutsPerWarning == 0 {
+			slog.WarnContext(ctx, "ClickHouse keeps stopping the table's INSERT at its time limit; max_execution_time in the settings profile of the ClickHouse user may be too short for a batch",
+				"tenant", id, "table", tableName, "setting", "max_execution_time", "user", t.Username, "failures_in_a_row", n, "rows", len(unsettled), "error", err)
 		}
 		failed, scope := pool, "ClickHouse"
 		tableScoped := chconn.TableScoped(err)

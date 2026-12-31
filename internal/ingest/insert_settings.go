@@ -100,10 +100,10 @@ func insertClass(err error) chconn.Class {
 
 // askClickHouse sends t a SELECT 1 with runInBackground off, to learn before a
 // row is sent whether ClickHouse answers there, and whether it knows the
-// setting. After an INSERT it is too late to doubt the answer: ClickHouse may
-// have stored the rows.
+// setting, in the database that the INSERTs name. After an INSERT it is too late
+// to doubt the answer: ClickHouse may have stored the rows.
 func (w *IngestWorker) askClickHouse(ctx context.Context, t chconn.Target, timeout time.Duration) (knows bool, err error) {
-	header, err := w.send(ctx, t, url.Values{"query": {checkQuery}, runInBackground: {"0"}}, nil, timeout)
+	header, err := w.send(ctx, t, url.Values{"database": {t.Database}, "query": {checkQuery}, runInBackground: {"0"}}, nil, timeout)
 	var answer *chconn.HTTPError
 	switch {
 	case errors.As(err, &answer) && answer.Code == unknownSetting:

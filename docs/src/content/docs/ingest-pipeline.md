@@ -241,7 +241,7 @@ The answer to an `INSERT` is a success if its status is below `300` and it carri
 
 - **A success with an `X-ClickHouse-Query-Id` or `X-ClickHouse-Summary` header:** the pool's `INSERT`s are sent, with `run_query_in_background = 0`.
 - **`UNKNOWN_SETTING`:** it is a ClickHouse that does not know the setting (those before 26.8 do not, 26.8 and later do) and cannot run an `INSERT` in the background either. The pool's `INSERT`s are sent without it. The exception in the text shows that ClickHouse answers, so the headers may be missing here.
-- **Anything else**, such as an answer without those headers, a redirect, another exception or a lost connection: no row is sent. The rows go back to the queue under the backoff below, and the `WARN` has the reason.
+- **Anything else**, such as an answer without those headers, a `301`, `302` or `303` redirect, another exception or a lost connection: no row is sent. The rows go back to the queue under the backoff below, and the `WARN` has the reason.
 
 If a server refuses the setting on an `INSERT`, because an older one answers at the address by then, it has stored nothing. The worker sends the `INSERT` once more without the setting, and leaves it out for the pool for the next minute.
 
