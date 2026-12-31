@@ -50,7 +50,7 @@ func newTestWorker(rt http.RoundTripper) (*IngestWorker, *testutil.MockPublisher
 	w := &IngestWorker{
 		queue:   pub,
 		failed:  make(chan error, 1),
-		clients: chconn.NewHTTPClients(func(*tls.Config) *http.Client { return &http.Client{Transport: rt} }),
+		clients: chconn.NewHTTPClients(func(*tls.Config) *http.Client { return &http.Client{Transport: checked{rt}} }),
 		cache:   cache,
 		target: func(tenant.ID) chconn.Target {
 			return chconn.Target{URL: "http://test-clickhouse:8123", Username: "test_user", Password: "test_pass", Database: "test_db"}
@@ -61,6 +61,28 @@ func newTestWorker(rt http.RoundTripper) (*IngestWorker, *testutil.MockPublisher
 		consumer: ConsumerSettings{}.withDefaults(),
 	}
 	return w, pub, cache, func() { w.ackWg.Wait() }
+}
+
+// clickHouse answers the worker's check as ClickHouse does, and leaves the
+// INSERTs to h.
+func clickHouse(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("query") == checkQuery {
+			w.Header().Set("X-ClickHouse-Query-Id", "q")
+			return
+		}
+		h(w, r)
+	}
+}
+
+// checked is clickHouse for a RoundTripper.
+type checked struct{ http.RoundTripper }
+
+func (c checked) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Query().Get("query") == checkQuery {
+		return checkedAnswer(), nil
+	}
+	return c.RoundTripper.RoundTrip(req)
 }
 
 // flush is flushTable under the worker's own limits for the batch's tenant,
@@ -282,7 +304,7 @@ func TestStartIngestWorker_EndToEnd(t *testing.T) {
 		bodies []string
 		params []string
 	)
-	chSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	chSrv := httptest.NewServer(clickHouse(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		gotMu.Lock()
 		bodies = append(bodies, string(body))
@@ -370,7 +392,7 @@ func TestStartIngestWorker_StopFunc_RespectsShutdownDeadline(t *testing.T) {
 	// ClickHouse stub that blocks until we say go — keeps the worker's
 	// flush goroutine alive past the stop call.
 	release := make(chan struct{})
-	chSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	chSrv := httptest.NewServer(clickHouse(func(w http.ResponseWriter, _ *http.Request) {
 		<-release
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -1334,7 +1356,7 @@ func TestDispatchLoop_PerTableBatching_NoCrossTableContamination(t *testing.T) {
 		mu          sync.Mutex
 		rowsByTable = map[string]int{}
 	)
-	chSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	chSrv := httptest.NewServer(clickHouse(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		table := r.URL.Query().Get("param_target_table")
 		mu.Lock()
@@ -1428,7 +1450,7 @@ func TestDispatchLoop_PartialBatchWaitsForOwnTrigger(t *testing.T) {
 		mu   sync.Mutex
 		rows int
 	)
-	chSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	chSrv := httptest.NewServer(clickHouse(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		time.Sleep(50 * time.Millisecond)
 		mu.Lock()
@@ -2034,7 +2056,7 @@ func TestDispatchLoop_BatchesPerTenantTable(t *testing.T) {
 		mu     sync.Mutex
 		bodies = map[string]string{}
 	)
-	chSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	chSrv := httptest.NewServer(clickHouse(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		bodies[r.URL.Query().Get("database")] = string(body)
@@ -2169,7 +2191,7 @@ func TestInsertToClickHouse_AppliesTheTenantsDeadline(t *testing.T) {
 // same server is refused by certificate verification.
 func TestInsertToClickHouse_UsesTargetTLS(t *testing.T) {
 	t.Parallel()
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	srv := httptest.NewTLSServer(clickHouse(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	t.Cleanup(srv.Close)
 	pool := x509.NewCertPool()
 	pool.AddCert(srv.Certificate())
@@ -3015,7 +3037,7 @@ func (c haltingConsumer) Halt() {
 // each batch it is given for the replay history.
 func scriptedWorker(t *testing.T, cons mq.Consumer, rec func(string), gate func()) (cancel func(), done <-chan struct{}) {
 	t.Helper()
-	ch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ch := httptest.NewServer(clickHouse(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		rec(fmt.Sprintf("insert %d", strings.Count(string(body), "\n")))
 		if gate != nil {

@@ -26,7 +26,13 @@ has() {
 }
 has app clickhouse/clickhouse-server amazon/dynamodb-local nats redis
 has backends redis valkey/valkey docker.dragonflydb.io/dragonflydb/dragonfly
+has newer-clickhouse clickhouse/clickhouse-server amazon/dynamodb-local
 has e2e clickhouse/clickhouse-server redis
+
+# newer-clickhouse pulls the version the Makefile runs it on, never the pinned one.
+want="clickhouse/clickhouse-server:$(make -n test-integration-newer-clickhouse 2>/dev/null | sed -n 's/.*WAVEHOUSE_TEST_CLICKHOUSE="\([^"]*\)".*/\1/p')"
+got="$("$script" --list newer-clickhouse | grep clickhouse-server)"
+if [ "$got" = "$want" ]; then ok "newer-clickhouse pulls $got"; else fail "newer-clickhouse pulls '$got', the Makefile runs it on $want"; fi
 
 # Every integration part CI runs has a case in the script.
 parts="$(scripts/ci/integration-parts.sh | sed -n 's/^integration-parts=//p' | tr -d '[]"' | tr ',' ' ')"

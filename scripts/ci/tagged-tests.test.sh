@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Behavioral test for scripts/ci/tagged-tests.sh, which picks the tests
-# `make test-integration` runs by build tag: a tagged test it misses is never
+# `make test-integration` runs by build tag or by file: a test it misses is never
 # run, and nothing reports it (#692). Each case builds a throwaway module and
 # checks the selection against `go test -list`, the Go tool's own answer, so a
 # name the selector's pattern would miss fails here. Run by `make verify`
@@ -99,6 +99,21 @@ selects() {
   fi
 }
 
+# selects_file <file> <pkg> <tests...>: the selection runs exactly the tests.
+selects_file() {
+  local file="$1" pkg="$2" re want got
+  shift 2
+  re="$("$script" file "$file" 2>&1)"
+  want="$(printf '%s\n' "$@" | sort)"
+  got="$(lists integration "$re" "$pkg")"
+  if [ "$got" = "$want" ]; then
+    printf '  ok   file %-20s %s\n' "$file" "$(paste -sd' ' - <<<"$got")"
+  else
+    printf '  FAIL file %-20s want [%s], got [%s] from %s\n' "$file" "$(paste -sd' ' - <<<"$want")" "$(paste -sd' ' - <<<"$got")" "$re" >&2
+    fails=$((fails + 1))
+  fi
+}
+
 # refuses <args...>: must exit non-zero and print no selection.
 refuses() {
   local out
@@ -130,6 +145,11 @@ selects pure
 refuses run integration ./unit
 refuses run integration ./helpers
 refuses run integration
+selects_file mixed/a_test.go mixed TestNATS_One TestBrandNewPrefix Test_underscore Test
+selects_file mixed/x_test.go mixed TestExternal FuzzTagged
+refuses file helpers/h_test.go
+refuses file mixed/no_such_test.go
+refuses file
 check ok ./mixed ./pure ./helpers
 check ok ./...
 check fail ./mixed ./helpers

@@ -4,7 +4,7 @@
 # own job with no ci.yml edit, and cannot be left out of CI. Prints, for
 # $GITHUB_OUTPUT (ci.yml's `changes` job):
 #
-#   integration-parts=["app","backends"]          the integration job's matrix
+#   integration-parts=["app","backends",...]      the integration job's matrix
 #   integration-fragments=coverage-integration-app,...
 #   integration-producers=Integration tests (app),...
 #

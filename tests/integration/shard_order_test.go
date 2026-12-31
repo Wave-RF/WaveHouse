@@ -44,6 +44,10 @@ type insertLog struct {
 func (l *insertLog) server(t *testing.T, proc string, gate func(table string)) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-ClickHouse-Query-Id", "q")
+		if r.URL.Query().Get("query") == "SELECT 1" { // the worker's check
+			return
+		}
 		table := r.URL.Query().Get("param_target_table")
 		var seqs []int
 		sc := bufio.NewScanner(r.Body)

@@ -197,7 +197,7 @@ func TestIngestTraceContinuity_EndToEnd(t *testing.T) {
 
 	emb := testutil.NewEmbeddedMQ(t, 4*1024*1024)
 	var inserts atomic.Int32
-	chSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	chSrv := httptest.NewServer(clickHouse(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		inserts.Add(1)
 		w.WriteHeader(http.StatusOK)

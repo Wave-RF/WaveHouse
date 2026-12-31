@@ -109,8 +109,11 @@ type IngestWorker struct {
 	// meets an unavailable ClickHouse is handed back to the MQ for a delayed
 	// redelivery, and every table on that pool waits out the same backoff.
 	backoffs backoffs
-	// now reads the clock for the backoffs and the flush deadlines; nil is
-	// time.Now (tests set it).
+	// background is what each pool's ClickHouse last said of runInBackground
+	// (knowsBackground).
+	background backgroundAnswers
+	// now reads the clock for the backoffs, those answers and the flush
+	// deadlines; nil is time.Now (tests set it).
 	now func() time.Time
 
 	// wg tracks the dispatch loop; ackWg tracks backgrounded DoubleAck goroutines.
@@ -314,8 +317,10 @@ func StartIngestWorker(
 // interface: a transport tuned for high-throughput inserts, with the
 // target's TLS config for an https target. It sets no Timeout: every
 // request carries its tenant's insert deadline (Limits.InsertTimeout, in
-// insertToClickHouse), and a client-wide one would cap every tenant sharing
-// the client at one value.
+// send), and a client-wide one would cap every tenant sharing the client at one
+// value. It follows a redirect only where the INSERT goes on as it is (307,
+// 308): after a 301, 302 or 303, net/http sends a GET without the rows, whose 200
+// would say nothing about them.
 func ingestHTTPClient(tlsCfg *tls.Config) *http.Client {
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -332,7 +337,15 @@ func ingestHTTPClient(tlsCfg *tls.Config) *http.Client {
 		MaxIdleConnsPerHost:   100,
 		MaxConnsPerHost:       100,
 	}
-	return &http.Client{Transport: transport}
+	return &http.Client{Transport: transport, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+		if next.Method != http.MethodPost {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 10 { // net/http's own limit, which a CheckRedirect replaces
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}}
 }
 
 // waitOrDeadline returns nil once wg drains, or ctx.Err() if ctx fires first
@@ -897,7 +910,7 @@ func (w *IngestWorker) parseMsg(ctx context.Context, m *mq.Message) (parsedMsg, 
 
 // flushTable inserts one table's batch into ClickHouse, then (on success) kicks
 // off cache invalidation + backgrounded acks via handleSuccess. On bulk failure
-// it asks what the failure was (chconn.Classify):
+// it asks what the failure was (insertClass):
 //
 //   - ClickHouse REJECTED the batch — it read it and refused something in it:
 //     row-by-row isolation. Each row that re-inserts cleanly is acked, each
@@ -998,7 +1011,13 @@ func (w *IngestWorker) flushTable(ctx context.Context, tableName string, msgs []
 			w.retryLater(ctx, tableName, unsettled, 0, retryDeadline)
 			return
 		}
-		class := chconn.Classify(err)
+		class := insertClass(err)
+		if code, _ := chconn.ExceptionCode(err); code == timeoutExceeded {
+			if n := table.timedOut(); n%timeoutsPerWarning == 0 {
+				slog.WarnContext(ctx, "ClickHouse keeps stopping the table's INSERT at its time limit; max_execution_time in the settings profile of the ClickHouse user may be too short for a batch",
+					"tenant", id, "table", tableName, "setting", "max_execution_time", "user", t.Username, "failures_in_a_row", n, "rows", len(unsettled), "error", err)
+			}
+		}
 		failed, scope := pool, "ClickHouse"
 		tableScoped := chconn.TableScoped(err)
 		if tableScoped {
@@ -1145,7 +1164,7 @@ func (w *IngestWorker) flushGroup(ctx context.Context, tableName string, group [
 		w.handleSuccess(ctx, tableName, group)
 		return nil, nil
 	}
-	if errors.Is(err, errFlushDeadline) || chconn.Classify(err) != chconn.Rejected && (len(group) == 1 || !chconn.Splittable(err)) {
+	if errors.Is(err, errFlushDeadline) || insertClass(err) != chconn.Rejected && (len(group) == 1 || !chconn.Splittable(err)) {
 		return group, err
 	}
 
@@ -1160,7 +1179,7 @@ func (w *IngestWorker) flushGroup(ctx context.Context, tableName string, group [
 		switch {
 		case singleErr == nil:
 			w.handleSuccess(ctx, tableName, []parsedMsg{pm})
-		case errors.Is(singleErr, errFlushDeadline), chconn.Classify(singleErr) != chconn.Rejected:
+		case errors.Is(singleErr, errFlushDeadline), insertClass(singleErr) != chconn.Rejected:
 			// The flush is out of time, or ClickHouse cannot take this row now
 			// — it went away mid-isolation, or a split batch's failure was the
 			// server's after all: this row and the rest were never judged, so
@@ -1201,9 +1220,11 @@ func (w *IngestWorker) retryLater(ctx context.Context, tableName string, msgs []
 }
 
 // insertToClickHouse writes one group as a single INSERT naming columns
-// explicitly, so the positional rows land in the right slots, under timeout
-// (0 is none) from the request to the end of the response. Callers group by
-// column list first: a batch spanning two lists cannot share one statement.
+// explicitly, so the positional rows land in the right slots, once ClickHouse
+// has answered the pool's check (knowsBackground). Each request has all of
+// timeout (0 is none), so the check leaves the INSERT no less of it. Callers
+// group by column list first: a batch spanning two lists cannot share one
+// statement.
 func (w *IngestWorker) insertToClickHouse(ctx context.Context, tableName string, columns []string, msgs []parsedMsg, timeout time.Duration) (err error) {
 	var buf bytes.Buffer
 	for _, m := range msgs {
@@ -1233,11 +1254,6 @@ func (w *IngestWorker) insertToClickHouse(ctx context.Context, tableName string,
 	ctx, span := otel.Tracer(tracerName).Start(ctx, insertSpanName, insertSpanOptions(t, tableName, len(msgs))...)
 	defer span.End()
 	defer func() { recordSpanError(span, err) }()
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
 	q := url.Values{}
 	q.Set("database", t.Database)
 	q.Set("param_target_table", tableName)
@@ -1257,9 +1273,38 @@ func (w *IngestWorker) insertToClickHouse(ctx context.Context, tableName string,
 	// on 26.6.3: omitted key → default; explicit null → NULL at both settings.
 	q.Set("input_format_null_as_default", "1")
 
-	req, err := http.NewRequestWithContext(ctx, "POST", t.URL+"?"+q.Encode(), &buf)
+	for name, value := range insertSettings {
+		q.Set(name, value)
+	}
+	knows, err := w.knowsBackground(ctx, t, timeout)
 	if err != nil {
-		return fmt.Errorf("failed to create http request: %w", err)
+		return err
+	}
+	if knows {
+		q.Set(runInBackground, "0")
+	}
+	_, err = w.send(ctx, t, q, buf.Bytes(), timeout)
+	if code, _ := chconn.ExceptionCode(err); knows && code == unknownSetting {
+		// An older server answers at the address by now. It has stored nothing.
+		w.background.remember(keyOf(t, ""), false, w.clock())
+		q.Del(runInBackground)
+		_, err = w.send(ctx, t, q, buf.Bytes(), timeout)
+	}
+	return err
+}
+
+// send posts one statement to t, with body as its data, and returns the headers
+// of the answer, with a *chconn.HTTPError unless it is a success. timeout (0 is
+// none) runs from the request to the end of the answer.
+func (w *IngestWorker) send(ctx context.Context, t chconn.Target, q url.Values, body []byte, timeout time.Duration) (http.Header, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", t.URL+"?"+q.Encode(), bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create http request: %w", err)
 	}
 	// The configured headers first, so WaveHouse's own win over a
 	// same-named one.
@@ -1274,7 +1319,7 @@ func (w *IngestWorker) insertToClickHouse(ctx context.Context, tableName string,
 	// TODO: future optimization: could build list for cache invalidation here while waiting on the network request
 	resp, err := w.clients.For(t).Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		// _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -1282,10 +1327,13 @@ func (w *IngestWorker) insertToClickHouse(ctx context.Context, tableName string,
 		_ = resp.Body.Close()
 	}()
 
-	if resp.StatusCode >= 300 {
-		return chconn.NewHTTPError(resp)
+	// A statement that fails after its 200 went out says so in the exception
+	// code. No success has a text that reads as one, and one that is cut short
+	// stays a success: under insertSettings it comes once the rows are stored.
+	if answer := chconn.NewHTTPError(resp); resp.StatusCode >= 300 || answer.Code != 0 {
+		return resp.Header, answer
 	}
-	return nil
+	return resp.Header, nil
 }
 
 // errNoTarget marks noTargetError's failures.

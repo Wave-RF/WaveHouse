@@ -891,6 +891,8 @@ test: test-unit
 # The integration suite runs in parts, each a target of its own:
 #   app       tests/integration: the wired app against ClickHouse
 #   backends  the shared cache and external NATS backends' own suites
+#   newer-clickhouse  tests/integration's settings-profile tests once more, on a
+#             ClickHouse that knows a setting the suite's pinned one does not
 # CI runs each part as a job of its own, reading the list from
 # INTEGRATION_PARTS (scripts/ci/integration-parts.sh); test-integration runs
 # them all at once. A part only collects coverage into $(COV_INT)/data, which
@@ -898,7 +900,7 @@ test: test-unit
 # with integration-tagged tests belongs to a part: check-integration-parts,
 # which each part runs first, fails on one left out, and on a part listed
 # without a target or a target left out of the list.
-INTEGRATION_PARTS := app backends
+INTEGRATION_PARTS := app backends newer-clickhouse
 INTEGRATION_APP_PKGS     := ./tests/integration/...
 # natsspike pins the nats-server behavior the external NATS topology rests on,
 # so a server bump that changes it fails here; beside internal/cache it adds
@@ -913,6 +915,13 @@ INTEGRATION_MQ_PKG := ./internal/mq
 # packages from that check too.
 INTEGRATION_PKGS_app      = $(INTEGRATION_APP_PKGS)
 INTEGRATION_PKGS_backends = $(INTEGRATION_BACKEND_PKGS) $(INTEGRATION_MQ_PKG)
+# newer-clickhouse covers no package: it runs one file of the app part's. Tests in
+# that file skip on the ClickHouse pinned in tests/integration/setup_test.go, which
+# has no run_query_in_background (new in 26.8). On the version named here a skip
+# is a failure. Remove the part once the pin itself knows the setting.
+INTEGRATION_PKGS_newer-clickhouse =
+INTEGRATION_NEWER_CLICKHOUSE := 26.8.34.13
+INTEGRATION_NEWER_CLICKHOUSE_FILE := ./tests/integration/ingest_profile_test.go
 
 .PHONY: test-integration
 test-integration: go-mod-download ## Run Go integration tests + render coverage + gate threshold (requires Docker)
@@ -948,6 +957,17 @@ test-integration-backends: go-mod-download check-integration-parts ## Integratio
 		GOCOVERDIR="$(CURDIR)/$(COV_INT)/data" go tool gotestsum --format $(GOTESTSUM_FMT) -- \
 		-tags="integration $(TAGS)" -timeout 240s -coverpkg=./... -race -count=1 \
 		-run "$$run" $(INTEGRATION_MQ_PKG) $(ARGS) \
+		-args -test.gocoverdir="$(CURDIR)/$(COV_INT)/data"
+
+.PHONY: test-integration-newer-clickhouse
+test-integration-newer-clickhouse: go-mod-download check-integration-parts ## Integration part: the settings-profile tests on a newer ClickHouse (requires Docker)
+	@printf "$(CYAN)==> Running Integration Tests (newer-clickhouse, $(INTEGRATION_NEWER_CLICKHOUSE))...$(RESET)\n"
+	@mkdir -p $(COV_INT)/data
+	@run="$$(scripts/ci/tagged-tests.sh file $(INTEGRATION_NEWER_CLICKHOUSE_FILE))" && \
+		WAVEHOUSE_TEST_CLICKHOUSE="$(INTEGRATION_NEWER_CLICKHOUSE)" \
+		GOCOVERDIR="$(CURDIR)/$(COV_INT)/data" go tool gotestsum --format $(GOTESTSUM_FMT) -- \
+		-tags="integration $(TAGS)" -timeout 240s -coverpkg=./... -race -count=1 -parallel 8 \
+		-run "$$run" $(dir $(INTEGRATION_NEWER_CLICKHOUSE_FILE)) $(ARGS) \
 		-args -test.gocoverdir="$(CURDIR)/$(COV_INT)/data"
 
 # test-e2e starts ClickHouse + bin/wavehouse-cov via the orchestrator under
