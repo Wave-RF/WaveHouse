@@ -84,6 +84,9 @@ const (
 	// jsErrStreamNotMatch is the server's answer to a publish whose subject
 	// is held by a stream other than the one it expected.
 	jsErrStreamNotMatch jetstream.ErrorCode = 10060
+	// jsErrMessageTooLarge is its answer to a publish over the stream's
+	// max_msg_size.
+	jsErrMessageTooLarge jetstream.ErrorCode = 10054
 )
 
 // ExternalNATS is the Broker over an operator-owned NATS cluster (see
@@ -131,6 +134,9 @@ type ExternalNATS struct {
 	// historyMaxAge is the history stream's max_age as last read: the windows
 	// are checked again when a re-check reads a different one.
 	historyMaxAge atomic.Int64
+	// ingestMax is the smallest max_msg_size among the partitions as last
+	// read, 0 when none sets one.
+	ingestMax atomic.Int64
 
 	// perms is every publish the server refused the connection, which the
 	// topology check probes the user's shard durable permissions against.
@@ -240,7 +246,7 @@ func NewNATS(ctx context.Context, cfg NATSConfig) (*ExternalNATS, error) {
 		slog.Warn("mq: nats topology: "+f.String(), "component", "nats")
 	}
 	e.topologyOK.Store(true)
-	if err := e.readHistory(ctx); err != nil {
+	if err := errors.Join(e.readHistory(ctx), e.readIngestMax(ctx)); err != nil {
 		e.nc.Close()
 		return nil, err
 	}
@@ -495,6 +501,9 @@ func (e *ExternalNATS) recheck() {
 	if err := e.readHistory(ctx); err != nil {
 		slog.Warn("mq: read the nats history stream", "component", "nats", "error", err)
 	}
+	if err := e.readIngestMax(ctx); err != nil {
+		slog.Warn("mq: read the nats ingest streams' max_msg_size", "component", "nats", "error", err)
+	}
 	was := e.topologyOK.Swap(len(faults) == 0)
 	switch {
 	case len(faults) > 0:
@@ -502,6 +511,32 @@ func (e *ExternalNATS) recheck() {
 	case !was:
 		slog.Info("mq: nats topology matches again", "component", "nats")
 	}
+}
+
+// readIngestMax reads the partitions' max_msg_size, which a record is held to
+// (ingestLimit). A failed read leaves the last one.
+func (e *ExternalNATS) readIngestMax(ctx context.Context) error {
+	var smallest int64
+	for _, name := range e.partitions {
+		s, err := e.js.Stream(ctx, name)
+		if err != nil {
+			return fmt.Errorf("stream %s: %w", name, err)
+		}
+		if limit := int64(s.CachedInfo().Config.MaxMsgSize); limit > 0 && (smallest == 0 || limit < smallest) {
+			smallest = limit
+		}
+	}
+	e.ingestMax.Store(smallest)
+	return nil
+}
+
+// ingestLimit is the largest message that every partition takes.
+func (e *ExternalNATS) ingestLimit() int64 {
+	limit := e.nc.MaxPayload()
+	if smallest := e.ingestMax.Load(); smallest > 0 {
+		limit = min(limit, smallest)
+	}
+	return limit
 }
 
 // readHistory reads the history stream's max_age, and checks every tenant's
@@ -686,6 +721,9 @@ func (e *ExternalNATS) publish(ctx context.Context, kind, subj, stream string, e
 	}
 	observability.InjectHeaders(spanCtx, headers)
 	msg.Header = nats.Header(headers)
+	if err := fitsIngest(kind, msg, e.ingestLimit()); err != nil {
+		return err
+	}
 	// WithMsgID overwrites the header, so a caller's idempotency key must be
 	// the id itself; otherwise a fresh one keeps this publish's retries one.
 	id := headers.Get(idempotencyHeader)
@@ -758,7 +796,7 @@ func (e *ExternalNATS) publishError(stream string, err error) error {
 		errors.Is(err, nats.ErrReconnectBufExceeded) || errors.Is(err, nats.ErrDisconnected) {
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
-	return err
+	return tooLarge(err)
 }
 
 // lostTopology records a topology fault found between checks.

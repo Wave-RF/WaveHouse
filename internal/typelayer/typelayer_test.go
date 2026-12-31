@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -270,6 +271,60 @@ func TestRender_BindsThroughTheStrictCast(t *testing.T) {
 	// rendered the same way.
 	expr, _ = renderExpr(t, tbl, Predicate{Column: "id_plus", Op: "=", Values: []string{"8"}})
 	assert.Equal(t, "`id_plus` = "+chsql.StrictInt("{p0:String}", "UInt16"), expr)
+}
+
+// TestRender_BindsEveryValueAsText: whatever the column's type and the operator,
+// a value is a String parameter, and a list's values Strings or one
+// Array(String).
+func TestRender_BindsEveryValueAsText(t *testing.T) {
+	t.Parallel()
+	columns := []struct{ typ, value string }{
+		{"String", "acme"},
+		{"LowCardinality(String)", "acme"},
+		{"Bool", "true"},
+		{"Int64", "7"},
+		{"Float64", "2.5"},
+		{"Decimal(18, 2)", "2.50"},
+		{"Date", "2026-06-21"},
+		{"Nullable(Date)", "2026-06-21"},
+		{"Date32", "2026-06-21"},
+		{"DateTime", "2026-06-21 04:00:00"},
+		{"DateTime64(3)", "2026-06-21 04:00:00.123"},
+		{"UUID", "6f1c3a52-0d0e-4a53-9a43-0d6e2c1b7f10"},
+		{"IPv4", "192.0.2.1"},
+	}
+	schema := &discovery.TableSchema{Name: "bound"}
+	for i, c := range columns {
+		schema.Columns = append(schema.Columns, discovery.Column{
+			Name: fmt.Sprintf("c%d", i), Type: c.typ, IsNullable: strings.HasPrefix(c.typ, "Nullable("), Position: uint64(i + 1),
+		})
+	}
+	eng := testEngine(t, schema)
+	tbl, err := eng.Table(tenant.Default, "bound")
+	require.NoError(t, err)
+	defer tbl.Release()
+
+	parameter := regexp.MustCompile(`\{[^}]*\}`)
+	for i, c := range columns {
+		for _, op := range []string{"=", "!=", ">", "<", ">=", "<=", "in"} {
+			values := []string{c.value}
+			if op == "in" {
+				values = append(values, c.value)
+			}
+			expr, params := renderExpr(t, tbl, Predicate{Column: fmt.Sprintf("c%d", i), Op: op, Values: values})
+			assert.NotContains(t, expr, c.value, "%s %s", c.typ, op)
+			require.NotEmpty(t, params, "%s %s", c.typ, op)
+			bound := make(map[string]bool)
+			for _, p := range parameter.FindAllString(expr, -1) {
+				name, typ, _ := strings.Cut(strings.Trim(p, "{}"), ":")
+				bound[name] = true
+				if op != "in" || typ != "Array(String)" {
+					assert.Equal(t, "String", typ, "%s %s: %s", c.typ, op, expr)
+				}
+			}
+			assert.Len(t, bound, len(params), "%s %s: %s", c.typ, op, expr)
+		}
+	}
 }
 
 // TestRender_QuotesEveryIdentifier: a column whose name is a reserved word is

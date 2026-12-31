@@ -692,3 +692,18 @@ func anUnackedEventHoldsBackOnlyItself(t *testing.T, h Harness) {
 
 	assert.Equal(t, []string{"stuck"}, replay(t, b, topic, time.Time{}), "an acked event nothing recorded is gone with its ack")
 }
+
+// An event larger than the broker takes is refused with mq.ErrTooLarge, on the
+// ingest queue and the dedupe stage: it was not accepted, and the queue goes on
+// taking others.
+func tooLarge(t *testing.T, h Harness) {
+	b := h.New(t)
+	topic := mq.Topic{Tenant: Acme, Table: "large"}
+	large := make([]byte, 2<<20) // a NATS server takes 1 MiB by default
+	require.ErrorIs(t, b.Publish(ctx(t), topic, large), mq.ErrTooLarge)
+	require.ErrorIs(t, b.Dedupe().Publish(ctx(t), topic, large), mq.ErrTooLarge)
+	// One size for both, with room for the headers that either gets.
+	require.ErrorIs(t, b.Publish(ctx(t), topic, large[:1<<20-100]), mq.ErrTooLarge)
+	require.ErrorIs(t, b.Dedupe().Publish(ctx(t), topic, large[:1<<20-100]), mq.ErrTooLarge)
+	publish(t, b, topic, "x")
+}

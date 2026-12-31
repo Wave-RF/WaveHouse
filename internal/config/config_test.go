@@ -40,7 +40,7 @@ func TestLoad_Defaults(t *testing.T) {
 	assert.Equal(t, 8080, cfg.Server.Port)
 	assert.Equal(t, 10, cfg.Server.ShutdownTimeout)
 	assert.Equal(t, 0, cfg.ClickHouse.MaxTotalConns, "no connection ceiling by default")
-	assert.Equal(t, Ingest{ParseTimeout: 30 * time.Second, MaxParseTimeout: 5 * time.Minute}, cfg.Ingest)
+	assert.Equal(t, Ingest{ParseTimeout: time.Minute, MaxParseTimeout: 5 * time.Minute}, cfg.Ingest)
 	assert.Empty(t, cfg.ClickHouse.ChtypesCache, "the SDK's own cache by default")
 	assert.True(t, cfg.ClickHouse.ChtypesAutofetch, "a missing line is fetched by default")
 	assert.Nil(t, cfg.ClickHouse.ChtypesBases(), "the SDK's own registry by default")

@@ -4,6 +4,7 @@ package mq
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,4 +91,49 @@ func TestExternalNATS_DedupeStage_Full(t *testing.T) {
 	f.shrink(t, "WH_DEDUPE", 1)
 	err := e.Dedupe().Publish(t.Context(), Topic{Tenant: "acme", Table: "events"}, []byte("staged"))
 	require.ErrorIs(t, err, ErrQueueFull)
+}
+
+// A record is held to the partitions' max_msg_size, the smallest and as it is now, on
+// the dedupe stage too, though its stream takes more, and at the same size with the
+// longest id and with none: what the stage takes, a partition takes from the dedupe
+// worker too, with an idempotency key and a trace.
+func TestExternalNATS_DedupeStage_IngestLimit(t *testing.T) {
+	t.Parallel()
+	f := shippedFixture(t)
+	e := f.broker(t, nil)
+	topic := Topic{Tenant: "acme", Table: "events"}
+	record := make([]byte, 100<<10)
+	require.NoError(t, e.Dedupe().Publish(t.Context(), topic, record))
+
+	limit := func(p int, size int32) {
+		s, err := f.admin.Stream(t.Context(), shippedPartition(p))
+		require.NoError(t, err)
+		cfg := s.CachedInfo().Config
+		cfg.MaxMsgSize = size
+		_, err = f.admin.UpdateStream(t.Context(), cfg)
+		require.NoError(t, err)
+	}
+	for p := range 4 {
+		limit(p, 96<<10)
+	}
+	limit(2, 64<<10)
+	e.recheck()
+	require.ErrorIs(t, e.Dedupe().Publish(t.Context(), topic, record), ErrTooLarge)
+
+	const largest = 64<<10 - headerRoom
+	onward := topicIn(t, "acme", 2, 4, 8)
+	for _, id := range []string{"42", strings.Repeat("4", 1400)} {
+		require.NoError(t, e.Dedupe().Publish(t.Context(), topic, record[:largest], WithHeader("Wh-Dedupe-Id", id)))
+		require.ErrorIs(t, e.Dedupe().Publish(t.Context(), topic, record[:largest+1], WithHeader("Wh-Dedupe-Id", id)), ErrTooLarge)
+	}
+	require.NoError(t, e.Publish(t.Context(), onward, record[:largest]))
+	require.ErrorIs(t, e.Publish(t.Context(), onward, record[:largest+1]), ErrTooLarge)
+	require.NoError(t, e.Publish(t.Context(), onward, record[:largest], WithIdempotencyKey(strings.Repeat("a", 32)), WithHeader("Traceparent", strings.Repeat("b", 55))))
+	require.ErrorIs(t, e.Publish(t.Context(), onward, record[:64<<10]), ErrTooLarge)
+
+	for p := range 4 {
+		limit(p, -1)
+	}
+	e.recheck()
+	require.NoError(t, e.Dedupe().Publish(t.Context(), topic, record))
 }

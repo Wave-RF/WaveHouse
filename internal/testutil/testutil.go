@@ -148,15 +148,19 @@ func mockDDL(t *discovery.TableSchema) string {
 	return b.String()
 }
 
-// UTCRow is a driver.Row stub answering Refresh's single-string probes with
-// "UTC" — for any mock driver.Conn that must satisfy the schema-refresh path
+// UTCRow is a driver.Row stub answering Refresh's one-value probes with "UTC", or with
+// true — for any mock driver.Conn that must satisfy the schema-refresh path
 // without caring which probe it is answering.
 type UTCRow struct{ driver.Row }
 
 func (UTCRow) Scan(dest ...any) error {
 	if len(dest) == 1 {
-		if s, ok := dest[0].(*string); ok {
-			*s = "UTC"
+		switch d := dest[0].(type) {
+		case *string:
+			*d = "UTC"
+			return nil
+		case *bool:
+			*d = true
 			return nil
 		}
 	}

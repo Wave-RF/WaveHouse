@@ -9,6 +9,7 @@ import (
 
 	"github.com/wave-rf/chtypes/go/v2/chtypes"
 
+	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/pkg/chsql"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
@@ -93,9 +94,19 @@ type roleDefault struct{ name, typ, value string }
 // Defaults value its column cannot read, from Ingest. An error from resolving
 // the base table itself is Table's *Unavailable.
 func (e *Engine) RoleTable(id tenant.ID, table string, shape RoleShape) (*Table, error) {
+	return e.roleTableOf(id, table, shape, nil)
+}
+
+// roleTableOf is RoleTable for the table compiled from schema (Schema), and
+// ErrRecompiled once it is another one; nil is any.
+func (e *Engine) roleTableOf(id tenant.ID, table string, shape RoleShape, schema *discovery.TableSchema) (*Table, error) {
 	base, err := e.Table(id, table)
 	if err != nil {
 		return nil, err
+	}
+	if schema != nil && base.schema != schema {
+		base.Release()
+		return nil, ErrRecompiled
 	}
 	if shape.identity() {
 		return base, nil // still read-locked; the caller's Release covers it
@@ -157,6 +168,7 @@ func (t *Table) view(shape RoleShape) (*Table, error) {
 		tenant:      t.tenant,
 		inputs:      inputs,
 		c:           t.c,
+		schema:      t.schema,
 		cols:        t.cols,
 		role:        v,
 	}, nil

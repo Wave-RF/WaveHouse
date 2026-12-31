@@ -89,6 +89,11 @@ type TableSchema struct {
 	// Timezone is the server's default zone (SchemaRegistry.ServerTimezone), in
 	// which ClickHouse reads a DateTime column that names none.
 	Timezone string `json:"-"`
+	// ObjectsAsText is set where the tenant's ClickHouse user has
+	// input_format_json_try_infer_named_tuples_from_objects off. The server's own setting
+	// decides how an object without a declared type is typed: the ingest worker does not
+	// send it, so the type layer has to know it.
+	ObjectsAsText bool `json:"-"`
 }
 
 // ColumnNames returns the table's column names in their discovered order
@@ -180,6 +185,8 @@ type SchemaRegistry struct {
 	// guarded by mu. ClickHouse reads zone-less timestamps in it, so the type
 	// layer has to parse in the same zone or it answers about another instant.
 	serverTZ string
+	// objectsAsText is TableSchema.ObjectsAsText from the same Refresh, guarded by mu.
+	objectsAsText bool
 	// onRefresh are the hooks a successful Refresh runs with what it
 	// published; registered before the first Refresh, guarded by mu.
 	onRefresh []RefreshHook
@@ -316,6 +323,11 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 	if err := conn.QueryRow(ctx, "SELECT version()").Scan(&serverVersion); err != nil {
 		return fmt.Errorf("query server version: %w", err)
 	}
+	// As this user, so with whatever its settings profile says (ObjectsAsText).
+	var objectsAsTuples bool
+	if err := conn.QueryRow(ctx, "SELECT getSetting('input_format_json_try_infer_named_tuples_from_objects')").Scan(&objectsAsTuples); err != nil {
+		return fmt.Errorf("query how the server types objects: %w", err)
+	}
 
 	rows, err := conn.Query(ctx,
 		`SELECT table, name, type, default_kind, default_expression, position
@@ -339,7 +351,7 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 		}
 		ts, ok := tables[tableName]
 		if !ok {
-			ts = &TableSchema{Name: tableName, Timezone: tzName}
+			ts = &TableSchema{Name: tableName, Timezone: tzName, ObjectsAsText: !objectsAsTuples}
 			tables[tableName] = ts
 		}
 		col := Column{
@@ -381,10 +393,11 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 	}
 	sr.publishedGen = gen
 	sr.mu.Lock()
-	prev, prevVersion, prevTZ := sr.tables, sr.serverVersion, sr.serverTZ
+	prev, prevVersion, prevTZ, prevAsText := sr.tables, sr.serverVersion, sr.serverTZ, sr.objectsAsText
 	sr.tables = tables
 	sr.serverVersion = serverVersion
 	sr.serverTZ = tzName
+	sr.objectsAsText = !objectsAsTuples
 	hooks := sr.onRefresh
 	sr.mu.Unlock()
 	// Under publishMu, so no other refresh marks it loaded in between; the
@@ -397,11 +410,12 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 	attrs := []slog.Attr{
 		slog.Any("tenant", sr.tenant), slog.Int("tables", len(tables)),
 		slog.String("server_tz", tzName), slog.String("server_version", serverVersion),
+		slog.Bool("objects_as_text", !objectsAsTuples),
 	}
 	level := slog.LevelDebug
 	if first {
 		level = slog.LevelInfo
-	} else if added, removed, changed := schemaChanges(prev, tables); len(added)+len(removed)+len(changed) > 0 || serverVersion != prevVersion || tzName != prevTZ {
+	} else if added, removed, changed := schemaChanges(prev, tables); len(added)+len(removed)+len(changed) > 0 || serverVersion != prevVersion || tzName != prevTZ || prevAsText == objectsAsTuples {
 		level = slog.LevelInfo
 		for _, a := range []struct {
 			key   string

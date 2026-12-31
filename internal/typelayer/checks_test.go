@@ -308,7 +308,7 @@ func TestIngestChecks_RefusedBatchExportsNothing(t *testing.T) {
 	expr, params, ok := tbl.render(preds)
 	require.True(t, ok)
 	f, _ := tbl.filterFor(expr, params)
-	res, err := tbl.export(FormatJSONEachRow, body, InsertSettings(), nil, f)
+	res, err := exportFrom(tbl.c.schema, FormatJSONEachRow, body, tbl.withInference(InsertSettings(), false), nil, f)
 	require.NoError(t, err)
 	require.Equal(t, chtypes.Rejected, res.Outcome)
 	require.Empty(t, res.Payload)
@@ -472,7 +472,7 @@ func BenchmarkIngest_OneHandle(b *testing.B) {
 
 	b.Run("serial", func(b *testing.B) {
 		for range b.N {
-			if _, err := tbl.export(FormatJSONEachRow, raw, settings, nil, nil); err != nil {
+			if _, err := exportFrom(tbl.c.schema, FormatJSONEachRow, raw, tbl.withInference(settings, false), nil, nil); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -480,7 +480,7 @@ func BenchmarkIngest_OneHandle(b *testing.B) {
 	b.Run("parallel", func(b *testing.B) {
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				if _, err := tbl.export(FormatJSONEachRow, raw, settings, nil, nil); err != nil {
+				if _, err := exportFrom(tbl.c.schema, FormatJSONEachRow, raw, tbl.withInference(settings, false), nil, nil); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -498,8 +498,8 @@ func TestCompileSettings_NoFilterDeclinedSetting(t *testing.T) {
 	lib, srv := boundLib(eng, tenant.Default), serverOf(eng, tenant.Default)
 	stmt, err := createTable(lib, []colDecl{{Name: "id", Type: "UInt32"}, {Name: "tenant", Type: "String"}})
 	require.NoError(t, err)
-	c, cause := compileTable(lib, srv, stmt)
-	require.Empty(t, cause)
+	c, err := compileStatement(lib, srv, stmt)
+	require.NoError(t, err)
 	defer c.close()
 
 	d, err := c.schema.Describe()

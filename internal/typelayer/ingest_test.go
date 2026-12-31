@@ -149,22 +149,66 @@ func TestIngest_NoErrorRecovery(t *testing.T) {
 	assert.Contains(t, skippedDecline(chtypes.BatchResult{Unconsumed: []chtypes.Span{{}}}), "recovering from an error")
 }
 
-// TestBatchCause: a batch that was not accepted is described by its own
-// cause, never by ExportDeclined, which for it only says nothing was exported.
-func TestBatchCause(t *testing.T) {
+// TestDeclineCause: a body chtypes did not answer for is described by the
+// reason, the column a record may supply and the record, never by its text or by
+// ExportDeclined, which for such a batch only says nothing was exported.
+func TestDeclineCause(t *testing.T) {
+	t.Parallel()
 	row := uint64(2)
-	assert.Equal(t, "server-dependent function hostName (reason server-dependent-function, code -2, at record 3)",
-		batchCause(chtypes.BatchResult{
-			Outcome: chtypes.Unsupported, ErrCode: -2, ErrMsg: "server-dependent function hostName",
-			Reason: "server-dependent-function", RefusedAt: chtypes.RefusedAtRow, RefusedRow: &row,
+	tbl := &Table{WireColumns: []string{"id", "who", "d", "v"}, inputs: []string{"id", "who", "d"}, c: &compiled{desc: []chtypes.Column{
+		{Name: "id"},
+		{Name: "who", DefaultExpr: "concat('constvalue', currentUser())"},
+		{Name: "d", DefaultExpr: "upper(who)"},
+		{Name: "v", DefaultExpr: "hostName()"},
+		{Name: "m", DefaultExpr: "rand()"},
+	}}}
+	for _, tt := range []struct {
+		msg, want string
+	}{
+		{"DEFAULT currentuser() is non-deterministic: 'constvalue'", `reason r, column "who", at record 4099`},
+		{"its DEFAULT reads column who, whose DEFAULT is refused (DEFAULT currentuser() …)", `reason r, column "who", at record 4099`},
+		{"DEFAULT hostname() is the server's", "reason r, at record 4099"}, // v: not the role's
+		{"DEFAULT rand() draws", "reason r, at record 4099"},               // m: computed
+		{"column constvalue is odd", "reason r, at record 4099"},
+	} {
+		assert.Equal(t, tt.want, tbl.declineCause(chtypes.BatchResult{
+			Outcome: chtypes.Unsupported, ErrCode: -2, ErrMsg: tt.msg, Reason: "r", RefusedAt: chtypes.RefusedAtRow, RefusedRow: &row,
 			ExportDeclined: "only a fully accepted batch exports bytes",
-		}, 0))
-	assert.Equal(t, "cannot answer (at row 4099) (at record 4099)",
-		batchCause(chtypes.BatchResult{
-			Outcome: chtypes.Unsupported, ErrMsg: "cannot answer (at row 3)", RefusedAt: chtypes.RefusedAtRow, RefusedRow: &row,
-		}, 4096), "counted from the body's first record")
-	assert.Equal(t, "batch unsupported (at call)",
-		batchCause(chtypes.BatchResult{Outcome: chtypes.Unsupported, RefusedAt: chtypes.RefusedAtCall}, 0))
+		}, 4096), tt.msg)
+	}
+	assert.Equal(t, "outcome unsupported, for the body as a whole",
+		tbl.declineCause(chtypes.BatchResult{Outcome: chtypes.Unsupported, ErrCode: -2, RefusedAt: chtypes.RefusedAtCall}, 0))
+	assert.Equal(t, "code 6", declineID(chtypes.Rejected, "", 6))
+}
+
+// TestOnlyAcceptedIsAccepted: every other outcome, one this build does not know
+// included, publishes nothing, whether it is the batch's or one row's.
+func TestOnlyAcceptedIsAccepted(t *testing.T) {
+	t.Parallel()
+	line := []byte(`[1]`)
+	tbl := &Table{WireColumns: []string{"id"}, c: &compiled{source: &sourceColumns{}}}
+	batch := func(whole, row chtypes.Outcome) Batch {
+		res := chtypes.BatchResult{
+			Outcome: whole, Rows: []chtypes.RowResult{{Outcome: row}}, ExportColumns: tbl.WireColumns,
+			Payload: line, Spans: []*chtypes.Span{{Len: uint64(len(line))}},
+		}
+		return tbl.batch(&cursor{format: FormatJSONEachRow}, line, res, &checkState{}, 1)
+	}
+	require.True(t, batch(chtypes.Accepted, chtypes.Accepted).Rows[0].Accepted)
+	for _, outcome := range []chtypes.Outcome{
+		chtypes.AcceptedPoisoned, chtypes.Rejected, chtypes.Skipped, chtypes.Unsupported, "unknown(9)", "",
+	} {
+		t.Run(string(outcome), func(t *testing.T) {
+			t.Parallel()
+			whole := batch(outcome, chtypes.Accepted)
+			assert.NotEmpty(t, whole.Declined, "the batch's outcome")
+			assert.Empty(t, whole.Rows)
+			row := batch(chtypes.Accepted, outcome).Rows[0]
+			assert.False(t, row.Accepted, "a row's outcome")
+			assert.True(t, row.Declined)
+			assert.Nil(t, row.Line)
+		})
+	}
 }
 
 // TestIngest_ComputedColumnsAreRefused: a record naming a MATERIALIZED or
@@ -432,9 +476,36 @@ func TestInsertSettings_ReturnsAFreshMap(t *testing.T) {
 	a["wait_for_async_insert"] = "1"
 	assert.NotContains(t, InsertSettings(), "wait_for_async_insert")
 	assert.Equal(t, map[string]string{
-		"async_insert":                 "0",
-		"date_time_input_format":       "best_effort",
-		"input_format_null_as_default": "1",
+		"allow_simdjson": "1",
+		"allow_special_bool_values_inside_variant": "0",
+		"async_insert":                "0",
+		"date_time_input_format":      "best_effort",
+		"date_time_overflow_behavior": "ignore",
+		"input_format_json_defaults_for_missing_elements_in_named_tuple":         "1",
+		"input_format_json_ignore_unknown_keys_in_named_tuple":                   "1",
+		"input_format_json_empty_as_default":                                     "0",
+		"input_format_json_infer_array_of_dynamic_from_array_of_different_types": "1",
+		"input_format_json_infer_incomplete_types_as_strings":                    "1",
+		"input_format_json_map_as_array_of_tuples":                               "0",
+		"input_format_json_max_depth":                                            "1000",
+		"input_format_json_named_tuples_as_objects":                              "1",
+		"input_format_json_read_arrays_as_strings":                               "1",
+		"input_format_json_read_bools_as_numbers":                                "1",
+		"input_format_json_read_bools_as_strings":                                "1",
+		"input_format_json_read_numbers_as_strings":                              "1",
+		"input_format_json_read_objects_as_strings":                              "1",
+		"input_format_json_try_infer_numbers_from_strings":                       "0",
+		"input_format_null_as_default":                                           "1",
+		"min_insert_block_size_rows":                                             "1048449",
+		"min_insert_block_size_bytes":                                            "268402944",
+		"input_format_try_infer_dates":                                           "1",
+		"input_format_try_infer_datetimes":                                       "1",
+		"input_format_try_infer_datetimes_only_datetime64":                       "0",
+		"input_format_try_infer_integers":                                        "1",
+		"input_format_try_infer_variants":                                        "0",
+		"schema_inference_make_columns_nullable":                                 "3",
+		"schema_inference_make_json_columns_nullable":                            "0",
+		"type_json_allow_duplicated_key_with_literal_and_nested_object":          "1",
 	}, InsertSettings())
 }
 

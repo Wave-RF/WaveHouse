@@ -174,6 +174,9 @@ func TestRowFilterStream_DifferentialAgainstClickHouse(t *testing.T) {
 			constants: []string{"2026-06-21 04:00:00", "2026-06-21 04:00:01"},
 		},
 	}
+	for _, ddl := range []string{"Dynamic", "Variant(Bool, Date, Float64, Int64, String)", "Variant(Float64, String)", "Array(Dynamic)"} {
+		shapes = append(shapes, inferredShapes(ddl)...)
+	}
 
 	// One row under test per (shape, payload), and one policy for the whole
 	// corpus: on each shape's table, a role per (constant, operator) cell
@@ -205,6 +208,11 @@ func TestRowFilterStream_DifferentialAgainstClickHouse(t *testing.T) {
 			}
 			anyStored = true
 			line := rowFilterStoredLine(t, table, uint32(i))
+			if sh.inferred {
+				var err error
+				line, err = json.Marshal([]any{i, payload})
+				require.NoError(t, err)
+			}
 			rows = append(rows, diffRow{
 				shape: sh.name, intType: sh.intType, table: table, id: uint32(i), payload: payload,
 				columns: []string{"id", "v"}, line: line, stored: rowFilterStoredInt(t, sh.intType, line),
@@ -513,11 +521,36 @@ var intInSets = [][]string{
 // declared here rather than derived with chsql.IntegerType, so a regression in
 // that derivation shows up as a wrong answer instead of a skipped oracle.
 type diffShape struct {
+	inferred  bool // the line is the payload as inserted
 	name      string
 	ddl       string
 	intType   string
 	payloads  []any
 	constants []string
+}
+
+// inferredShapes are of a column that types a value by its text. ClickHouse
+// writes the float 20.0 as 20, so their row is the one the worker inserts, not
+// one read back: with the text of a published row (20) and with the client's own
+// (20.0), which an event does not always carry, the stream must judge what is
+// stored. Each payload has a table of its own, since a query fails on any row
+// that its constant cannot be compared with.
+func inferredShapes(ddl string) []diffShape {
+	var shapes []diffShape
+	for i, payload := range []any{
+		json.Number("20"), json.Number("20.0"), json.Number("20.5"), json.Number("-0.0"),
+		json.Number("1e20"), json.Number("100000000000000000000"), json.Number("18446744073709551615"),
+		"inf", "20", "text", "2021-01-01", "9999-12-31T23:59:59Z", true,
+	} {
+		if strings.HasPrefix(ddl, "Array") {
+			payload = []any{payload}
+		}
+		shapes = append(shapes, diffShape{
+			name: fmt.Sprintf("%s_%d", ddl, i), ddl: ddl, inferred: true, payloads: []any{payload},
+			constants: []string{"20", "20.0", "19", "21.5", "1e20", "100000000000000000000", "inf", "text", "2021-01-01", "true", "", "0", "[20]", "['20']"},
+		})
+	}
+	return shapes
 }
 
 // intShape is a differential shape for one integer type: a row at each edge of

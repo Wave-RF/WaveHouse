@@ -552,7 +552,7 @@ func TestInsertToClickHouse_HTTPError_ReturnsBody(t *testing.T) {
 		Fn: func(_ *http.Request) (*http.Response, error) {
 			return &http.Response{
 				StatusCode: http.StatusBadRequest,
-				Body:       io.NopCloser(bytes.NewBufferString("Code: 60. DB::Exception: Unknown table.")),
+				Body:       io.NopCloser(bytes.NewBufferString("Code: 60. DB::Exception: Table db.missing_table does not exist. (UNKNOWN_TABLE) (version 26.8.34.13 (official build))\n")),
 			}, nil
 		},
 	}
@@ -563,7 +563,7 @@ func TestInsertToClickHouse_HTTPError_ReturnsBody(t *testing.T) {
 	}, 0)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "HTTP 400")
-	assert.Contains(t, err.Error(), "Unknown table")
+	assert.Contains(t, err.Error(), "Table db.missing_table does not exist. (UNKNOWN_TABLE)")
 }
 
 func TestInsertToClickHouse_500Error(t *testing.T) {
@@ -3476,4 +3476,25 @@ func TestTableBatcher_ARowHeldPastTheDeadlineIsHandedBack(t *testing.T) {
 	wait()
 	assert.Zero(t, rt.Hits(), "no INSERT is sent")
 	assert.Equal(t, int32(3), naked.Load(), "every row goes back to the queue")
+}
+
+// TestFlushTable_InsertsTheSourceText: a cell the envelope carries a source for
+// goes to ClickHouse as the client wrote it, and rows with and without one
+// share an INSERT.
+func TestFlushTable_InsertsTheSourceText(t *testing.T) {
+	t.Parallel()
+	rt := &testutil.MockRoundTripper{}
+	w, _, _, wait := newTestWorker(rt)
+	message := func(row, source string) *testutil.MockMessage {
+		return &testutil.MockMessage{
+			MsgTopic: mq.Topic{Tenant: tenant.Default, Table: "events"},
+			MsgData:  []byte(`{"table_name":"events","scope":"","received_timestamp":"t","format":"JSONCompactEachRow","columns":["id","v"],"row":` + row + source + `}`),
+		}
+	}
+	flush(context.Background(), w, "events", parseAll(t, w, message(`[1,20]`, `,"source":{"v":20.0}`), message(`[2,20]`, ``)))
+	wait()
+
+	captured := rt.Captured()
+	require.Len(t, captured, 1)
+	assert.Equal(t, "[1,20.0]\n[2,20]\n", string(captured[0].Body))
 }

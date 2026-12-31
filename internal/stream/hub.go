@@ -297,7 +297,7 @@ func (h *Hub) Broadcast(topic mq.Topic, raw []byte) {
 		// evaluate visibility per subscriber. Predicates read the full event row (a
 		// filter may key on a column the role can't SELECT), not the projected columns.
 		if !prepared {
-			view, prepErr = h.rowEvaluator().Prepare(topic.Tenant, ev.evt.TableName, ev.evt.Columns, ev.evt.Row)
+			view, prepErr = h.rowEvaluator().Prepare(topic.Tenant, ev.evt.TableName, ev.evt.Columns, ev.stored())
 			prepared = true
 		}
 		for _, sub := range rb.bucket.Snapshot() {
@@ -378,7 +378,7 @@ func (h *Hub) withhold(id tenant.ID, table, role, reason string) {
 // eventView is one published event decoded once per Broadcast: cells, the raw
 // JSON value at each envelope column position, sliced positionally into the
 // outgoing frame so a value's bytes are never re-encoded. The row-filter reads
-// the ORIGINAL positional bytes (ev.evt.Row) through the type layer rather than
+// the ORIGINAL positional bytes (stored) through the type layer rather than
 // any decoding done here — the parse that decides visibility is ClickHouse's own.
 //
 // raw and decoded carry the legacy no-policy passthrough: a payload that is not
@@ -391,6 +391,10 @@ type eventView struct {
 	usable  bool // ...and it declares a known format whose columns and row pair
 	cells   []json.RawMessage
 }
+
+// stored is the row a row filter reads: what the table holds, which is
+// evt.Row but for the cells the envelope's Source carries.
+func (ev *eventView) stored() json.RawMessage { return ev.evt.StoredRow(ev.cells) }
 
 // newEventView decodes raw once for the whole fan-out. The envelope's own fields
 // decode with UseNumber so nothing in it is rounded, and the row's cells are kept
@@ -538,7 +542,7 @@ func (h *Hub) ReplayProjector(id tenant.ID, role string, sub *Subscriber) func(r
 			// visibility question — and it is closed immediately, because the
 			// gap-fill loop can run for thousands of events.
 			admitted := func() bool {
-				view, err := h.rowEvaluator().Prepare(id, ev.evt.TableName, ev.evt.Columns, ev.evt.Row)
+				view, err := h.rowEvaluator().Prepare(id, ev.evt.TableName, ev.evt.Columns, ev.stored())
 				if view != nil {
 					// Deferred: the view holds the table's read lock, which a
 					// panic in rowAdmitted must not leave held.

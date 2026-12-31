@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -234,6 +235,19 @@ func TestRefresh_ServerVersionQueryFails(t *testing.T) {
 	assert.NotNil(t, sr.Get("clicks"), "a failed refresh must not clear the prior schemas")
 }
 
+// TestRefresh_ObjectsQueryFails: with no word on how the server types objects, nothing
+// is published, since the type layer could then answer otherwise than the server.
+func TestRefresh_ObjectsQueryFails(t *testing.T) {
+	t.Parallel()
+	conn := &fakeConn{
+		columns:    []fakeColumn{{table: "clicks", name: "id", chType: "String", position: 1}},
+		objectsErr: errors.New("code: 115, unknown setting"),
+	}
+	sr := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
+	require.ErrorContains(t, sr.Refresh(context.Background()), "query how the server types objects")
+	assert.Nil(t, sr.Get("clicks"))
+}
+
 // TestRefresh_TablesQueryFails: system.tables is part of the same refresh, so a
 // failure there keeps the prior cache instead of publishing DDL-less schemas.
 func TestRefresh_TablesQueryFails(t *testing.T) {
@@ -278,6 +292,8 @@ type fakeConn struct {
 	tz              string                // SELECT timezone() answer; "" ⇒ "UTC"
 	version         string                // SELECT version() answer; "" ⇒ "24.1.1.1"
 	versionErr      error                 // non-nil ⇒ the version() probe fails
+	objectsAsText   bool                  // the server's setting that types objects is off
+	objectsErr      error                 // non-nil ⇒ reading that setting fails
 	columns         []fakeColumn          // system.columns rows served on success; nil ⇒ none
 	iterErr         error                 // rows.Err() after the served rows; nil ⇒ clean iteration
 	tables          [][2]string           // system.tables rows: {name, create_table_query}
@@ -315,7 +331,7 @@ func (c *fakeConn) Query(ctx context.Context, q string, args ...any) (driver.Row
 	return &emptyRows{}, nil
 }
 
-// QueryRow answers the SELECT timezone() (#372) and SELECT version() probes
+// QueryRow answers the SELECT timezone() (#372), version() and getSetting() probes
 // Refresh issues before the system.columns query; errsThenSuccess sequencing
 // stays keyed on Query.
 func (c *fakeConn) QueryRow(ctx context.Context, q string, _ ...any) driver.Row {
@@ -331,14 +347,20 @@ func (c *fakeConn) QueryRow(ctx context.Context, q string, _ ...any) driver.Row 
 		}
 		return scalarRow{val: "24.1.1.1"}
 	}
+	if strings.Contains(q, "getSetting(") {
+		if c.objectsErr != nil {
+			return scalarRow{err: c.objectsErr}
+		}
+		return scalarRow{val: strconv.FormatBool(!c.objectsAsText)}
+	}
 	if c.tz != "" {
 		return scalarRow{val: c.tz}
 	}
 	return scalarRow{val: "UTC"}
 }
 
-// scalarRow answers a one-column probe (timezone(), version()) with a string,
-// or with a canned error.
+// scalarRow answers a one-column probe (timezone(), version(), getSetting()) with a
+// string or the bool it spells, or with a canned error.
 type scalarRow struct {
 	driver.Row
 	val string
@@ -350,9 +372,14 @@ func (r scalarRow) Scan(dest ...any) error {
 		return r.err
 	}
 	if len(dest) == 1 {
-		if s, ok := dest[0].(*string); ok {
-			*s = r.val
+		switch d := dest[0].(type) {
+		case *string:
+			*d = r.val
 			return nil
+		case *bool:
+			var err error
+			*d, err = strconv.ParseBool(r.val)
+			return err
 		}
 	}
 	return errors.New("unexpected scalar probe scan")
@@ -1199,9 +1226,11 @@ func TestRefresh_LogsAtInfoOnlyOnLoadOrChange(t *testing.T) {
 	require.NoError(t, sr.Refresh(ctx))
 	conn.tz = "Europe/Berlin"
 	require.NoError(t, sr.Refresh(ctx))
+	conn.objectsAsText = true
+	require.NoError(t, sr.Refresh(ctx))
 
 	lines := refreshLines(t, buf)
-	require.Len(t, lines, 5)
+	require.Len(t, lines, 6)
 	assert.Equal(t, "INFO", lines[0]["level"], "first load")
 	assert.NotContains(t, lines[0], "tables_added", "a first load lists no tables")
 	assert.Equal(t, "DEBUG", lines[1]["level"], "nothing changed")
@@ -1219,6 +1248,11 @@ func TestRefresh_LogsAtInfoOnlyOnLoadOrChange(t *testing.T) {
 	assert.Equal(t, "INFO", lines[4]["level"], "server time zone changed")
 	assert.Equal(t, "UTC", lines[4]["previous_server_tz"])
 	assert.Equal(t, "Europe/Berlin", lines[4]["server_tz"])
+
+	assert.Equal(t, "INFO", lines[5]["level"], "another typing of objects")
+	assert.Equal(t, false, lines[4]["objects_as_text"])
+	assert.Equal(t, true, lines[5]["objects_as_text"])
+	assert.True(t, sr.Get("clicks").ObjectsAsText)
 }
 
 func TestSchemaChanges(t *testing.T) {
@@ -1336,7 +1370,7 @@ func TestRefresh_SendsTraceContext(t *testing.T) {
 
 	spans := rec.Ended()
 	require.Len(t, spans, 1)
-	require.Len(t, sent, 4, "timezone, version, system.columns, system.tables")
+	require.Len(t, sent, 5, "timezone, version, getSetting, system.columns, system.tables")
 	for _, sc := range sent {
 		assert.Equal(t, spans[0].SpanContext(), sc)
 	}

@@ -1886,3 +1886,53 @@ func TestHub_PruneEvictsTheTenantsNoLongerServed(t *testing.T) {
 	assert.False(t, evicted(globex), "globex is still served")
 	assert.Equal(t, 1, hub.Len(acmeClicks), "evicted, not removed: the handler removes it")
 }
+
+// TestHub_RowFilter_ReadsTheStoredRow: a filter answers for the value the table
+// holds, the client's own text of a cell where the envelope carries it, live and
+// in a replay, while the frame shows the row as ClickHouse wrote it. 1e20 is
+// written 100000000000000000000, which a Dynamic column reads as a string, and
+// that compares with 20 the other way round.
+func TestHub_RowFilter_ReadsTheStoredRow(t *testing.T) {
+	t.Parallel()
+	const row = `[1,100000000000000000000]`
+	claim := new("{{ jwt.v }}")
+	tests := []struct {
+		name, source string
+		filter       policy.Filter
+		want         bool
+	}{
+		{"stored text, less", ``, policy.Filter{Lt: claim}, true},
+		{"stored text, greater", ``, policy.Filter{Gt: claim}, false},
+		{"stored float, less", `,"source":{"v":1e20}`, policy.Filter{Lt: claim}, false},
+		{"stored float, greater", `,"source":{"v":1e20}`, policy.Filter{Gt: claim}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			hub := chtypesHub(t, staticPolicy(&policy.Policy{Tables: map[string]policy.TablePolicy{
+				"readings": {"viewer": {Select: &policy.SelectPermissions{Filter: map[string]policy.Filter{"v": tt.filter}}}},
+			}}), nil, chtypesTable("readings", col("id", "UInt8"), col("v", "Dynamic")))
+			topic := topicOf("readings")
+			raw := []byte(`{"table_name":"readings","received_timestamp":"t","format":"JSONCompactEachRow","columns":["id","v"],"row":` + row + tt.source + `}`)
+			claims := jwtClaims(t, map[string]any{"v": "20"})
+
+			sub := NewSubscriber(claims, nil)
+			hub.Add(topic, "viewer", sub)
+			hub.Broadcast(topic, raw)
+			var live, replayed []Frame
+			for len(sub.Frames()) > 0 {
+				live = append(live, <-sub.Frames())
+			}
+			replayed = hub.ReplayProjector(tenant.Default, "viewer", NewSubscriber(claims, nil))(raw)
+			for _, frames := range [][]Frame{live, replayed} {
+				if !tt.want {
+					assert.Empty(t, frames)
+					continue
+				}
+				require.Len(t, frames, 2, "the schema and the row")
+				assert.Contains(t, string(frames[1].Data), row)
+				assert.NotContains(t, string(frames[1].Data), "1e20")
+			}
+		})
+	}
+}

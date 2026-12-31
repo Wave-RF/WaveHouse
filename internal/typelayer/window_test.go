@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -110,9 +111,10 @@ func windowBodies() []struct {
 	// partial, quoted, with a types row, and a names-only one followed by data
 	// rows that are type names, which a window starting at one must not read
 	// as a types row.
-	var reCSV, partCSV, typedCSV, namesCSV, reTSV, partTSV, typedTSV, namesTSV strings.Builder
+	var reCSV, partCSV, spacedCSV, typedCSV, namesCSV, reTSV, partTSV, typedTSV, namesTSV strings.Builder
 	reCSV.WriteString("s,id,t\n")
 	partCSV.WriteString("\"s\" , id\r\n")
+	spacedCSV.WriteString("\"t\" , \"s\"\t,\"id\" \n")
 	typedCSV.WriteString("s,id\nString,UInt32\n")
 	namesCSV.WriteString("s\n")
 	reTSV.WriteString("s\tid\tt\n")
@@ -122,6 +124,7 @@ func windowBodies() []struct {
 	for i := 1; i <= 23; i++ {
 		fmt.Fprintf(&reCSV, "v%d,%d,2024-01-01 00:00:00\n", i, i)
 		fmt.Fprintf(&partCSV, "\"v%d\",%d\r\n", i, i)
+		fmt.Fprintf(&spacedCSV, "2024-01-01 00:00:00 , \"b%d\" ,%d\n", i, i)
 		fmt.Fprintf(&typedCSV, "v%d,%d\n", i, i)
 		fmt.Fprintf(&reTSV, "v%d\t%d\t2024-01-01 00:00:00\n", i, i)
 		fmt.Fprintf(&partTSV, "v%d\t%d\n", i, i)
@@ -192,6 +195,8 @@ func windowBodies() []struct {
 		{"tsv names refused late", FormatTSVWithNames, false, "s\tid\n" + "a\t1\nb\t2\nc\t3\nd\tx\n"},
 		{"csv reordered header", FormatCSV, false, reCSV.String()},
 		{"csv partial quoted header", FormatCSV, false, partCSV.String()},
+		{"csv quoted header with space", FormatCSV, false, spacedCSV.String()},
+		{"csv names, quoted with space", FormatCSVWithNames, false, spacedCSV.String()},
 		{"csv names and types header", FormatCSV, false, typedCSV.String()},
 		{"csv names header, type-name data", FormatCSV, false, namesCSV.String()},
 		{"tsv reordered header", FormatTSV, false, reTSV.String()},
@@ -358,46 +363,122 @@ func TestIngest_DeclineNamesTheBodysRecord(t *testing.T) {
 			body := strings.Repeat(line, record-1) + `{"page":"/b"}` + "\n" + strings.Repeat(line, 10_000-record)
 			b, err := tbl.Ingest(FormatJSONEachRow, []byte(body))
 			require.NoError(t, err)
-			assert.Contains(t, b.Declined, fmt.Sprintf("at record %d)", record))
+			assert.Equal(t, fmt.Sprintf(`reason non-reproducible-expression, column "sid", at record %d`, record), b.Declined)
 			assert.Empty(t, b.Rows)
 		})
 	}
 }
 
 // TestIngest_UncuttableBodyIsReadUnderAMemoryLimit: a body that cannot be cut
-// is read in one call, which chtypes declines rather than hold many windows'
-// values at once.
+// is read in one call, which either answers every record or is declined at its
+// memory limit with none, also after windows that were answered.
 func TestIngest_UncuttableBodyIsReadUnderAMemoryLimit(t *testing.T) {
 	t.Parallel()
-	eng := testEngine(t, windowTable())
-	tbl, err := eng.Table(tenant.Default, "win")
-	require.NoError(t, err)
-	t.Cleanup(tbl.Release)
-	for _, tt := range []struct {
-		name    string
-		records int
-		want    string // in Declined; "" when the body is answered
-	}{
-		{"a window's worth", 4096, ""},
-		{"many windows' worth", 1_000_000, "memory limit"}, // the macOS build holds over 200,000
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			c, err := newCursor(FormatJSONEachRow, IngestOptions{}, []byte(strings.Repeat(`{"id":1,"s":"x"}`+"\n", tt.records)))
-			require.NoError(t, err)
-			c.whole = true
-			b, err := tbl.ingestNext(c, nil)
-			require.NoError(t, err)
-			assert.True(t, c.done)
-			if tt.want == "" {
-				assert.Len(t, b.Rows, tt.records)
-				assert.Empty(t, b.Declined)
-				return
+	onEachLine(t, windowTable().Columns, func(t *testing.T, eng *Engine, _ string) {
+		tbl, err := eng.Table(tenant.Default, "src")
+		require.NoError(t, err)
+		t.Cleanup(tbl.Release)
+		for _, tt := range []struct {
+			name            string
+			records, before int
+			want            string // in Declined; "" when the body is answered
+		}{
+			{"a window's worth", 4096, 0, ""},
+			{"many windows' worth", 1_000_000, 0, "reason call-memory-budget"}, // the macOS build holds over 200,000
+			{"many windows' worth after a window", 1_000_000, 1, "reason call-memory-budget"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				c, err := newCursor(FormatJSONEachRow, IngestOptions{}, []byte(strings.Repeat(`{"id":1,"s":"x"}`+"\n", tt.records)))
+				require.NoError(t, err)
+				for range tt.before {
+					b, err := tbl.ingestNext(c, nil)
+					require.NoError(t, err)
+					require.NotEmpty(t, b.Rows)
+					require.False(t, c.done)
+				}
+				c.whole = true
+				b, err := tbl.ingestNext(c, nil)
+				require.NoError(t, err)
+				assert.True(t, c.done)
+				if tt.want == "" {
+					assert.Len(t, b.Rows, tt.records)
+					assert.Empty(t, b.Declined)
+					return
+				}
+				assert.Contains(t, b.Declined, tt.want)
+				assert.Empty(t, b.Rows)
+			})
+		}
+	})
+}
+
+// cutBodies are the shapes a body can have in each format, whole and broken:
+// every one starts from these, and TestIngest_EveryBodyCanBeCut breaks them.
+var cutBodies = map[Format][]string{
+	FormatJSONEachRow: {
+		"{\"id\":1,\"s\":\"a\"}\n{\"id\":2,\"s\":\"]\"}\n{\"id\":3,\"s\":\"},{\"}\n",
+		"{\"id\":1,\"s\":\"a\"},{\"id\":2}\r\n\r\n {\"id\":3,\n\"s\":\"\\n\"};{\"id\":4}",
+		"[{\"id\":1,\"s\":\"a\"},{\"id\":2,\"s\":\"[\"},\n{\"id\":3}]",
+		" \n[ {\"id\":1} , {\"id\":2,\"s\":\"é\"} , {\"id\":3} ] \n",
+		"\ufeff{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n", "\ufeff[{\"id\":1},{\"id\":2},{\"id\":3}]", " \ufeff[{\"id\":1},{\"id\":2}]",
+		"[]", "[[{\"id\":1}],[{\"id\":2}]]", "[{\"id\":1}]\n[{\"id\":2}]\n{\"id\":3}", "{}\n{}\n{}", "", "\n\n",
+	},
+	FormatCSV: {
+		"1,a\n2,b\n3,c\n", "1,\"a\nb\"\r\n2,\"\"\"\"\r\n3,\"x,y\"", "\ufeff1,a\n2,b\n", "id,s\n1,a\n2,b\n3,c\n", "s,id\nUInt64,String\n1,a\n", "\n1,a\n\n2,b\n", "[1,a]\n2,[\n", "",
+	},
+	FormatTSV: {
+		"1\ta\n2\tb\n3\tc\n", "1\ta\\\nb\n2\t\\N\r\n3\t\\\\\n", "\ufeff1\ta\n2\tb\n", "id\ts\n1\ta\n2\tb\n", "\n1\ta\n\n2\tb\n", "[\t{\n1\t]", "",
+	},
+	FormatCSVWithNames: {"id,s\n1,a\n2,b\n3,c\n", "\"s\",\"id\"\r\n\"a\nb\",1\r\nc,2\r\nd,3", "\ufeffid,s\n1,a\n2,b\n", "id\n1\n2\n3\n", "id,s\n", "id", ""},
+	FormatTSVWithNames: {"id\ts\n1\ta\n2\tb\n3\tc\n", "s\tid\r\na\\\nb\t1\r\nc\t2\r\n", "\ufeffid\ts\n1\ta\n2\tb\n", "id\n1\n2\n3\n", "id\ts\n", "id", ""},
+}
+
+// TestIngest_EveryBodyCanBeCut: no body, however broken, leads the walk to read
+// its rest in one call, which only a build that places no records would.
+func TestIngest_EveryBodyCanBeCut(t *testing.T) {
+	t.Parallel()
+	pieces := []string{"\n", "\r", "\ufeff", "[", "]", "{", "}", ",", ";", "\"", "'", "\\", "\t", " ", "\x00", "\xff", "null", "{}", "1", "[]"}
+	onEachLine(t, windowTable().Columns[:2], func(t *testing.T, eng *Engine, _ string) {
+		tbl, err := eng.Table(tenant.Default, "src")
+		require.NoError(t, err)
+		t.Cleanup(tbl.Release)
+		windows := []Limits{{Bytes: 1 << 30, Records: 2}, {Bytes: 1, Records: 1 << 30}, {Bytes: 24, Records: 3}}
+		var bodies, calls int
+		walk := func(format Format, body string) {
+			bodies++
+			for _, lim := range windows {
+				c, err := newCursor(format, IngestOptions{Window: lim}, []byte(body))
+				require.NoError(t, err)
+				for !c.done {
+					b, err := tbl.ingestNext(c, nil)
+					calls++
+					require.NoError(t, err)
+					require.False(t, c.whole, "%s, windows %+v: %q", format, lim, body)
+					if b.Refused != nil || b.Declined != "" {
+						break
+					}
+				}
 			}
-			assert.Contains(t, b.Declined, tt.want)
-			assert.Empty(t, b.Rows)
-		})
-	}
+		}
+		rnd := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // G404: not security-sensitive
+		for _, format := range slices.Sorted(maps.Keys(cutBodies)) {
+			for _, body := range cutBodies[format] {
+				walk(format, body)
+				for range 60 {
+					broken := body
+					for range 1 + rnd.IntN(3) {
+						i := rnd.IntN(len(broken) + 1)
+						j := min(len(broken), i+rnd.IntN(4)*rnd.IntN(2))
+						broken = broken[:i] + pieces[rnd.IntN(len(pieces))] + broken[j:]
+					}
+					walk(format, broken)
+				}
+			}
+		}
+		windows = []Limits{defaultLimits}
+		walk(FormatJSONEachRow, strings.Repeat(" ", defaultLimits.Bytes+1)+"["+strings.Repeat(`{"id":1},`, defaultLimits.Records)+`{"id":2}]`)
+		t.Logf("%d bodies, %d windows", bodies, calls)
+	})
 }
 
 // TestCursor_FitCapsRecordsByColumns: a window's records are the limits'
@@ -845,14 +926,14 @@ func TestCallAnswer(t *testing.T) {
 		declined string
 		want     error // nil: no error
 	}{
-		{"unsupported is a decline", &chtypes.UnsupportedError{CallError: call}, "no such thing (reason option-not-implemented)", nil},
+		{"unsupported is a decline", &chtypes.UnsupportedError{CallError: call}, "reason option-not-implemented", nil},
 		{"a schema error is a refused call", &chtypes.SchemaError{CallError: call}, "", ErrCallRefused},
 		{"a usage error is a refused call", &chtypes.UsageError{CallError: call}, "", ErrCallRefused},
 		{"a role's refusal stays one", refused, "", refused},
 		{"a library fault stays one", internal, "", internal},
 	}
 	for _, tt := range tests {
-		b, err := callAnswer(tt.err)
+		b, err := (&Table{c: &compiled{}}).callAnswer(tt.err)
 		assert.Equal(t, tt.declined, b.Declined, tt.name)
 		if tt.want == nil {
 			require.NoError(t, err, tt.name)
@@ -860,5 +941,103 @@ func TestCallAnswer(t *testing.T) {
 		}
 		require.ErrorIs(t, err, tt.want, tt.name)
 		require.ErrorIs(t, err, tt.err, "%s: the cause is kept", tt.name)
+		assert.NotContains(t, err.Error(), "no such thing", "%s: but not its message", tt.name)
 	}
+}
+
+// TestIngest_SpacedHeader: the space after a quoted name is not the name's, so no
+// record after the first window goes to other columns and no header becomes a record.
+func TestIngest_SpacedHeader(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: []discovery.Column{
+		{Name: "a", Type: "String", Position: 1}, {Name: "b", Type: "String", Position: 2}, {Name: "j", Type: "JSON", Position: 3},
+	}})
+	const many = 4096 + 10 // into a second window
+	records := strings.Repeat(`B,A,"{""x"":[1,""y"",2.0]}"`+"\n", many)
+	for _, format := range []Format{FormatCSV, FormatCSVWithNames} {
+		b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, format, IngestOptions{}, []byte(`"b" , "a" , "j"`+"\n"+records))
+		require.NoError(t, err)
+		require.Nil(t, b.Refused)
+		require.Empty(t, b.Declined)
+		require.Len(t, b.Rows, many)
+		for i, r := range b.Rows {
+			require.Equal(t, `["A","B",{"x":[1,"y",2]}]`, strings.ReplaceAll(string(r.Line), " ", ""), "format %v, record %d: %s", format, i+1, r.Message)
+			require.Equal(t, `{"x":[1,"y",2.0]}`, string(r.Source["j"]))
+		}
+	}
+}
+
+// TestShortHeader: a header is read again for every record judged by itself, so what
+// a client pads it with must not be.
+func TestShortHeader(t *testing.T) {
+	t.Parallel()
+	pad := strings.Repeat(" ", 1<<18)
+	for _, tt := range []struct {
+		format     Format
+		head, want string
+	}{
+		{FormatCSVWithNames, "id,j\n", "id,j\n"},
+		{FormatCSVWithNames, pad + "id" + pad + "," + pad + `"j ""x"` + "\r\n", `"id","j ""x"` + "\r\n"},
+		{FormatCSV, "\xEF\xBB\xBF" + strings.Repeat("\n", 100) + "id,j\nUInt32,JSON\n", `"id","j"` + "\n" + `"UInt32","JSON"` + "\n"},
+		{FormatCSV, "\"b\" , \"a \"\t,\"\" \r\n", `"b","a ",""` + "\r\n"},
+		{FormatTSVWithNames, strings.Repeat("\n", 100) + `a\tb` + "\tj\n", `a\tb` + "\tj\n"},
+		{FormatCSV, "", ""},
+	} {
+		assert.Equal(t, tt.want, string(shortHeader(tt.format, []byte(tt.head))), "%.40q", tt.head)
+	}
+
+	// Nor is it repeated before every later window.
+	for _, format := range []Format{FormatCSV, FormatCSVWithNames} {
+		head := pad + "id," + pad + "j\n"
+		c := &cursor{format: format, body: []byte(head + "1,2\n3,4\n")}
+		c.advance(chtypes.BatchResult{Rows: []chtypes.RowResult{{InputSpan: &chtypes.Span{Off: uint64(len(head)), Len: 3}}}}, 0, 1, len(head)+4, nil)
+		assert.Less(t, len(c.prefix), 40, "format %v", format)
+	}
+
+	// Nor before every record judged by itself.
+	spans := chtypes.BatchResult{Rows: []chtypes.RowResult{{InputSpan: &chtypes.Span{Off: uint64(len(pad) + 5), Len: 3}}}}
+	assert.Equal(t, "\"id\",\"j\"\n", string(headOf(FormatCSVWithNames, []byte(pad+"id,j\n1,2\n"), spans, nil)))
+
+	eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: []discovery.Column{
+		{Name: "id", Type: "UInt32", Position: 1}, {Name: "j", Type: "JSON", Position: 2},
+	}})
+	records := strings.Repeat(`7,"{""a"":[1,""x"",2.0]}"`+"\n", 200) + strings.Repeat("8,{}\n", 4096)
+	plain, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatCSVWithNames, IngestOptions{}, []byte("id,j\n"+records))
+	require.NoError(t, err)
+	padded, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatCSVWithNames, IngestOptions{}, []byte("id"+pad+","+pad+"j\n"+records))
+	require.NoError(t, err)
+	require.Len(t, plain.Rows, 200+4096)
+	assert.NotNil(t, plain.Rows[0].Source)
+	assert.Equal(t, plain, padded)
+}
+
+// TestIngest_HeaderInLaterWindows: a header that ClickHouse detected is one for every
+// window and for every record judged by itself, whatever the columns' types are, and no
+// record is read as the types that can follow the names.
+func TestIngest_HeaderInLaterWindows(t *testing.T) {
+	t.Parallel()
+	judge := func(t *testing.T, eng *Engine, format Format, body string, window Limits, rows int) {
+		b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, format, IngestOptions{Window: window}, []byte(body))
+		require.NoError(t, err)
+		require.Nil(t, b.Refused, "%.40q", body)
+		require.Len(t, b.Rows, rows, "%.40q", body)
+		for i, row := range b.Rows {
+			require.True(t, row.Accepted && !row.Declined, "%.40q, record %d: %s", body, i+1, row.Message)
+		}
+	}
+	onEachLine(t, []discovery.Column{{Name: "id", Type: "UInt32"}, {Name: "g", Type: "Geometry"}}, func(t *testing.T, eng *Engine, _ string) {
+		judge(t, eng, FormatCSV, "id,g\n"+strings.Repeat(`3,"(1,3)"`+"\n", 9), Limits{Records: 3, Bytes: 1 << 20}, 9)
+		judge(t, eng, FormatTSV, "id\tg\n"+strings.Repeat("3\t(1,3)\n", 9), Limits{Records: 3, Bytes: 1 << 20}, 9)
+	})
+	onEachLine(t, []discovery.Column{{Name: "s", Type: "String"}, {Name: "j", Type: "Map(String, JSON)"}}, func(t *testing.T, eng *Engine, _ string) {
+		judge(t, eng, FormatCSV, "s\nx\n"+strings.Repeat("Date\n", 1100), Limits{}, 1101)
+		judge(t, eng, FormatTSV, "s\nx\n"+strings.Repeat("Date\n", 1100), Limits{}, 1101)
+	})
+	// Nor is a record judged by itself read as a header.
+	onEachLine(t, []discovery.Column{{Name: "s", Type: "String"}, {Name: "v", Type: "Variant(Array(Dynamic), String)"}}, func(t *testing.T, eng *Engine, _ string) {
+		b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatCSV, IngestOptions{}, []byte("x,5\ns,v\nx,5\n"))
+		require.NoError(t, err)
+		require.Len(t, b.Rows, 3)
+		assert.Equal(t, `["s", "v"]`, string(b.Rows[1].Line), b.Rows[1].Message)
+	})
 }

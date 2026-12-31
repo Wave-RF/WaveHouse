@@ -1,0 +1,200 @@
+package typelayer
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Wave-RF/WaveHouse/internal/chversion"
+	"github.com/Wave-RF/WaveHouse/internal/discovery"
+	"github.com/Wave-RF/WaveHouse/pkg/tenant"
+)
+
+// TestLiteralKeys: only an object's keys change, only their \u escapes, and only
+// in the columns named.
+func TestLiteralKeys(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, text string
+		fields     int
+		columns    []string // nil for a cell or a line of the export
+		want, left string
+	}{
+		{name: "no key", text: `["\u00e9",{"a":"\u00e9"}]`},
+		{name: "no escape", text: `[{"é\n\"b":1}]`},
+		{name: "characters", text: `{"\u00e9":{"x\u0061\u4e2d\ud83d\ude00z" : "\u00e9"}}`, want: `{"é":{"xa中😀z" : "\u00e9"}}`},
+		{name: "short escapes", text: `{"\u0022\u005c\u0008\u000c\u000a\u000d\u0009\u002f\n":1}`, want: `{"\"\\\b\f\n\r\t/\n":1}`},
+		{name: "an escaped backslash before a u", text: `{"\\u00e9":1,"\\\u00e9":2}`, want: `{"\\u00e9":1,"\\é":2}`},
+		{name: "the replacement character", text: `{"\ufffd":1}`, want: `{"�":1}`},
+		{name: "a record's own keys stay", text: `{"\u00e9":1,"t":{"\u00e9":2}}`, fields: 1, columns: []string{"t"}, want: `{"\u00e9":1,"t":{"é":2}}`},
+		{name: "another column stays", text: `{"s":{"\u00e9":1},"t":[{"\u00e9":2}]}`, fields: 1, columns: []string{"t"}, want: `{"s":{"\u00e9":1},"t":[{"é":2}]}`},
+		{name: "a column's name escaped", text: `{"\u0074":{"\u00e9":2}}`, fields: 1, columns: []string{"t"}, want: `{"\u0074":{"é":2}}`},
+		{name: "records of an array", text: `[{"t":{"\u00e9":1}},{"s":{"\u00e9":2}},{"t":{"\u00e9":3}}]`, fields: 2, columns: []string{"t"}, want: `[{"t":{"é":1}},{"s":{"\u00e9":2}},{"t":{"é":3}}]`},
+		{name: "a control character", text: `{"t":{"\u0000\u00e9":1}}`, fields: 1, columns: []string{"t"}, want: `{"t":{"\u0000é":1}}`, left: "t"},
+		{name: "half a surrogate pair", text: `{"s":{"\ud83d":1},"t":{"\ud83d\u0061":1}}`, fields: 1, columns: []string{"t"}, want: `{"s":{"\ud83d":1},"t":{"\ud83da":1}}`, left: "t"},
+		{name: "not JSON", text: `{"t":{"\u00zz":1,"\u00e9`, fields: 1, columns: []string{"t"}, left: "t"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var columns map[string]bool
+			for _, c := range tt.columns {
+				if columns == nil {
+					columns = map[string]bool{}
+				}
+				columns[c] = true
+			}
+			if tt.want == "" {
+				tt.want = tt.text
+			}
+			out, left := literalKeys([]byte(tt.text), tt.fields, columns)
+			assert.Equal(t, tt.want, string(out))
+			assert.Equal(t, tt.left, left)
+		})
+	}
+}
+
+// TestIngest_KeysKeepTheirText: a field of an object has its value however the
+// client wrote its key, in every form of a body, and so has the INSERT's line.
+func TestIngest_KeysKeepTheirText(t *testing.T) {
+	t.Parallel()
+	columns := []discovery.Column{
+		{Name: "id", Type: "UInt32"},
+		{Name: "tup", Type: "Tuple(`é` Int64, `a&b` String)"},
+		{Name: "arr", Type: "Array(Tuple(`é` Int64))"},
+		{Name: "dyn", Type: "Dynamic"},
+		{Name: "vari", Type: "Variant(Tuple(`é` Int64), String)"},
+		{Name: "doc", Type: "JSON"},
+		{Name: "m", Type: "Map(String, Dynamic)"},
+		{Name: "s", Type: "String"},
+	}
+	const cells = `"tup":{"KEY":7,"a\u0026b":"x\u0026y"},"arr":[{"KEY":7}],"dyn":{"KEY":{"KEY":2.0}},"vari":{"KEY":7},"doc":{"KEY":2.0},"m":{"KEY":{"KEY":7}},"s":{"KEY":7}`
+	escaped, plain := strings.ReplaceAll(cells, "KEY", `\u00e9`), strings.ReplaceAll(cells, "KEY", "é")
+	onEachLine(t, columns, func(t *testing.T, eng *Engine, line string) {
+		stored := func(body string) []string {
+			t.Helper()
+			b := ingestSource(t, eng, RoleShape{}, body)
+			require.Nil(t, b.Refused, "%+v", b.Refused)
+			require.Empty(t, b.Declined)
+			var lines []string
+			for _, r := range b.Rows {
+				require.NotNil(t, r.Line, r.Message)
+				doc := strings.ReplaceAll(string(r.Source["doc"]), `\u00e9`, "é") // a JSON column's text keeps its escapes
+				lines = append(lines, string(r.Line)+string(r.Source["dyn"])+doc+string(r.Source["m"]))
+			}
+			return lines
+		}
+		want := stored(`{"id":1,` + plain + `}`)[0]
+		require.Contains(t, want, `{"é":7,"a&b":"x&y"}`)
+		// A String that is sent an object stores its text, escapes and all.
+		want = strings.Replace(want, `"{\"é\":7}"`, `"{\"\\u00e9\":7}"`, 1)
+		assert.Equal(t, []string{want}, stored(`{"id":1,`+escaped+`}`))
+		assert.Equal(t, []string{want, want}, stored(`[{"id":1,`+escaped+`}, {"id":1,`+escaped+`}]`))
+		if line != "26.8" {
+			return // one line is enough to see that a later window does the same
+		}
+		lines := stored(strings.Repeat(`{"id":1,`+escaped+`}`+"\n", defaultLimits.Records+1))
+		require.Len(t, lines, defaultLimits.Records+1)
+		assert.Equal(t, want, lines[defaultLimits.Records])
+	})
+}
+
+// TestIngest_KeysOfAnObjectAsText: where an object with no declared type is read as its
+// text, that is the client's, with the keys as they were written.
+func TestIngest_KeysOfAnObjectAsText(t *testing.T) {
+	t.Parallel()
+	columns := []discovery.Column{{Name: "d", Type: "Dynamic"}, {Name: "l", Type: "Array(Dynamic)"}, {Name: "m", Type: "Map(String, Dynamic)"}, {Name: "tup", Type: "Tuple(`é` Int64)"}}
+	eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: columns, ObjectsAsText: true})
+	b := ingestSource(t, eng, RoleShape{}, `{"d":{ "\u00e9" : 2.0, "\u0001":1},"l":[{"\u00e9":1}],"m":{"\u00e9":{"\u00e9":2.0}},"tup":{"\u00e9":7}}`)
+	require.Nil(t, b.Refused, "%+v", b.Refused)
+	require.Len(t, b.Rows, 1)
+	assert.Equal(t, `["{ \"\\u00e9\" : 2.0, \"\\u0001\":1}", ["{\"\\u00e9\":1}"], {"é":"{\"\\u00e9\":2.0}"}, {"é":7}]`, string(b.Rows[0].Line), b.Rows[0].Message)
+}
+
+// TestIngest_KeySpellingsOfAnObjectAsText: whatever escapes its keys are sent with, the
+// text that is stored of an object is the same JSON value.
+func TestIngest_KeySpellingsOfAnObjectAsText(t *testing.T) {
+	t.Parallel()
+	columns := []discovery.Column{{Name: "d", Type: "Dynamic"}, {Name: "tup", Type: "Tuple(a Dynamic)"}, {Name: "v", Type: "Variant(Tuple(a Int64), String)"}}
+	eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: columns, ObjectsAsText: true})
+	// The row has an object as the client's own, or as a string of it.
+	text := func(cell json.RawMessage) string {
+		var s string
+		if json.Unmarshal(cell, &s) != nil {
+			return string(cell)
+		}
+		return s
+	}
+	for _, key := range []string{`\u0022`, `\u005c`, `\u002e`, `\u00e9`, `é`, `\ud83d\ude00`, `\u000a`, `x\u0022y\u005c`} {
+		object := fmt.Sprintf(`{"%s":2.0,"é":"x"}`, key)
+		b := ingestSource(t, eng, RoleShape{}, fmt.Sprintf(`{"d":%s,"tup":{"a":%[1]s},"v":{"a":%[1]s}}`, object))
+		require.Nil(t, b.Refused, "%s: %+v", key, b.Refused)
+		var row []json.RawMessage
+		require.NoError(t, json.Unmarshal(storedLine(t, b.Columns, b.Rows[0]), &row), "%s: %s", key, b.Rows[0].Message)
+		var tup struct{ A json.RawMessage }
+		require.NoError(t, json.Unmarshal(row[1], &tup))
+		assert.JSONEq(t, object, text(row[0]))
+		assert.JSONEq(t, object, text(tup.A))
+		assert.JSONEq(t, `{"a":`+object+`}`, text(row[2]))
+	}
+	for _, key := range []string{`\u0000`, `\ud800`} {
+		for _, column := range []string{"tup", "v"} {
+			b := ingestSource(t, eng, RoleShape{}, fmt.Sprintf(`{%q:{"a":{"%s":1}}}`, column, key))
+			assert.True(t, b.Refused != nil || b.Rows[0].Declined, "%s in %s", key, column)
+		}
+	}
+}
+
+// TestIngest_KeyWithNoTextOfItsOwn: a key that JSON can only write as an escape
+// declines its record, where fields are named, and no other record.
+func TestIngest_KeyWithNoTextOfItsOwn(t *testing.T) {
+	t.Parallel()
+	columns := []discovery.Column{{Name: "id", Type: "UInt32"}, {Name: "dyn", Type: "Dynamic"}, {Name: "tup", Type: "Tuple(`a` Int64)"}, {Name: "doc", Type: "JSON"}, {Name: "m", Type: "Map(String, Int64)"}}
+	onEachLine(t, columns, func(t *testing.T, eng *Engine, _ string) {
+		for _, column := range []string{"dyn", "tup"} {
+			bad := fmt.Sprintf(`{"id":2,%q:{"a":1,"\u0001":2}}`, column)
+			for _, body := range []string{`{"id":1}` + "\n" + bad + "\n" + `{"id":3}`, `[{"id":1},` + bad + `,{"id":3}]`} {
+				b := ingestSource(t, eng, RoleShape{}, body)
+				require.Nil(t, b.Refused, "%+v", b.Refused)
+				require.Len(t, b.Rows, 3)
+				assert.NotNil(t, b.Rows[0].Line)
+				assert.True(t, b.Rows[1].Declined)
+				assert.Nil(t, b.Rows[1].Line)
+				assert.Equal(t, fmt.Sprintf("column %q holds an object key with a control character or half a surrogate pair, which cannot be passed on as text", column), b.Rows[1].Message)
+				assert.NotNil(t, b.Rows[2].Line)
+			}
+		}
+		b := ingestSource(t, eng, RoleShape{}, `{"id":1,"doc":{"\u0001":1},"m":{"\u0001":1}}`)
+		require.Len(t, b.Rows, 1)
+		assert.Equal(t, `[1, null, {"a":0}, {"\u0001":1}, {"\u0001":1}]`, string(b.Rows[0].Line))
+	})
+}
+
+// onEachLine runs f on the test version and on each other line that chtypes
+// supports and this machine has a library of, against a table src of columns.
+func onEachLine(t *testing.T, columns []discovery.Column, f func(t *testing.T, eng *Engine, line string)) {
+	t.Helper()
+	testEngine(t) // installs the test line
+	for i := range columns {
+		columns[i].Position = uint64(i + 1)
+	}
+	for _, version := range []string{testServerVersion, "26.3.1.1", "26.10.1.1"} {
+		line := chversion.Line(version)
+		t.Run(line, func(t *testing.T) {
+			t.Parallel()
+			eng, err := NewEngine(Config{})
+			require.NoError(t, err)
+			t.Cleanup(eng.Close)
+			if version != testServerVersion && installedCause(eng.reg, line) != "" {
+				t.Skip("no library of the line is installed")
+			}
+			eng.Bind(tenant.Default, version, "UTC", []*discovery.TableSchema{{Name: "src", Columns: columns}})
+			require.Empty(t, eng.TenantCause(tenant.Default))
+			f(t, eng, line)
+		})
+	}
+}

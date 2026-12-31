@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -620,4 +621,89 @@ func TestWithoutReaders(t *testing.T) {
 		[]colDecl{as(0, ""), as(1, ""), as(2, ""), cols[4], as(5, ""), as(6, ""), as(8, "")},
 		typesOnly(cols),
 	)
+}
+
+// TestIngest_UnsentColumnOfAJSONType: an id that was sent is never taken for one left
+// out, whatever the records beside it make of the types of its paths.
+func TestIngest_UnsentColumnOfAJSONType(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: []discovery.Column{
+		{Name: "id", Type: "JSON", Position: 1}, {Name: "j", Type: "JSON", Position: 2},
+	}})
+	ask := &UnsentColumn{Name: "id", Type: "JSON", Read: func(columns []string, line []byte) (string, bool) {
+		var cells []json.RawMessage
+		if json.Unmarshal(line, &cells) != nil {
+			return "", false
+		}
+		return string(cells[slices.Index(columns, "id")]), true
+	}}
+	body := `{"id":{"k":"2021-01-01"}}
+{"id":{"k":"2021-01-01 00:00:00"}}
+{"id":{"k":"2021-01-01"}}
+{"id":{"a":[1,"x"]}}
+{"id":{"a":["2021-01-01","2021-01-01 00:00:00"]}}
+{"id":{"a":[9007199254740993,1.5]}}
+{"j":{"n":1}}
+{"j":{"a":[1,"x"]}}
+`
+	b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatJSONEachRow, IngestOptions{Unsent: ask}, []byte(body))
+	require.NoError(t, err)
+	require.Nil(t, b.Refused)
+	require.Empty(t, b.Declined)
+	require.Len(t, b.Rows, 8)
+	for i, r := range b.Rows {
+		assert.Equal(t, i >= 6, r.Unsent, "record %d: %s", i, r.Line)
+	}
+}
+
+// TestIngest_UnsentIDOfARecordThatPassesAlone: a record that fails its check beside the
+// others, and passes it as a body of its own, is asked for its id like any other: a
+// missing one is not the column's zero or DEFAULT.
+func TestIngest_UnsentIDOfARecordThatPassesAlone(t *testing.T) {
+	t.Parallel()
+	const at = `"j":{"p":[{"at":"2021-01-01T00:00:00Z"},{"at":"12:34:56"}]}` // a time of today, or a string
+	for name, id := range map[string]discovery.Column{
+		"zero":    {Name: "id", Type: "UInt64"},
+		"default": {Name: "id", Type: "UInt64", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "5"},
+	} {
+		onEachLine(t, []discovery.Column{
+			id,
+			{Name: "j", Type: "JSON"},
+			{Name: "kind", Type: "String", HasDefault: true, DefaultKind: "MATERIALIZED", DefaultExpression: `if(position(toString(j), '"12:34:56"') > 0, 'string', 'time')`},
+			{Name: "seen", Type: "String", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: `if(position(toString(j), '"12:34:56"') > 0, 'string', 'time')`},
+		}, func(t *testing.T, eng *Engine, _ string) {
+			tbl, err := eng.Table(tenant.Default, "src")
+			require.NoError(t, err)
+			defer tbl.Release()
+			for want, settings := range map[string]map[string]string{"string": tbl.withInference(InsertSettings(), false), "time": tbl.withInference(InsertSettings(), true)} {
+				res, err := exportFrom(tbl.c.schema, FormatJSONEachRow, []byte(`{`+at+"}\n"), settings, nil, nil)
+				require.NoError(t, err, name)
+				require.Contains(t, string(span(res, 0)), `"`+want+`"`, "%s: the record no longer shows what this test is about", name)
+			}
+			ask := &UnsentColumn{Name: "id", Type: "UInt64", Read: func(columns []string, line []byte) (string, bool) {
+				var cells []json.RawMessage
+				if json.Unmarshal(line, &cells) != nil {
+					return "", false
+				}
+				return string(cells[slices.Index(columns, "id")]), true
+			}}
+			for _, records := range [][]string{
+				{`{"id":7,` + at + `}`, `{` + at + `}`, `{"id":0,` + at + `}`, `{"id":5,` + at + `}`, `{"id":null,` + at + `}`},
+				{`{` + at + `}`},
+			} {
+				body := `{"id":7,"j":{"p":"12:34:56","q":["x"]}}` + "\n" + strings.Join(records, "\n")
+				b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatJSONEachRow, IngestOptions{Unsent: ask}, []byte(body),
+					Predicate{Column: "kind", Op: "=", Values: []string{"time"}})
+				require.NoError(t, err, name)
+				require.Nil(t, b.Refused, name)
+				require.Empty(t, b.Declined, name)
+				require.Len(t, b.Rows, 1+len(records), name)
+				for i, record := range records {
+					r := b.Rows[i+1]
+					require.NotNil(t, r.Line, "%s, %s: %+v", name, record, r)
+					assert.Equal(t, !strings.Contains(record, `"id"`) || strings.Contains(record, "null"), r.Unsent, "%s, %s: %s", name, record, r.Line)
+				}
+			}
+		})
+	}
 }

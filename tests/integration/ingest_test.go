@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Wave-RF/WaveHouse/internal/chversion"
 	"github.com/Wave-RF/WaveHouse/pkg/policy"
 )
 
@@ -71,9 +73,10 @@ func TestIngest_FlowsToClickHouseWithoutDLQ(t *testing.T) {
 
 // TestIngest_NumbersAgainstADirectInsert compares the numbers an ingest stores
 // with what ClickHouse stores for the same body sent to it directly: every
-// float bit for bit, and in a JSON or Dynamic column every value and its type,
-// which are the same but for a float with no fraction (deployment.md, "Numbers on their
-// way to ClickHouse").
+// float bit for bit, and in a JSON or Dynamic column every value and its type.
+// A float with no fraction, which ClickHouse writes as plain digits up to 1e21,
+// is the same because the INSERT carries the text the client sent
+// (ingest.EventMessage.Source).
 func TestIngest_NumbersAgainstADirectInsert(t *testing.T) {
 	t.Parallel()
 	const columns = "id UInt32, f Float64, f32 Float32, doc JSON, typed JSON(n Float64), dyn Dynamic"
@@ -81,11 +84,6 @@ func TestIngest_NumbersAgainstADirectInsert(t *testing.T) {
 		"0", "7", "20.5", "4.69", "0.1", "-1.5e-7", "1.2345678901234567e-15", "16777217", "9007199254740993",
 		"1e25", "1.7976931348623157e308", "5e-324", "18446744073709551615",
 		"20.0", "-3.0", "1e3", "1e18", "1e20", "-1e19",
-	}
-	// What a float with no fraction is read back as: ClickHouse writes it as
-	// plain digits up to 1e21.
-	readBack := map[string]string{
-		"20.0": "Int64", "-3.0": "Int64", "1e3": "Int64", "1e18": "Int64", "1e20": "String", "-1e19": "String",
 	}
 	var body strings.Builder
 	for i, n := range numbers {
@@ -117,14 +115,76 @@ func TestIngest_NumbersAgainstADirectInsert(t *testing.T) {
 	require.Len(t, got, len(numbers))
 	for i, n := range numbers {
 		assert.Equal(t, want[i][:3], got[i][:3], "%s: the typed values", n)
-		if typ, ok := readBack[n]; ok {
-			assert.Equal(t, []string{"Float64", "Float64"}, want[i][5:], "%s: ClickHouse's own types", n)
-			assert.Equal(t, []string{typ, typ}, got[i][5:], "%s: the types read back", n)
-			continue
-		}
 		assert.Equal(t, want[i][3:5], got[i][3:5], "%s: the untyped values", n)
 		assert.Equal(t, want[i][5:], got[i][5:], "%s: the types", n)
 	}
+}
+
+// TestIngest_KeysAgainstADirectInsert compares the fields of objects with what
+// the same body stores directly, whatever characters their keys hold.
+func TestIngest_KeysAgainstADirectInsert(t *testing.T) {
+	t.Parallel()
+	const columns = "id UInt32, tup Tuple(`a&b` Int64, `<c>` String), dyn Dynamic, doc JSON, m Map(String, Int64)"
+	const body = `{"id":1,"tup":{"a&b":7,"<c>":"x&y"},"dyn":{"a&b":7,"<c>":2.0," ":"z"},"doc":{"a&b":7,"<c>":2.0},"m":{"a&b":7}}`
+
+	ingested, direct := createTable(t, columns, "ORDER BY id"), createTable(t, columns, "ORDER BY id")
+	status, answer := postIngest(t, ingested, "application/json", body, "")
+	require.Equal(t, http.StatusOK, status, "body=%v", answer)
+	rowFilterCH(t, http.MethodPost, url.Values{"query": {"INSERT INTO " + direct + " FORMAT JSONEachRow"}}, strings.NewReader(body))
+	eventuallyRows(t, ingested, "1", 1)
+
+	read := func(table string) string {
+		return string(rowFilterCH(t, http.MethodPost, url.Values{}, strings.NewReader("SELECT tup, dyn, dynamicType(dyn), doc, m FROM "+table+" FORMAT TSV")))
+	}
+	want := read(direct)
+	require.Contains(t, want, "(7,'x&y')")
+	assert.Equal(t, want, read(ingested))
+}
+
+// TestIngest_TimesAgainstADirectInsert compares the times near the ends of a
+// type's range with what the same body stores directly. One past the range that
+// ClickHouse writes in UTC is stored as the nearest end of it, where a direct
+// INSERT limits it in the column's zone.
+func TestIngest_TimesAgainstADirectInsert(t *testing.T) {
+	t.Parallel()
+	const columns = "id UInt32, west DateTime64(3, 'America/New_York'), east DateTime64(3, 'Asia/Tokyo'), utc DateTime64(3, 'UTC'), d Date32"
+	times := []string{
+		`"2026-01-01 00:00:00"`, `"1900-01-01 00:00:00"`, `"1899-12-31 12:00:00"`,
+		`"2299-12-31 23:59:59"`, `"2300-01-01 09:00:00"`, `"9999-12-31 23:59:59"`, `"9999-12-31T23:59:59Z"`,
+	}
+	var body strings.Builder
+	for i, at := range times {
+		fmt.Fprintf(&body, `{"id":%d,"west":%s,"east":%s,"utc":%s,"d":%s}`+"\n", i, at, at, at, at[:11]+`"`)
+	}
+
+	ingested, direct := createTable(t, columns, "ORDER BY id"), createTable(t, columns, "ORDER BY id")
+	status, answer := postIngest(t, ingested, "application/x-ndjson", body.String(), "")
+	require.Equal(t, http.StatusOK, status, "body=%v", answer)
+	rowFilterCH(t, http.MethodPost, url.Values{"query": {"INSERT INTO " + direct + " FORMAT JSONEachRow"}, "date_time_input_format": {"best_effort"}}, strings.NewReader(body.String()))
+	eventuallyRows(t, ingested, "1", uint64(len(times)))
+
+	read := func(table string) string {
+		return string(rowFilterCH(t, http.MethodPost, url.Values{}, strings.NewReader(
+			"SELECT id, toUnixTimestamp64Milli(west), toUnixTimestamp64Milli(east), toUnixTimestamp64Milli(utc), toInt32(d) FROM "+table+" ORDER BY id FORMAT TSV")))
+	}
+	first := time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
+	last := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+	if chversion.Line(chversion.Test) == "26.3" {
+		first, last = time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2299, 12, 31, 23, 59, 59, 0, time.UTC)
+	}
+	stored := read(direct)
+	var want strings.Builder
+	for line := range strings.Lines(stored) {
+		cells := strings.Split(line, "\t")
+		for i := 1; i <= 3; i++ {
+			at, err := strconv.ParseInt(cells[i], 10, 64)
+			require.NoError(t, err)
+			cells[i] = strconv.FormatInt(min(max(at, first.UnixMilli()), last.UnixMilli()), 10)
+		}
+		want.WriteString(strings.Join(cells, "\t"))
+	}
+	assert.NotEqual(t, stored, want.String(), "no time is past the range in UTC")
+	assert.Equal(t, want.String(), read(ingested))
 }
 
 // TestIngest_ComputedColumns_FlowToClickHouse is the CI-visible guard for the

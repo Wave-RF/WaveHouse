@@ -160,7 +160,7 @@ func TestIngest_ParseTimeLimit(t *testing.T) {
 				assert.Len(t, pub.Messages, twoWindows)
 				return
 			}
-			testutil.AssertJSONResponse(t, w, http.StatusUnprocessableEntity, map[string]any{"error": "ingest validation took longer than the time limit (0.000000001s)"})
+			testutil.AssertJSONResponse(t, w, http.StatusUnprocessableEntity, map[string]any{"error": "ingest validation took longer than the time limit (0.000000001s), set by ingest.parse_timeout"})
 			assert.Empty(t, w.Header().Get("Retry-After"))
 			assert.Empty(t, pub.Messages)
 			assert.Contains(t, buf.String(), `"level":"WARN","msg":"ingest refused: validating the body took longer than its time limit"`)
@@ -200,7 +200,7 @@ func TestTimeLimitAbort_NamesTheLimit(t *testing.T) {
 	for _, tt := range tests {
 		abort := timeLimitAbort(tt.limit)
 		assert.Equal(t, http.StatusUnprocessableEntity, abort.Status)
-		assert.Equal(t, "ingest validation took longer than the time limit "+tt.want, abort.Message)
+		assert.Equal(t, "ingest validation took longer than the time limit "+tt.want+", set by ingest.parse_timeout", abort.Message)
 		assert.Empty(t, abort.RetryAfter)
 	}
 }

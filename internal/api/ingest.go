@@ -110,7 +110,7 @@ func NewIngestHandler(registry RegistrySource, pub mq.Publisher) *IngestHandler 
 func zeroIngestCounters() {
 	const carries = observability.CarriesTable | observability.CarriesTenant
 	observability.ZeroCounter(ingestRecords, carries, observability.LabelSets(observability.Values("result",
-		resultQueued, resultInvalidBody, resultDeclined, resultForbidden,
+		resultQueued, resultInvalidBody, resultDeclined, resultTooLarge, resultForbidden,
 		resultMissingID, resultQueueFull, resultQueueUnavailable,
 		resultPublishFailed, resultRecordsCanceled))...)
 	observability.ZeroCounter(ingestRefusals, carries, observability.LabelSets(observability.Values("reason", refusalReasons...))...)
@@ -274,8 +274,9 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// TODO: prevent table-enumeration...
-	schema, err := lookupSchema(w, h.Registry, store, table, "unknown table: "+table)
-	if err != nil {
+	// Only whether the table exists: what the request decides from its columns,
+	// it decides from the schema its body is parsed with (compiledSchema).
+	if _, err := lookupSchema(w, h.Registry, store, table, "unknown table: "+table); err != nil {
 		switch {
 		case errors.Is(err, discovery.ErrUnknownTable):
 			slog.WarnContext(ctx, "unknown table requested", "table", table)
@@ -355,7 +356,7 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	// is read, like a schema not discovered yet: nothing in the body can change
 	// the answer, so there is no reason to buffer up to 16 MiB of it. The handle
 	// is not held across the read — a slow upload must not hold off a rebind.
-	if abort := h.typesReady(ctx, store.Tenant(), table); abort != nil {
+	if _, abort := h.compiledSchema(ctx, store.Tenant(), table); abort != nil {
 		refuse(ctx, w, table, abort)
 		return
 	}
@@ -403,6 +404,13 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	// chtypes' own.
 	batchShape := format.alwaysBatch() || first == '['
 
+	// Read after the body, whose upload may have outlasted a schema change. One
+	// still to come refuses the request (typelayer.IngestOptions.Schema).
+	schema, abort := h.compiledSchema(ctx, store.Tenant(), table)
+	if abort != nil {
+		refuse(ctx, w, table, abort)
+		return
+	}
 	guard := h.policyCheckGuard(ctx, table, role, schema, perms)
 	shape, preds, checkColumns, abort := h.insertShape(ctx, table, role, schema, perms, guard)
 	if abort != nil {
@@ -449,22 +457,21 @@ func refuse(ctx context.Context, w http.ResponseWriter, table string, abort *req
 	writeAbort(ctx, w, abort)
 }
 
-// typesReady answers whether the type layer can judge table for tenant id now,
-// with the 503 every record of the request would get when it cannot.
-func (h *IngestHandler) typesReady(ctx context.Context, id tenant.ID, table string) *requestAbort {
+// compiledSchema is the schema the type layer judges table for tenant id with
+// now, or the 503 every record of the request would get when it cannot.
+func (h *IngestHandler) compiledSchema(ctx context.Context, id tenant.ID, table string) (*discovery.TableSchema, *requestAbort) {
 	if h.Types == nil {
 		// Nothing else on this path inspects a value, so an unwired type layer
 		// cannot mean "accept anything" — the same fail-closed direction the
 		// stream's row evaluator takes.
 		h.logUnavailable(ctx, id, table, "no type layer is wired")
-		return unavailableAbort(true)
+		return nil, unavailableAbort(true)
 	}
-	tbl, err := h.Types.Table(id, table)
+	schema, err := h.Types.Schema(id, table)
 	if err != nil {
-		return h.typesFailed(ctx, id, table, err)
+		return nil, h.typesFailed(ctx, id, table, err)
 	}
-	tbl.Release()
-	return nil
+	return schema, nil
 }
 
 // judge asks ClickHouse's own parser for a verdict per record, with the
@@ -500,7 +507,7 @@ func (h *IngestHandler) judge(ctx context.Context, run *ingestRun, schema *disco
 		return unavailableAbort(true)
 	}
 	opts := format.options()
-	opts.Now = run.now
+	opts.Now, opts.Schema = run.now, schema
 	if h.ParseTimeout != nil {
 		opts.TimeLimit = h.ParseTimeout(run.store)
 	}
@@ -621,7 +628,7 @@ func (h *IngestHandler) ingestAs(ctx context.Context, id tenant.ID, table string
 func timeLimitAbort(limit time.Duration) *requestAbort {
 	return &requestAbort{
 		Status:  http.StatusUnprocessableEntity,
-		Message: "ingest validation took longer than the time limit (" + strconv.FormatFloat(limit.Seconds(), 'f', -1, 64) + "s)",
+		Message: "ingest validation took longer than the time limit (" + strconv.FormatFloat(limit.Seconds(), 'f', -1, 64) + "s), set by ingest.parse_timeout",
 		Refusal: refusalTimeLimit,
 	}
 }
@@ -851,10 +858,8 @@ func (h *IngestHandler) insertShape(
 // grant lets it write every column (RestrictsInsertColumns). nil is the
 // identity shape, which is the table itself.
 //
-// nil is decided from the grant, not by the list covering schema: schema is
-// the request's snapshot, taken before the body is read, while the parse runs
-// on the type layer's current table. A column a refresh added since must stay
-// out of a restricted role's list, so that naming it is code 117.
+// nil is decided from the grant, not by the list covering schema, so that a
+// restricted role's list never means "every column".
 //
 // Every column is asked through IsColumnAllowed so the allow/deny precedence
 // stays in the one place that owns it, the computed kinds included. typelayer
@@ -1130,20 +1135,24 @@ func (h *IngestHandler) prepareVerdict(ctx context.Context, run *ingestRun, i in
 	evt := ingest.EventMessage{
 		TableName:         run.table,
 		Scope:             run.scope,
-		ReceivedTimestamp: run.now.Format(time.RFC3339Nano),
+		ReceivedTimestamp: run.now.Format(receivedLayout),
 		Format:            ingest.FormatJSONCompactEachRow,
 		Columns:           run.wire,
 		Row:               json.RawMessage(verdict.Line),
+		Source:            verdict.Source,
 	}
-
 	var err error
-	rec.payload, err = json.Marshal(evt)
+	rec.payload, err = evt.Encode()
 	if err != nil {
 		slog.ErrorContext(ctx, "failed to marshal event message", "error", err)
 		return pendingRecord{}, &requestAbort{Status: http.StatusInternalServerError, Message: "marshal failed", Result: resultPublishFailed}
 	}
 	return rec, nil
 }
+
+// receivedLayout is RFC 3339 with every digit of the nanoseconds, so that an event is as
+// large on a retry.
+const receivedLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
 // unsentID sets idNeeded and asks the type layer which records did not send
 // their dedupe id, where the stored id cannot say: the column stores its
@@ -1269,11 +1278,27 @@ func (h *IngestHandler) ingestWindow(ctx context.Context, store *settings.Store,
 			continue
 		}
 		sent++
-		var err error
-		if rec.key != nil {
-			err = h.Dedupe.Publish(pubCtx, topic, rec.payload, ingest.DedupeOpts(*rec.key, rec.retention)...)
-		} else {
-			err = h.Publisher.Publish(pubCtx, topic, rec.payload)
+		publish := func(payload []byte) error {
+			if rec.key != nil {
+				return h.Dedupe.Publish(pubCtx, topic, payload, ingest.DedupeOpts(*rec.key, rec.retention)...)
+			}
+			return h.Publisher.Publish(pubCtx, topic, payload)
+		}
+		err := publish(rec.payload)
+		if errors.Is(err, mq.ErrTooLarge) {
+			if smaller, ok := ingest.Smaller(rec.payload); ok {
+				rec.payload = smaller
+				err = publish(smaller)
+			}
+		}
+		if errors.Is(err, mq.ErrTooLarge) {
+			sent--
+			rec.reject = &recordReject{
+				Status:  http.StatusRequestEntityTooLarge,
+				Message: fmt.Sprintf("the record is too large: it takes %d bytes in the message queue, more than the queue takes", len(rec.payload)),
+				Result:  resultTooLarge,
+			}
+			continue
 		}
 		if err != nil {
 			endPublish(sent, err)

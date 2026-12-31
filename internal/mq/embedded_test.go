@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1769,4 +1770,33 @@ func TestEmbeddedNATS_ADurableOnDiskIsReusedAcrossARestart(t *testing.T) {
 			assert.Equal(t, tt.maxAckPending, c.CachedInfo().Config.MaxAckPending)
 		})
 	}
+}
+
+// TestFitsIngest: a record is held to one size with the longest dedupe id and without
+// one, with room for both publishes' headers. A header past that room counts too.
+func TestFitsIngest(t *testing.T) {
+	t.Parallel()
+	record := func(id int, key string) *nats.Msg {
+		msg := nats.NewMsg("dedupe.acme.events")
+		msg.Data = make([]byte, 100)
+		if id > 0 {
+			msg.Header.Set("Wh-Dedupe-Id", strings.Repeat("4", id))
+			msg.Header.Set("Wh-Dedupe-Retention", "87600h0m0s")
+			msg.Header.Set("Traceparent", strings.Repeat("b", 55))
+		}
+		if key != "" {
+			msg.Header.Set(idempotencyHeader, key)
+		}
+		return msg
+	}
+	const limit = 100 + headerRoom
+	for _, id := range []int{0, 2, 1400} {
+		for _, kind := range []string{publishKindIngest, publishKindDedupe} {
+			require.NoError(t, fitsIngest(kind, record(id, ""), limit), "%s, an id of %d bytes", kind, id)
+			require.ErrorIs(t, fitsIngest(kind, record(id, ""), limit-1), ErrTooLarge, "%s, an id of %d bytes", kind, id)
+		}
+	}
+	require.ErrorIs(t, fitsIngest(publishKindDedupe, record(headerRoom, ""), limit), ErrTooLarge)
+	require.NoError(t, fitsIngest(publishKindIngest, record(0, "key"), 1), "the queue decides on a record from the stage")
+	require.NoError(t, fitsIngest(publishKindDLQ, record(0, ""), 1))
 }

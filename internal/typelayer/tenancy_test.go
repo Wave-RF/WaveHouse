@@ -3,6 +3,8 @@ package typelayer
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/wave-rf/chtypes/go/v2/chtypes"
 
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
+	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
 
@@ -315,4 +318,36 @@ func TestEngine_ConcurrentBindTableForget(t *testing.T) {
 	}
 	answers(t, eng, tenant.Default)
 	assert.Len(t, eng.tenants, len(ids)+1)
+}
+
+// TestBind_LineWithoutABuild: for a ClickHouse line that chtypes does not
+// publish, the log names the server's version and where the supported ones are
+// listed. A fetch that failed for another reason does not send anyone there.
+func TestBind_LineWithoutABuild(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		err    error
+		linked bool
+	}{
+		{"not published", fmt.Errorf("no tag: %w", chtypes.ErrArtifactUnpublished), true},
+		{"registry unreachable", chtypes.ErrSourceUnreachable, false},
+		{"cache unusable", chtypes.ErrCacheUnusable, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := logtest.Capture(t, slog.LevelError)
+			eng, err := NewEngine(Config{AutoFetch: true})
+			require.NoError(t, err)
+			t.Cleanup(eng.Close)
+			eng.open = func(context.Context, string) (*chtypes.Library, error) { return nil, tt.err }
+			eng.Bind("t", "1.2.3.4", "UTC", nil)
+
+			records := logRecords(t, logs)
+			require.Len(t, records, 1)
+			assert.Equal(t, "1.2.3.4", records[0]["server_version"])
+			cause, _ := records[0]["cause"].(string)
+			assert.Contains(t, cause, tt.err.Error())
+			assert.Equal(t, tt.linked, strings.Contains(cause, "chtypes has no build for this version"), cause)
+			assert.Equal(t, tt.linked, strings.Contains(cause, supportPage), cause)
+		})
+	}
 }

@@ -72,9 +72,17 @@ func fetchCause(line string, err error) string {
 	if errors.Is(err, chtypes.ErrCacheUnusable) {
 		return fmt.Sprintf("chtypes cannot use its cache for ClickHouse %s (%s-%s): %s", line, runtime.GOOS, runtime.GOARCH, err)
 	}
-	return fmt.Sprintf("chtypes could not fetch the artifact for ClickHouse %s (%s-%s): %s",
+	cause := fmt.Sprintf("chtypes could not fetch the artifact for ClickHouse %s (%s-%s): %s",
 		line, runtime.GOOS, runtime.GOARCH, err)
+	if errors.Is(err, chtypes.ErrArtifactUnpublished) {
+		cause += "; chtypes has no build for this version on this platform, and lists the supported ones at " + supportPage
+	}
+	return cause
 }
+
+// supportPage is linked and not copied: chtypes can add a ClickHouse line
+// without a new SDK, so a list in this binary would go stale.
+const supportPage = "https://github.com/Wave-RF/chtypes/blob/HEAD/docs/support-v2.md"
 
 // installedCause is the artifact-missing cause when no install record on this
 // platform answers line, matched as For matches one (a component prefix of its

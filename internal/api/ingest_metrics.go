@@ -16,6 +16,7 @@ const (
 	resultQueued           = "queued"
 	resultInvalidBody      = "invalid_body"
 	resultDeclined         = "declined"
+	resultTooLarge         = "too_large"
 	resultForbidden        = "forbidden"
 	resultMissingID        = "missing_id"
 	resultQueueFull        = "queue_full"
@@ -35,7 +36,7 @@ var ingestRecords, _ = newIngestRecordsCounter(otel.Meter("wavehouse-ingest"))
 func newIngestRecordsCounter(m metric.Meter) (metric.Int64Counter, error) {
 	return m.Int64Counter(
 		"wavehouse_ingest_records_total",
-		metric.WithDescription("Records POST /v1/ingest read, by result: queued (on the ingest queue, or on the dedupe stage for a record with a dedupe id), a rejection (invalid_body, forbidden, missing_id), declined when the validation engine reached no verdict, a failure (queue_full, queue_unavailable, publish_failed), or canceled when the client went away first"),
+		metric.WithDescription("Records POST /v1/ingest read, by result: queued (on the ingest queue, or on the dedupe stage for a record with a dedupe id), a rejection (invalid_body, forbidden, missing_id, too_large), declined when the validation engine reached no verdict, a failure (queue_full, queue_unavailable, publish_failed), or canceled when the client went away first"),
 	)
 }
 

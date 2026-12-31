@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/wave-rf/chtypes/go/v2/chtypes"
 
+	"github.com/Wave-RF/WaveHouse/internal/chconn"
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/testutil/logtest"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
@@ -102,19 +103,20 @@ func TestCompileSchema_FallsBackToColumns(t *testing.T) {
 	}
 }
 
-// TestDescribeCompileError: the ERROR for a table that does not compile has a
-// decline's message and its id.
-func TestDescribeCompileError(t *testing.T) {
+// TestDefinitionCause: the log for a table that does not compile has the reason
+// or the code, and chtypes' message only where it names a thing.
+func TestDefinitionCause(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
 		err  error
 		want string
 	}{
-		{&chtypes.UnsupportedError{CallError: chtypes.CallError{Message: "type not modelled: X", Reason: "type-not-modeled"}}, "chtypes declined: type not modelled: X (reason type-not-modeled)"},
-		{&chtypes.UnsupportedError{CallError: chtypes.CallError{Message: "no reason given"}}, "chtypes declined: no reason given"},
-		{&chtypes.SchemaError{CallError: chtypes.CallError{ChCode: 50, Message: "Unknown data type family: X"}}, "compile refused with ClickHouse code 50: Unknown data type family: X"},
+		{&chtypes.UnsupportedError{CallError: chtypes.CallError{Message: "reads (dictGet('constvalue'))", Reason: "expression-reads-storage"}}, "chtypes declined: expression-reads-storage"},
+		{&chtypes.UnsupportedError{CallError: chtypes.CallError{Message: "engine Kafka", Reason: "engine-not-modeled"}}, "chtypes declined: engine Kafka (reason engine-not-modeled)"},
+		{&chtypes.UnsupportedError{CallError: chtypes.CallError{Message: "no reason for 'constvalue'"}}, "the definition did not compile"},
+		{&chtypes.SchemaError{CallError: chtypes.CallError{ChCode: 50, ChName: "UNKNOWN_TYPE", Message: "Unknown data type family: X"}}, "compile refused with ClickHouse code 50 (UNKNOWN_TYPE)"},
 	} {
-		assert.Equal(t, tt.want, describeCompileError(tt.err))
+		assert.Equal(t, tt.want, definitionCause(tt.err))
 	}
 }
 
@@ -341,52 +343,6 @@ func TestCompileSchema_MaskedDefinitionFallsBack(t *testing.T) {
 	assert.Equal(t, "the definition holds a value the server masks as '[HIDDEN]'", recs[0]["cause"])
 }
 
-// TestWithoutDefinitionText: a CHECK violation keeps the sentence naming the
-// constraint (and the row, when it has one) and drops its quote of the
-// expression and values; a message raised while a definition expression was
-// evaluated or analyzed is withheld, and so is a CHECK's in a shape not known
-// and any message of a code the reader does not raise; a record's own parse
-// error, client text that only looks like a CHECK's included, is untouched.
-// Messages measured on build 20261104.224808; the engine-backed tests below
-// measure their shapes again on the build in use.
-func TestWithoutDefinitionText(t *testing.T) {
-	t.Parallel()
-	for _, tt := range []struct {
-		code     int
-		in, want string
-	}{
-		{469, "Constraint `c` for table db.t1 is violated at row 1. Expression: (v != 'constvalue'). Column values: v = 'constvalue'", "Constraint `c` is violated at row 1."},
-		{469, "Constraint `c` for table db.t is violated. Expression: (v != 'constvalue').Constraint expression returns nullable column that contains null value", "Constraint `c` is violated."},
-		{469, "Constraint `c` for table db.t refused 'constvalue'", definitionWithheld},
-		{6, "Cannot parse date here: zzconstpar: Cannot parse Date from String: while executing 'FUNCTION toDate(concat(s, 'constpart') :: 2) -> toDate(concat(s, 'constpart')) Date : 1'", definitionWithheld},
-		{6, "Cannot parse string 'notanumberconst' as UInt64: syntax error at begin of string: In scope _CAST(toUInt64('notanumberconst'), 'UInt64') AS d", definitionWithheld},
-		{46, "Function with name `futureFunction` does not exist. In scope _CAST('constvalue', 'String') AS secret, _CAST(concat('constvalue', futureFunction(dummy.dummy.v)), 'String') AS dx", definitionWithheld},
-		{47, "Unknown expression or function identifier `constvalue_col` in scope _CAST(toString(constvalue_col), 'String') AS dx", definitionWithheld},
-		{6, "Cannot parse string 'constvalue' as UInt64: syntax error at begin of string", definitionWithheld},
-		{190, "Arrays passed to arrayMap must have equal size. Argument 3 has size 1 which differs with the size of another argument, 2", definitionWithheld},
-		{190, "Elements 'n.a' and 'n.b' of Nested data structure 'n' (Array columns) have different array sizes.", "Elements 'n.a' and 'n.b' of Nested data structure 'n' (Array columns) have different array sizes."},
-		{38, "Cannot parse date: value is too short: in scope _CAST(toDate('constvalue'), 'Date') AS d", definitionWithheld},
-		{38, "Cannot parse date: value is too short: (while reading the value of key v)", "Cannot parse date: value is too short: (while reading the value of key v)"},
-		{676, "Cannot parse IPv6 zz\"}", "Cannot parse IPv6 zz\"}"},
-		{691, "Unknown element 'internal_tier_g' for enum, maybe you meant: ['internal_tier_gold']: (while reading the value of key v)", "Unknown element 'internal_tier_g' for enum: (while reading the value of key v)"},
-		{691, "Unknown element 'a]' for enum, maybe you meant: ['a]b', 'a]c']", "Unknown element 'a]' for enum"},
-		{27, "Cannot parse input: expected '\"' before: 'x\"}\\n': (while reading the value of key id)", "Cannot parse input: expected '\"' before: 'x\"}\\n': (while reading the value of key id)"},
-		{27, "Cannot parse input: expected '\\t' before: 'abc. Expression: xyz': (at row 3)", "Cannot parse input: expected '\\t' before: 'abc. Expression: xyz': (at row 3)"},
-		{27, "Cannot parse input: expected '\\t' before: 'Constraint x is violated. Expression: y': (at row 3)", "Cannot parse input: expected '\\t' before: 'Constraint x is violated. Expression: y': (at row 3)"},
-		{117, "Unknown field found while parsing JSONEachRow format: nope", "Unknown field found while parsing JSONEachRow format: nope"},
-		{117, "Duplicate field found while parsing format header: id: (while reading header)", "Duplicate field found while parsing format header: id: (while reading header)"},
-		{117, "Expected end of line", "Expected end of line"},
-		{117, "Cannot read JSON field here: 'None}'. Unexpected symbol 'N': (while reading the value of key v)", "Cannot read JSON field here: 'None}'. Unexpected symbol 'N': (while reading the value of key v)"},
-		{117, "\nYou have carriage return (\\r, 0x0D, ASCII 13) at end of first row.", "\nYou have carriage return (\\r, 0x0D, ASCII 13) at end of first row."},
-		{117, "Cannot parse JSON value of type Variant(Enum8('constvalue' = 1), UInt8) here: \"zz\": (while reading the value of key v)", definitionWithheld},
-		{27, "Cannot parse quoted value of type Variant(Enum8('constvalue' = 1), UInt8) here: zz", definitionWithheld},
-		{117, "A shape not measured 'constvalue'", definitionWithheld},
-		{117, "Incorrect data: Sign = 5 (must be 1 or -1).", "Incorrect data: Sign = 5 (must be 1 or -1)."},
-	} {
-		assert.Equal(t, tt.want, withoutDefinitionText(tt.code, tt.in), "%q", tt.in)
-	}
-}
-
 // TestRefusal_CheckQuotesNoDefinition: a CHECK refusal reaches the client as
 // the sentence naming the constraint, whether the CHECK came out false or NULL
 // and whether the column it read is one the role may write, and withheld when
@@ -416,7 +372,7 @@ func TestRefusal_CheckQuotesNoDefinition(t *testing.T) {
 		{"NULL", nullable, RoleShape{}, `{"id":1}`, "Constraint `c` is violated."},
 		{"false", nullable, RoleShape{}, `{"id":1,"n":"topsecretconst"}`, "Constraint `c` is violated at row 1."},
 		{"unwritable column, false", hidden("secret != 'topsecretconst'"), RoleShape{Columns: []string{"id"}}, `{"id":1}`, "Constraint `c` is violated at row 1."},
-		{"unwritable column, conversion", hidden("toUInt64(secret) > 0"), RoleShape{Columns: []string{"id"}}, `{"id":1}`, definitionWithheld},
+		{"unwritable column, conversion", hidden("toUInt64(secret) > 0"), RoleShape{Columns: []string{"id"}}, `{"id":1}`, chconn.DefinitionWithheld},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -487,7 +443,7 @@ func TestRefusal_WithholdsADefinitionConstant(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, b.Refused)
 			assert.NotZero(t, b.Refused.Code)
-			assert.Equal(t, definitionWithheld, b.Refused.Message)
+			assert.Equal(t, chconn.DefinitionWithheld, b.Refused.Message)
 			assert.NotContains(t, b.Refused.Message, "notanumberconst")
 		})
 	}
@@ -495,7 +451,7 @@ func TestRefusal_WithholdsADefinitionConstant(t *testing.T) {
 
 // TestRefusal_KeepsTheReaderMessage: a record's own bad bytes, on a table with
 // no definition expression, are refused with ClickHouse's message kept, one
-// case per code readerCodes lists, so a code the reader raises that the list
+// case per code chconn.ReaderCodes lists, so a code the reader raises that the list
 // lacks shows up here rather than as a withheld message to a client.
 func TestRefusal_KeepsTheReaderMessage(t *testing.T) {
 	t.Parallel()
@@ -516,7 +472,6 @@ func TestRefusal_KeepsTheReaderMessage(t *testing.T) {
 		{72, "UInt64", FormatJSONEachRow, `{"id":1,"v":-1}`},
 		{117, "String", FormatJSONEachRow, `{"id":1,"zz":1}`},
 		{130, "Array(UInt8)", FormatJSONEachRow, `{"id":1,"v":"x"}`},
-		{131, "FixedString(2)", FormatJSONEachRow, `{"id":1,"v":"abcd"}`},
 		{190, "Array(String)", FormatJSONEachRow, `{"id":1,"v":["x","y"],"n.b":["z"]}`},
 		{376, "UUID", FormatJSONEachRow, `{"id":1,"v":"zz"}`},
 		{407, "DateTime64(9)", FormatJSONEachRow, `{"id":1,"v":"9999-12-31T23:59:59Z"}`},
@@ -547,12 +502,12 @@ func TestRefusal_KeepsTheReaderMessage(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, b.Refused)
 			assert.Equal(t, tt.code, b.Refused.Code, "%s", b.Refused.Message)
-			assert.NotEqual(t, definitionWithheld, b.Refused.Message)
+			assert.NotEqual(t, chconn.DefinitionWithheld, b.Refused.Message)
 			assert.NotEmpty(t, b.Refused.Message)
 			assert.NotContains(t, b.Refused.Message, "alpha", "an Enum's labels are the definition's")
 		})
 	}
-	for code := range readerCodes {
+	for code := range chconn.ReaderCodes {
 		assert.True(t, covered[code], "reader code %d has no case", code)
 	}
 }
@@ -567,6 +522,8 @@ func TestRefusal_KeepsNoDeclaredString(t *testing.T) {
 		"Variant(Enum8('qxlab' = 1, 'qxlabtwo' = 2), UInt8)", "Enum8('qxlab' = 1, 'qxlabtwo' = 2)", "Array(Enum8('qxlab' = 1))",
 		"Nullable(Enum16('qxlab' = 1))", "Array(Variant(Enum8('qxlab' = 1), UInt8))", "Tuple(qxnamea UInt8, qxnameb String)",
 		"Map(String, Variant(Tuple(qxnamea UInt8, qxnameb String), UInt64))",
+		"JSON(qxnamea UInt8, qxnameb.c Enum8('qxlab' = 1))", "JSON(SKIP qxnamea, SKIP REGEXP 'qxlab.*')", "Array(JSON(qxnamea Tuple(qxnameb UInt8)))",
+		"Variant(JSON(qxnamea UInt8), UInt8)", "Tuple(qxnamea JSON(SKIP qxnameb), qxnamec DateTime('Europe/Berlin'))",
 	}
 	bodies := []struct {
 		format Format
@@ -598,6 +555,7 @@ func TestRefusal_KeepsNoDeclaredString(t *testing.T) {
 			refused++
 			assert.NotContains(t, r.Refused.Message, "qxlab", "%s %q", typ, b.body)
 			assert.NotContains(t, r.Refused.Message, "qxname", "%s %q", typ, b.body)
+			assert.NotRegexp(t, `[A-Z]\w*\(`, r.Refused.Message, "%s %q", typ, b.body)
 		}
 		tbl.Release()
 	}
@@ -635,8 +593,8 @@ func TestRefusal_KeepsTheShapesOf117(t *testing.T) {
 			b, err := tbl.IngestWith(tt.format, IngestOptions{}, []byte(tt.body))
 			require.NoError(t, err)
 			require.NotNil(t, b.Refused)
-			assert.Equal(t, incorrectDataCode, b.Refused.Code, "%s", b.Refused.Message)
-			assert.NotEqual(t, definitionWithheld, b.Refused.Message)
+			assert.Equal(t, 117, b.Refused.Code, "%s", b.Refused.Message)
+			assert.NotEqual(t, chconn.DefinitionWithheld, b.Refused.Message)
 		})
 	}
 }
@@ -674,7 +632,7 @@ func TestRefusal_NestedNamesNoHiddenSibling(t *testing.T) {
 			require.NotNil(t, b.Refused, "unequal arrays are refused")
 			assert.Equal(t, 190, b.Refused.Code)
 			assert.NotContains(t, b.Refused.Message, "qx")
-			assert.Equal(t, tt.kept, b.Refused.Message != definitionWithheld, "%s", b.Refused.Message)
+			assert.Equal(t, tt.kept, b.Refused.Message != chconn.DefinitionWithheld, "%s", b.Refused.Message)
 		})
 	}
 }

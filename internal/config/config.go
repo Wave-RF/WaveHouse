@@ -341,7 +341,7 @@ func defaults() Config {
 		Server:     Server{Port: 8080, ShutdownTimeout: 10},
 		ClickHouse: ClickHouse{ChtypesAutofetch: true},
 		MQ:         MQ{Backend: MQEmbedded, AckWait: defaultAckWait, MaxAckPending: defaultMaxAckPending, Prefetch: defaultPrefetch, NATS: defaultMQNATS()},
-		Ingest:     Ingest{ParseTimeout: 30 * time.Second, MaxParseTimeout: 5 * time.Minute},
+		Ingest:     Ingest{ParseTimeout: time.Minute, MaxParseTimeout: 5 * time.Minute},
 		Cache: Cache{
 			Backend: CacheLocal, L1MaxCost: 64 << 20,
 			Redis: CacheRedisConfig{

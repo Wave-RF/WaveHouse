@@ -37,14 +37,20 @@ type unsentError string
 func (e unsentError) Error() string { return string(e) }
 
 // markUnsent sets Unsent on the rows of out, the first records of the window
-// win, that did not send ask's column. It reads the window again with another
+// win, that did not send ask's column. A row without a Line is not asked for. It
+// reads the window again, under the settings it was read with, with another
 // value for the column's default than the one the row holds, so a record whose
 // cell changes took the default. Not only the records in question: the same
 // bytes hold the same records, where a few of them on their own can be read as
 // others (a header, a line ending). That is one call more, or two where some row
 // already holds the first value, each made again only where readAgain's first
-// table has no answer.
-func (t *Table) markUnsent(c *cursor, ask *UnsentColumn, win []byte, records int, out Batch) error {
+// table has no answer. It compares the cells of the window's own reading, so it comes
+// before judgeAlone reads some of the records under another setting.
+func (t *Table) markUnsent(c *cursor, win []byte, records int, settings map[string]string, out Batch) error {
+	ask := c.opts.Unsent
+	if ask == nil {
+		return nil
+	}
 	var again [2][]int // rows, by which of the two values is the default
 	cells := map[int]string{}
 	for i, v := range out.Rows {
@@ -74,7 +80,7 @@ func (t *Table) markUnsent(c *cursor, ask *UnsentColumn, win []byte, records int
 		if rows == nil {
 			continue
 		}
-		read, err := t.readAgain(c, ask, n, win, records)
+		read, err := t.readAgain(c, ask, n, win, records, settings)
 		if err != nil {
 			return err
 		}
@@ -90,13 +96,14 @@ func (t *Table) markUnsent(c *cursor, ask *UnsentColumn, win []byte, records int
 	return nil
 }
 
+// unsentCause is why a record is declined whose dedupe id markUnsent had no answer for.
+func (c *cursor) unsentCause(err error) string {
+	return fmt.Sprintf("chtypes could not say which records sent %q: %s", c.opts.Unsent.Name, callCode(err))
+}
+
 // readAgain is the window win, a number of records, with ask's n-th unlikely
 // value as its column's default.
-func (t *Table) readAgain(c *cursor, ask *UnsentColumn, n int, win []byte, records int) (chtypes.BatchResult, error) {
-	settings := c.first
-	if c.off > 0 {
-		settings = c.later
-	}
+func (t *Table) readAgain(c *cursor, ask *UnsentColumn, n int, win []byte, records int, settings map[string]string) (chtypes.BatchResult, error) {
 	value, _ := unlikely(ask.Type, spellings[c.format], n)
 	defaults := []chtypes.ColumnDefault{{Name: ask.Name, Value: value}}
 	if t.role != nil {
@@ -150,6 +157,8 @@ type alone struct {
 	reads   func(cols []colDecl, name string) bool // readBy, any kind
 	probing time.Duration                          // how long schema may go on asking reads
 	tables  sync.Map                               // *lazyTable, by schema's argument
+	typed   lazyTable                              // typedOnly's
+	hashed  lazyTable                              // hashes'
 	stored  sync.Map                               // unlikelyStored's answers, by column
 }
 
@@ -168,19 +177,22 @@ type lazyTable struct {
 // on, which outlives it. The caller holds the table's lock.
 func (a *alone) schema(unread string) *chtypes.Schema {
 	v, _ := a.tables.LoadOrStore(unread, &lazyTable{})
-	l := v.(*lazyTable)
-	l.once.Do(func() {
+	return a.lazy(v.(*lazyTable), func() []colDecl {
 		if unread == "" {
-			l.c, _ = a.compile(typesOnly(a.cols))
-		} else {
-			// Out of time, the rest keep their expressions: the table can then
-			// refuse the window, which is no answer rather than a wrong one.
-			until := time.Now().Add(a.probing)
-			l.c, _ = a.compile(withoutReaders(a.cols, unread, func(cols []colDecl, name string) bool {
-				return time.Now().Before(until) && a.reads(cols, name)
-			}))
+			return typesOnly(a.cols)
 		}
+		// Out of time, the rest keep their expressions: the table can then
+		// refuse the window, which is no answer rather than a wrong one.
+		until := time.Now().Add(a.probing)
+		return withoutReaders(a.cols, unread, func(cols []colDecl, name string) bool {
+			return time.Now().Before(until) && a.reads(cols, name)
+		})
 	})
+}
+
+// lazy is l's table, of the columns that cols returns.
+func (a *alone) lazy(l *lazyTable, cols func() []colDecl) *chtypes.Schema {
+	l.once.Do(func() { l.c, _ = a.compile(cols()) })
 	if l.c == nil {
 		return nil
 	}
@@ -188,6 +200,8 @@ func (a *alone) schema(unread string) *chtypes.Schema {
 }
 
 func (a *alone) close() {
+	a.typed.c.close()
+	a.hashed.c.close()
 	a.tables.Range(func(_, v any) bool {
 		v.(*lazyTable).c.close()
 		return true

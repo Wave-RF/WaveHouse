@@ -5,12 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/wave-rf/chtypes/go/v2/chtypes"
+
+	"github.com/Wave-RF/WaveHouse/internal/chconn"
+	"github.com/Wave-RF/WaveHouse/internal/discovery"
 )
 
 // InsertSettings are the settings the ingest worker pins on the real INSERT,
@@ -20,11 +25,101 @@ import (
 // assuming the line's default (on, from 26.8). Returned fresh so a caller may
 // add its own pins without mutating ours.
 func InsertSettings() map[string]string {
+	settings := tableSettings()
+	maps.Copy(settings, inferenceSettings)
+	return settings
+}
+
+// tableSettings are the InsertSettings that matter to every table. The two
+// min_insert_block_size settings, at ClickHouse's defaults, hold far more than a batch,
+// so that one is stored as one block.
+func tableSettings() map[string]string {
 	return map[string]string{
 		"async_insert":                 "0",
 		"date_time_input_format":       "best_effort",
 		"input_format_null_as_default": "1",
+		"min_insert_block_size_rows":   "1048449",
+		"min_insert_block_size_bytes":  "268402944",
 	}
+}
+
+// withInference is settings, a call's own, with the ones a table with a column of an
+// inferred type is read under: inferenceSettings, and for a call with several records
+// (alone is false) the one that makes chtypes read each as if it came alone.
+// ClickHouse takes one type for a JSON path from all the rows it reads at once, so
+// "1.5" beside a date and time would be judged a date. That setting moves a table's
+// paths into its shared data, so the INSERT does not set it. To any other table they
+// all mean nothing, and take a third of a small body's parse.
+func (t *Table) withInference(settings map[string]string, alone bool) map[string]string {
+	all := maps.Clone(settings)
+	if len(t.c.source.texts) == 0 {
+		return all
+	}
+	maps.Copy(all, inferenceSettings)
+	all[objectsSetting] = "1"
+	if t.schema.ObjectsAsText {
+		all[objectsSetting] = "0"
+	}
+	if !alone {
+		all[togetherSetting] = "0"
+	}
+	return all
+}
+
+const togetherSetting = "max_dynamic_subcolumns_in_json_type_parsing"
+
+// objectsSetting says how an object is typed where no type is declared for it. The
+// server's own value decides, so the INSERT does not set it: discovery reads the value
+// that ClickHouse gives the tenant's user (TableSchema.ObjectsAsText).
+const objectsSetting = "input_format_json_try_infer_named_tuples_from_objects"
+
+// apart is withInference for a call of n records, each of which ClickHouse is to read
+// as a body of its own: it takes the types of a JSON path from the rows of one block, so
+// each gets a block. The setting belongs to these calls and must never reach the
+// worker's INSERT, which takes ten times as long with it.
+func (t *Table) apart(settings map[string]string, n int) map[string]string {
+	all := t.withInference(settings, true)
+	if n > 1 && len(t.c.source.texts) > 0 {
+		all["max_insert_block_size"] = "1"
+		delete(all, "min_insert_block_size_rows")
+		delete(all, "min_insert_block_size_bytes")
+	}
+	return all
+}
+
+// inferenceSettings decide which type and value a Dynamic, Variant or JSON
+// column stores. They are ClickHouse's defaults, the same on every supported
+// line, and pinned because a user profile that sets one otherwise would store
+// what nobody judged. A setting belongs here when it changes a stored value and
+// every supported line knows it (an unknown one fails the INSERT). They stay out
+// of compileSettings: which ones chtypes then declines filters over depends on
+// its build.
+var inferenceSettings = map[string]string{
+	"allow_simdjson":                                                         "1",
+	"date_time_overflow_behavior":                                            "ignore",
+	"input_format_json_max_depth":                                            "1000",
+	"input_format_try_infer_dates":                                           "1",
+	"input_format_try_infer_integers":                                        "1",
+	"input_format_try_infer_variants":                                        "0",
+	"input_format_try_infer_datetimes":                                       "1",
+	"input_format_json_empty_as_default":                                     "0",
+	"schema_inference_make_columns_nullable":                                 "3",
+	"input_format_json_read_bools_as_numbers":                                "1",
+	"input_format_json_read_bools_as_strings":                                "1",
+	"allow_special_bool_values_inside_variant":                               "0",
+	"input_format_json_map_as_array_of_tuples":                               "0",
+	"input_format_json_read_arrays_as_strings":                               "1",
+	"input_format_json_named_tuples_as_objects":                              "1",
+	"input_format_json_read_numbers_as_strings":                              "1",
+	"input_format_json_read_objects_as_strings":                              "1",
+	"schema_inference_make_json_columns_nullable":                            "0",
+	"input_format_json_try_infer_numbers_from_strings":                       "0",
+	"input_format_try_infer_datetimes_only_datetime64":                       "0",
+	"input_format_json_infer_incomplete_types_as_strings":                    "1",
+	"input_format_json_ignore_unknown_keys_in_named_tuple":                   "1",
+	"type_json_allow_duplicated_key_with_literal_and_nested_object":          "1",
+	"input_format_json_defaults_for_missing_elements_in_named_tuple":         "1",
+	"input_format_json_infer_array_of_dynamic_from_array_of_different_types": "1",
 }
 
 // IngestOptions adjusts how IngestWith reads a body. The zero value is
@@ -51,6 +146,10 @@ type IngestOptions struct {
 	TimeLimit time.Duration
 	// Unsent asks which records did not send one column; nil asks nothing.
 	Unsent *UnsentColumn
+	// Schema is Engine.Schema's answer that the caller decided the role's
+	// shape, the checks and Unsent from: Engine.IngestRole answers a window that
+	// would read another table with ErrRecompiled. nil is the first window's.
+	Schema *discovery.TableSchema
 }
 
 // parseSettings is what a body is parsed under: the insert pins, plus header
@@ -67,7 +166,7 @@ type IngestOptions struct {
 // as that value: the export's default renders null, which would store the
 // column's default. Measured on 26.8.15.10.
 func parseSettings(format Format, opts IngestOptions) (settings map[string]string, ok bool) {
-	settings = InsertSettings()
+	settings = tableSettings()
 	// Error recovery off at the call, the highest settings layer: a reader
 	// that skips a bad record can resume inside the next one (see Ingest).
 	settings["input_format_allow_errors_num"] = "0"
@@ -121,6 +220,10 @@ type RowVerdict struct {
 	// Unsent is whether the record left IngestOptions.Unsent's column out: no
 	// such key, a null, or an empty CSV field.
 	Unsent bool
+	// Source is the cells of Line that ClickHouse writes in another way than the
+	// record did, a number, a time or a string, as the record's own text of them
+	// (readStored), nil when there are none.
+	Source map[string]json.RawMessage
 }
 
 // Batch is a body's answer: a verdict per record, ClickHouse's refusal of the
@@ -253,14 +356,15 @@ func (t *Table) parse(c *cursor, win []byte, settings map[string]string, chk *ch
 	if c.whole {
 		insert = append(insert, chtypes.WithMemoryLimit(wholeMemory))
 	}
-	res, err := t.export(c.format, win, settings, insert, chk.filter)
+	res, err := exportFrom(t.c.schema, c.format, win, settings, insert, chk.filter)
 	if _, misuse := errors.AsType[*chtypes.UsageError](err); misuse && chk.filter != nil {
 		// The cached filter was evicted and closed between lookup and use,
 		// which chtypes refuses before reading the body. Fail the checks
 		// closed, as an evaluation error would, not the request. Any other
-		// error would come back the same from a second parse of the body.
-		*chk = checkState{uniform: ReasonDecline, cause: "the check's filter was closed before the parse"}
-		res, err = t.export(c.format, win, settings, insert, nil)
+		// error would come back the same from a second parse of the body. The
+		// window can have rows by now (judgeAlone), which stored still holds for.
+		*chk = checkState{uniform: ReasonDecline, cause: "the check's filter was closed before the parse", stored: chk.stored}
+		res, err = exportFrom(t.c.schema, c.format, win, settings, insert, nil)
 	}
 	if err != nil && callRefused(err) && t.role != nil && len(t.role.defaults) > 0 {
 		// A view's other options were checked when it was built, so a call
@@ -289,24 +393,37 @@ func callRefused(err error) bool {
 // callAnswer is the body's answer when parse returned err in place of a
 // result: chtypes' Unsupported is a decline like one a result reports, and a
 // refused call is ErrCallRefused.
-func callAnswer(err error) (Batch, error) {
+func (t *Table) callAnswer(err error) (Batch, error) {
 	if un, ok := errors.AsType[*chtypes.UnsupportedError](err); ok {
-		return Batch{Declined: batchCause(chtypes.BatchResult{
+		return Batch{Declined: t.declineCause(chtypes.BatchResult{
 			Outcome: chtypes.Unsupported, ErrMsg: un.Message, ErrCode: un.ChCode, Reason: un.Reason,
 		}, 0)}, nil
 	}
 	if callRefused(err) {
-		return Batch{}, fmt.Errorf("%w: %w", ErrCallRefused, err)
+		return Batch{}, fmt.Errorf("%w: %w", ErrCallRefused, callError{err})
+	}
+	if _, ok := chtypes.AsCallError(err); ok {
+		return Batch{}, callError{err}
 	}
 	return Batch{}, err
 }
 
+// callError is a chtypes call's error less its message, which can quote the
+// table's definition.
+type callError struct{ error }
+
+func (e callError) Error() string { return callCode(e.error) }
+func (e callError) Unwrap() error { return e.error }
+
 // checkState is the check filter one window parses with, or uniform, the one
-// answer every accepted record gets without one, and why.
+// answer every accepted record gets without one, and why. stored is the filter
+// the rows are held to again as they will be stored (readStored), nil when no
+// check needs that.
 type checkState struct {
 	filter  *chtypes.Filter
 	uniform string
 	cause   string
+	stored  *chtypes.Filter
 }
 
 // batch maps one window's chtypes answer to its verdicts: the first keep rows
@@ -325,9 +442,7 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 		if res.Outcome == chtypes.Rejected && res.ErrCode != 0 &&
 			(len(res.Rows) > 0 || res.Framing != nil || c.format == FormatCSVWithNames || c.format == FormatTSVWithNames) {
 			r := refusal(res)
-			if r.Code == nestedSizesCode {
-				r.Message = t.ownNested(r.Message)
-			}
+			r.Message = t.ownNested(r)
 			if r.Record > 0 {
 				r.Record += c.rows
 			}
@@ -336,12 +451,12 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 		}
 		// The reader stops at the first record it cannot answer for, so the
 		// rows it returned are not the body's: decline the body, not them.
-		return Batch{Declined: batchCause(res, c.rows)}
+		return Batch{Declined: t.declineCause(res, c.rows)}
 	}
 	// Accepted but withheld (the full-arity guard, a serialization failure):
 	// nothing can be forwarded, whatever the per-row detail says.
 	if res.ExportDeclined != "" {
-		return Batch{Declined: res.ExportDeclined}
+		return Batch{Declined: "the export was withheld, " + declineID(res.Outcome, res.ExportDeclinedReason, 0)}
 	}
 	// A setting the call asked for that the library declined, named at the
 	// batch level, declines the body even when no row carries it.
@@ -355,26 +470,40 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 	// envelope names: the table's wire columns, on a role's view too, where a
 	// column the role may not write carries what the server would store.
 	if len(res.Rows) > 0 && !slices.Equal(res.ExportColumns, t.WireColumns) {
-		return Batch{Declined: fmt.Sprintf("chtypes exported the columns %q, not the table's wire columns %q",
-			res.ExportColumns, t.WireColumns)}
+		return Batch{Declined: "chtypes exported other columns than the table's wire columns"}
 	}
 	out := Batch{Rows: make([]RowVerdict, keep), Columns: res.ExportColumns}
 	for i := range out.Rows {
-		v := rowVerdict(res.Rows[i], span(res, i), chk.filter != nil)
-		if v.Accepted && chk.uniform != "" {
-			v.Line, v.CheckReason, v.Message = nil, chk.uniform, chk.cause
-		}
-		if msg := t.beforeYearOne(v.Line); msg != "" {
-			v = RowVerdict{Declined: true, Message: msg}
-		}
-		out.Rows[i] = v
+		out.Rows[i] = t.verdict(c, win, res, i, chk)
 	}
-	if ask := c.opts.Unsent; ask != nil {
-		if err := t.markUnsent(c, ask, win, len(res.Rows), out); err != nil {
-			return Batch{Declined: fmt.Sprintf("chtypes could not say which records sent %q: %s", ask.Name, callCode(err))}
-		}
+	c.rereads = 0
+	own := t.ownText(c, win, res, keep)
+	if err := t.markUnsent(c, win, len(res.Rows), t.withInference(c.settings(), false), out); err != nil {
+		return Batch{Declined: c.unsentCause(err)}
 	}
+	alone := t.judgeAlone(c, win, res, own, chk, out)
+	cmp := t.comparison(c, win, res, own)
+	t.readStored(c, own, alone, cmp, chk, out)
+	cmp.compareTypes(alone, out)
 	return out
+}
+
+// verdict is record i's of res, an accepted window win.
+func (t *Table) verdict(c *cursor, win []byte, res chtypes.BatchResult, i int, chk *checkState) RowVerdict {
+	v := rowVerdict(res.Rows[i], span(res, i), chk.filter != nil)
+	if v.Accepted && chk.uniform != "" {
+		v.Line, v.CheckReason, v.Message = nil, chk.uniform, chk.cause
+	}
+	msg := t.beforeYearOne(v.Line)
+	if msg == "" && c.left {
+		if record := inputOf(win, res.Rows[i]); record != nil {
+			msg = t.unmatchedKey(record)
+		}
+	}
+	if msg != "" {
+		return RowVerdict{Declined: true, Message: msg}
+	}
+	return v
 }
 
 // yearZero matches a time the export writes in the year 0000. Sent text of the
@@ -396,14 +525,19 @@ func (t *Table) beforeYearOne(line []byte) string {
 	for _, c := range t.c.desc {
 		i := slices.Index(t.WireColumns, c.Name)
 		if i >= 0 && yearZero.Match(cells[i]) && slices.Contains(typeWords.FindAllString(c.Type, -1), "DateTime64") {
-			column := "a column"
-			if slices.Contains(t.writable(), c.Name) {
-				column = fmt.Sprintf("column %q", c.Name)
-			}
-			return column + " holds a time before the year 1 in UTC, which cannot be stored"
+			return t.columnName(c.Name) + " holds a time before the year 1 in UTC, which cannot be stored"
 		}
 	}
 	return ""
+}
+
+// columnName is name for a message, which does not name a column the role may
+// not write: its DEFAULT filled it.
+func (t *Table) columnName(name string) string {
+	if !slices.Contains(t.writable(), name) {
+		return "a column"
+	}
+	return fmt.Sprintf("column %q", name)
 }
 
 // callCode names a call error by its class, ClickHouse's code and chtypes'
@@ -412,42 +546,63 @@ func callCode(err error) string {
 	if e, ok := errors.AsType[unsentError](err); ok {
 		return e.Error()
 	}
-	var call chtypes.CallError
-	if e, ok := errors.AsType[*chtypes.UnsupportedError](err); ok {
-		call = e.CallError
-	} else if e, ok := errors.AsType[*chtypes.SchemaError](err); ok {
-		call = e.CallError
+	call, ok := chtypes.AsCallError(err)
+	if !ok {
+		return fmt.Sprintf("%T", err)
 	}
 	return strings.Join(strings.Fields(fmt.Sprintf("%T %s %s", err, call.ChName, call.Reason)), " ")
 }
 
-// batchCause is a batch's own cause when it was not accepted: its message, the
-// reason's catalog id for a decline, its code and where it was refused, its
-// record numbers counted after the base records of earlier windows.
-// ExportDeclined is no cause here: for such a batch it only says that nothing
-// was exported.
-func batchCause(res chtypes.BatchResult, base int) string {
-	msg := renumber(res.ErrMsg, base)
-	if msg == "" {
-		msg = "batch " + string(res.Outcome)
-	}
-	var detail []string
-	if res.Reason != "" {
-		detail = append(detail, "reason "+res.Reason)
-	}
-	if res.ErrCode != 0 {
-		detail = append(detail, fmt.Sprintf("code %d", res.ErrCode))
+// declineCause names why chtypes did not answer for a body: its reason, the
+// column where its text tells one, and the record, counted after the base
+// records of earlier windows. Never the text: it can quote the table's
+// definition. ExportDeclined is no cause here: for such a batch it only says
+// that nothing was exported.
+func (t *Table) declineCause(res chtypes.BatchResult, base int) string {
+	cause := declineID(res.Outcome, res.Reason, res.ErrCode)
+	if columns := t.declinedColumns(res.ErrMsg); len(columns) > 0 {
+		cause += ", column " + strings.Join(columns, " or ")
 	}
 	switch {
 	case res.RefusedAt == chtypes.RefusedAtRow && res.RefusedRow != nil:
-		detail = append(detail, fmt.Sprintf("at record %d", base+int(*res.RefusedRow)+1)) //nolint:gosec // an index into this window's records
+		cause += fmt.Sprintf(", at record %d", base+int(*res.RefusedRow)+1) //nolint:gosec // an index into this window's records
 	case res.RefusedAt != "":
-		detail = append(detail, "at "+string(res.RefusedAt))
+		cause += ", for the body as a whole"
 	}
-	if len(detail) > 0 {
-		msg += " (" + strings.Join(detail, ", ") + ")"
+	return cause
+}
+
+// declineID is a decline's reason in chtypes' catalog, else its code or outcome.
+func declineID(outcome chtypes.Outcome, reason string, code int32) string {
+	switch {
+	case reason != "":
+		return "reason " + reason
+	case code > 0:
+		return fmt.Sprintf("code %d", code)
+	default:
+		return "outcome " + string(outcome)
 	}
-	return msg
+}
+
+// namedColumn and namedCall are what a decline's text says it is about: a
+// column, or the function a column's expression calls, in lower case.
+var (
+	namedColumn = regexp.MustCompile("\\bcolumn ['\"`]?(\\w+)")
+	namedCall   = regexp.MustCompile(`\bDEFAULT (\w+)\(`)
+)
+
+// declinedColumns is the columns a record of t may write that msg, a decline's
+// text, is about, quoted.
+func (t *Table) declinedColumns(msg string) []string {
+	column, call := namedColumn.FindStringSubmatch(msg), namedCall.FindStringSubmatch(msg)
+	var names []string
+	for _, c := range t.c.desc {
+		if slices.Contains(t.writable(), c.Name) && (column != nil && column[1] == c.Name ||
+			column == nil && call != nil && strings.Contains(strings.ToLower(c.DefaultExpr), call[1]+"(")) {
+			names = append(names, strconv.Quote(c.Name))
+		}
+	}
+	return names
 }
 
 // skippedDecline declines a batch whose reader skipped any row or byte while
@@ -480,21 +635,25 @@ func (t *Table) checkFilter(checks []Predicate) *checkState {
 	if f == nil {
 		return &checkState{uniform: ReasonDecline, cause: "the check will not compile: " + cause}
 	}
-	return &checkState{filter: f}
+	chk := &checkState{filter: f}
+	stored := t.storedChecks(checks)
+	if len(stored) == 0 {
+		return chk
+	}
+	expr, params, _ = t.render(stored) // a part of what rendered above
+	if chk.stored, cause = t.filterFor(expr, params); chk.stored == nil {
+		return &checkState{uniform: ReasonDecline, cause: "the check will not compile: " + cause}
+	}
+	return chk
 }
 
 // leanDocs asks a batch for its verdicts and exported bytes only.
 const leanDocs = chtypes.DocFlags(0)
 
-// export is the one parse, with insert as its column list and insert options
-// (insertOptions). It names no zone, so the body parses in the zone of the
-// server the schema compiled on: a session_timezone that changed timezone()'s
-// answer would be declined per row.
-func (t *Table) export(format Format, body []byte, settings map[string]string, insert []chtypes.RowsOption, f *chtypes.Filter) (chtypes.BatchResult, error) {
-	return exportFrom(t.c.schema, format, body, settings, insert, f)
-}
-
-// exportFrom is export over schema.
+// exportFrom is the one parse, with insert as its column list and insert options
+// (insertOptions). It names no zone, so the body parses in the zone of the server
+// the schema compiled on: a session_timezone that changed timezone()'s answer would
+// be declined per row.
 func exportFrom(schema *chtypes.Schema, format Format, body []byte, settings map[string]string, insert []chtypes.RowsOption, f *chtypes.Filter) (chtypes.BatchResult, error) {
 	opts := append([]chtypes.RowsOption{
 		chtypes.WithSettings(settings),
@@ -512,6 +671,7 @@ func exportFrom(schema *chtypes.Schema, format Format, body []byte, settings map
 // Outcome (chtypes applies every promotion), and the batch's own list through
 // batchSettingsDecline.
 func rowVerdict(r chtypes.RowResult, line []byte, filtered bool) RowVerdict {
+	line, _ = literalKeys(line, 0, nil)
 	switch r.Outcome {
 	case chtypes.Accepted:
 		if filtered {
@@ -557,7 +717,7 @@ func batchSettingsDecline(res chtypes.BatchResult) string {
 // refusal is a rejected batch's verdict, naming the first record the reader
 // did not accept: the records before it parsed, so its index is the caller's.
 func refusal(res chtypes.BatchResult) *Refusal {
-	r := &Refusal{Code: int(res.ErrCode), Message: withoutDefinitionText(int(res.ErrCode), res.ErrMsg)}
+	r := &Refusal{Code: int(res.ErrCode), Message: chconn.WithoutDefinitionText(int(res.ErrCode), res.ErrMsg)}
 	for i, row := range res.Rows {
 		if row.Outcome != chtypes.Accepted {
 			r.Record = i + 1
@@ -567,61 +727,19 @@ func refusal(res chtypes.BatchResult) *Refusal {
 	return r
 }
 
-// definitionMarker is how ClickHouse says an expression of the table's own
-// definition (a DEFAULT, a key, partition or TTL expression, a CHECK over a
-// conversion) was being evaluated or analyzed when it refused the record. Such
-// a message can quote the definition anywhere, its head included (the value a
-// conversion failed on, a constant, every DEFAULT of the table), so it is
-// withheld whole and the client keeps its exception code and record. A
-// record's own parse error carries no marker, unless the bytes it echoes do:
-// that message is withheld too, which loses its locator and leaks nothing.
-var definitionMarker = regexp.MustCompile(`(?i)while executing '|\bin scope\b`)
-
-// readerCodes are the exception codes ClickHouse's input reader raises for a
-// record's own bytes, measured over every column type and format on build
-// 20261104.224808 and held, a case per code, by
-// TestRefusal_KeepsTheReaderMessage on the build in use (26.8 build
-// 20261105.095805). A refusal with any other code has its message withheld
-// however it is worded: that is how the definition's evaluation refuses a
-// record. 36, which the reader raises only for an AggregateFunction state, is
-// withheld as the broad BAD_ARGUMENTS it is; 117 and 190 are kept only in the
-// shapes readerShapes lists.
-var readerCodes = map[int]bool{
-	25: true, 26: true, 27: true, 32: true, 33: true, 38: true, 41: true, 69: true, 72: true,
-	117: true, 130: true, 131: true, 190: true, 376: true, 407: true, 467: true, 563: true,
-	632: true, 675: true, 676: true, 691: true,
-}
-
-// readerShapes narrows a reader code that a definition raises too, with no
-// marker, to the messages measured to quote only the record's own bytes and
-// the columns it named: a constant arrayMap of unequal arrays in a DEFAULT is
-// 190 as a Nested group's unequal arrays are.
-var readerShapes = map[int]*regexp.Regexp{
-	incorrectDataCode: incorrectData,
-	nestedSizesCode:   nestedSizes,
-}
-
-// nestedSizesCode is ClickHouse's SIZES_OF_ARRAYS_DONT_MATCH.
-const nestedSizesCode = 190
-
-// nestedSizes is 190 for a Nested group whose arrays differ in length. It
-// names two of the group's columns, one of which can be a sibling the record
-// did not write (a DEFAULT or MATERIALIZED one), so Table.ownNested keeps it
-// only when the record could have written both.
-var nestedSizes = regexp.MustCompile(`^Elements '(.+?)' and '(.+?)' of Nested data structure '.+?' \(Array columns\) have different array sizes\.$`)
-
 // ownNested is a refusal's message, withheld when it is a Nested group's
-// sizes naming a column a record of t may not write.
-func (t *Table) ownNested(msg string) string {
-	m := nestedSizes.FindStringSubmatch(msg)
-	if m == nil {
-		return msg
+// sizes naming a column a record of t may not write: one of the two can be a
+// sibling the record did not write (a DEFAULT or MATERIALIZED one).
+func (t *Table) ownNested(r *Refusal) string {
+	a, b, ok := chconn.NestedSizes(r.Code, r.Message)
+	if !ok {
+		return r.Message
 	}
 	cols := t.writable()
-	if slices.Contains(cols, m[1]) && slices.Contains(cols, m[2]) {
-		return msg
+	if slices.Contains(cols, a) && slices.Contains(cols, b) {
+		return r.Message
 	}
-	return definitionWithheld
+	return chconn.DefinitionWithheld
 }
 
 // writable is the columns a record of t may write.
@@ -632,66 +750,9 @@ func (t *Table) writable() []string {
 	return t.WireColumns
 }
 
-// checkHead is a CHECK violation: the sentence naming the constraint, its
-// table (with the tenant's database) and the row, unless the expression came
-// out NULL, then its quote of the expression and of the row's values. The
-// constraint and the row are kept.
-var checkHead = regexp.MustCompile(`(?s)^Constraint (.+?) for table .+? is violated( at row \d+)?\. Expression: `)
-
-// incorrectData is the shapes of 117 (INCORRECT_DATA) the reader raises for
-// a record's own bytes, quoting only those bytes and the names the record
-// used; another shape, a Variant's whole type among them, is withheld.
-var incorrectData = regexp.MustCompile(`^(?:Unknown field found |Duplicate field found |Expected end of line|JSON object should start with|JSON object/array should have equal number of|Unexpected symbol for key|Cannot insert data into JSON column|Cannot parse JSON object here|Cannot read JSON field here: |\s*You have carriage return|Incorrect data: )`)
-
-// typeText is a reader quoting a column's type whole ("Cannot parse JSON
-// value of type Variant(...) here"), which holds the strings the definition
-// declares: Enum labels, Tuple element names.
-var typeText = regexp.MustCompile(`value of type `)
-
-// enumHint is the near-miss labels ClickHouse suggests for an unknown Enum
-// element, which are the definition's. It runs to the last "]", so a label
-// holding one is cut whole; at worst it takes the client's key name with it.
-var enumHint = regexp.MustCompile(`(?s), maybe you meant: \[.*\]`)
-
-// violatedConstraint is ClickHouse's VIOLATED_CONSTRAINT: a CHECK refused the
-// record. A message of that code in a shape checkHead does not know is withheld.
-const violatedConstraint = 469
-
-// incorrectDataCode is ClickHouse's INCORRECT_DATA.
-const incorrectDataCode = 117
-
-// definitionWithheld replaces a refusal's message that can quote the definition,
-// in the server's log line too: such a message can list every DEFAULT of the
-// table, a keyed hash's key among them, and a WARN exports at 100%.
-const definitionWithheld = "ClickHouse's message is withheld, since it can quote the table's definition"
-
-// withoutDefinitionText is a refusal's message less what it quotes of the
-// table's definition (Eric's choice, 2026-11-05): a reader's message is kept,
-// a CHECK's is cut to the sentence naming it, and any other is withheld.
-func withoutDefinitionText(code int, msg string) string {
-	switch {
-	case definitionMarker.MatchString(msg):
-		return definitionWithheld
-	case code == violatedConstraint:
-		if m := checkHead.FindStringSubmatch(msg); m != nil {
-			return "Constraint " + m[1] + " is violated" + m[2] + "."
-		}
-		return definitionWithheld
-	case !readerCodes[code], typeText.MatchString(msg), readerShapes[code] != nil && !readerShapes[code].MatchString(msg):
-		return definitionWithheld
-	default:
-		return enumHint.ReplaceAllString(msg, "")
-	}
-}
-
-// declinedVerdict reports an outcome that is not a verdict about the data,
-// keeping the engine's own wording when it supplied any.
+// declinedVerdict reports an outcome that is not a verdict about the data.
 func declinedVerdict(r chtypes.RowResult) RowVerdict {
-	msg := r.ErrMsg
-	if msg == "" {
-		msg = string(r.Outcome)
-	}
-	return RowVerdict{Declined: true, Message: msg}
+	return RowVerdict{Declined: true, Message: declineID(r.Outcome, r.Reason, r.ErrCode)}
 }
 
 // span slices row i's exported line out of the payload, dropping the trailing

@@ -55,10 +55,17 @@ type isolationWorker struct {
 
 func startIsolationWorker(t *testing.T) isolationWorker {
 	t.Helper()
+	return startIsolationWorkerAs(t, testCHUser)
+}
+
+// startIsolationWorkerAs is startIsolationWorker writing as another user of the
+// test ClickHouse.
+func startIsolationWorkerAs(t *testing.T, user string) isolationWorker {
+	t.Helper()
 	ch := env(t).ch
 	q := &isolationQueue{MockPublisher: &testutil.MockPublisher{}, handler: make(chan func(*mq.Message), 1)}
 	target := func(tenant.ID) chconn.Target {
-		return chconn.Target{URL: ch.httpURL(), Username: testCHUser, Password: testCHPassword, Database: testCHDatabase}
+		return chconn.Target{URL: ch.httpURL(), Username: user, Password: testCHPassword, Database: testCHDatabase}
 	}
 	stop, _, err := ingest.StartIngestWorker(context.Background(), q, &testutil.MockCache{}, target, nil, seedLimits, ingest.ConsumerSettings{})
 	require.NoError(t, err)

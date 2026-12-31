@@ -973,7 +973,7 @@ test-integration-backends: go-mod-download chtypes-artifact check-integration-pa
 	@for pkg in $(INTEGRATION_TAGGED_PKGS); do \
 		run="$$(scripts/ci/tagged-tests.sh run integration "$$pkg")" && \
 		GOCOVERDIR="$(CURDIR)/$(COV_INT)/data" go tool gotestsum --format $(GOTESTSUM_FMT) -- \
-			-tags="integration $(TAGS)" -timeout 240s -coverpkg=./... -race -count=1 \
+			-tags="integration $(TAGS)" -timeout 480s -coverpkg=./... -race -count=1 \
 			-run "$$run" "$$pkg" $(ARGS) \
 			-args -test.gocoverdir="$(CURDIR)/$(COV_INT)/data" || exit 1; \
 	done

@@ -79,7 +79,7 @@ func (t *Table) ParseRow(columns []string, row []byte) (*Row, error) {
 	if t.c == nil {
 		return nil, t.unavailable()
 	}
-	opts := []chtypes.BlockOption{chtypes.WithSettings(InsertSettings())}
+	opts := []chtypes.BlockOption{chtypes.WithSettings(t.withInference(tableSettings(), true))}
 	if !slices.Equal(columns, t.WireColumns) {
 		if err := t.insertableList(columns); err != nil {
 			return nil, err

@@ -356,6 +356,19 @@ func (e *Engine) Table(id tenant.ID, name string) (*Table, error) {
 	return t, nil
 }
 
+// Schema is what the table's current handle was compiled from: the schema a
+// caller decides a role's shape, its checks and IngestOptions.Unsent from,
+// passing it on as IngestOptions.Schema. Not the registry's, which is newer
+// while a Bind runs. An error is Table's.
+func (e *Engine) Schema(id tenant.ID, name string) (*discovery.TableSchema, error) {
+	t, err := e.Table(id, name)
+	if err != nil {
+		return nil, err
+	}
+	defer t.Release()
+	return t.schema, nil
+}
+
 // Bind resolves the library for the tenant's serverVersion and (re)compiles a
 // handle per table, on a server handle in the tenant's zone, keeping every
 // compiled table whose columns, zone and library are unchanged. It is called
@@ -564,6 +577,7 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 			p.c.alone.reads = func(cols []colDecl, name string) bool {
 				return readBy(lib, srv, cols, name, "DEFAULT", "MATERIALIZED", "ALIAS")
 			}
+			p.c.keyed = keyedColumns(p.c.desc, ts.ObjectsAsText)
 			p.wire = wireColumns(p.c.desc)
 			p.inputs = inputColumns(lib, srv, decl, p.wire)
 			if p.cols, p.cause = declaredColumns(lib, p.c.desc, tz); p.cause != "" {
@@ -587,14 +601,14 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 			// Nobody holds a pointer to a new table yet, so it is filled before
 			// it is published rather than swapped.
 			t = &Table{Name: p.ts.Name, tenant: s.id, Generation: 1}
-			t.install(p.c, p.cause, p.wire, p.inputs, p.cols, p.sig)
+			t.install(p.ts, p.c, p.cause, p.wire, p.inputs, p.cols, p.sig)
 			added[p.ts.Name] = t
 			continue
 		}
 		t.mu.Lock()
 		old := t.detachLocked()
 		t.Generation++
-		t.install(p.c, p.cause, p.wire, p.inputs, p.cols, p.sig)
+		t.install(p.ts, p.c, p.cause, p.wire, p.inputs, p.cols, p.sig)
 		t.mu.Unlock()
 		old.close()
 	}
@@ -674,6 +688,8 @@ type Table struct {
 	inputs []string
 	// c is the compiled handle; nil means unavailable.
 	c *compiled
+	// schema is what c was compiled from (Engine.Schema).
+	schema *discovery.TableSchema
 	// cols maps every column the compiled schema declares, of every kind, to
 	// how render writes a predicate over it — what render tests a predicate's
 	// column against.
@@ -713,9 +729,11 @@ func (t *Table) unavailable() *Unavailable {
 // install sets a freshly compiled shape, or the cause it did not compile,
 // which the same schema gives again. The caller holds t.mu exclusively, or is
 // the only goroutine that can see t.
-func (t *Table) install(c *compiled, cause string, wire, inputs []string, cols map[string]filterColumn, sig string) {
+func (t *Table) install(ts *discovery.TableSchema, c *compiled, cause string, wire, inputs []string, cols map[string]filterColumn, sig string) {
 	t.c, t.cause, t.standing = c, cause, cause != ""
 	t.WireColumns, t.inputs, t.cols, t.sig = wire, inputs, cols, sig
+	schema := *ts
+	t.schema = &schema // its own, so no two compiles share one
 }
 
 // detachLocked takes the handle off the table. The caller holds t.mu
@@ -737,8 +755,8 @@ func (t *Table) close(cause string) {
 	c.close()
 }
 
-// signature is the column shape, definition and zone a handle was compiled
-// for: a key, partition or TTL change recompiles as a column change does. An
+// signature is the column shape, definition, zone and typing of objects a handle was
+// compiled for: a key, partition or TTL change recompiles as a column change does. An
 // unchanged signature keeps the handle and the generation, so a refresh that
 // discovers nothing new costs no compiles and invalidates no cached filter; a
 // zone change is a new server and a new generation, so no filter built under
@@ -749,9 +767,7 @@ func signature(ts *discovery.TableSchema, tz string) string {
 		fmt.Fprintf(&b, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
 			c.Position, c.Name, c.Type, c.DefaultKind, c.DefaultExpression)
 	}
-	b.WriteString(tz)
-	b.WriteString("\x1e")
-	b.WriteString(ts.DDL)
+	fmt.Fprintf(&b, "%s\x1e%t\x1e%s", tz, ts.ObjectsAsText, ts.DDL)
 	return b.String()
 }
 

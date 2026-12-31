@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/wave-rf/chtypes/go/v2/chtypes"
@@ -86,19 +87,11 @@ type compiled struct {
 	filters *filterCache
 	desc    []chtypes.Column
 	alone   alone
+	source  *sourceColumns
+	keyed   map[string]bool // the columns that take an object's fields by name (keyedColumns)
 }
 
-// compileTable compiles stmt on srv and reads its columns back. A non-empty
-// second return is the cause.
-func compileTable(lib *chtypes.Library, srv *chtypes.Server, stmt string) (*compiled, string) {
-	c, err := compileStatement(lib, srv, stmt)
-	if err != nil {
-		return nil, describeCompileError(err)
-	}
-	return c, ""
-}
-
-// compileStatement is compileTable with the library's error as it came.
+// compileStatement compiles stmt on srv and reads its columns back.
 func compileStatement(lib *chtypes.Library, srv *chtypes.Server, stmt string) (*compiled, error) {
 	s, err := lib.CompileTable(stmt, chtypes.OnServer(srv), chtypes.WithSettings(compileSettings),
 		chtypes.WithPosture(chtypes.PostureLoad))
@@ -110,7 +103,10 @@ func compileStatement(lib *chtypes.Library, srv *chtypes.Server, stmt string) (*
 		_ = s.Close()
 		return nil, fmt.Errorf("cannot describe the compiled table: %w", err)
 	}
-	return &compiled{schema: s, filters: newFilterCache(filterCacheSize), desc: d.Columns}, nil
+	return &compiled{
+		schema: s, filters: newFilterCache(filterCacheSize), desc: d.Columns,
+		source: newSourceColumns(lib.BuildInfo().ClickHouseVersion, d.Columns),
+	}, nil
 }
 
 // compileSchema compiles a table from its own definition
@@ -180,11 +176,11 @@ var namingDeclines = map[string]bool{
 	"encryption-codec":             true,
 }
 
-// definitionCause is why a table's own definition did not compile, safe to
-// log: an external engine's definition carries its wiring (endpoint, bucket,
-// user, access key), and ClickHouse's message for a refused statement and most
-// of chtypes' declines quote text from it, so a cause is ClickHouse's code and
-// code name, or chtypes' catalog reason with, for namingDeclines, its message.
+// definitionCause is why a table did not compile, safe to log: an external
+// engine's definition carries its wiring (endpoint, bucket, user, access key),
+// and ClickHouse's message for a refused statement and most of chtypes' declines
+// quote text from it, so a cause is ClickHouse's code and code name, or chtypes'
+// catalog reason with, for namingDeclines, its message.
 func definitionCause(err error) string {
 	var se *chtypes.SchemaError
 	if errors.As(err, &se) {
@@ -196,7 +192,7 @@ func definitionCause(err error) string {
 	var ue *chtypes.UnsupportedError
 	if errors.As(err, &ue) && ue.Reason != "" {
 		if namingDeclines[ue.Reason] {
-			return describeCompileError(err)
+			return fmt.Sprintf("chtypes declined: %s (reason %s)", ue.Message, ue.Reason)
 		}
 		return "chtypes declined: " + ue.Reason
 	}
@@ -209,7 +205,15 @@ func compileColumns(lib *chtypes.Library, srv *chtypes.Server, cols []colDecl) (
 	if err != nil {
 		return nil, "cannot build the table's CREATE statement: " + err.Error()
 	}
-	return compileTable(lib, srv, stmt)
+	c, err := compileStatement(lib, srv, stmt)
+	if err != nil {
+		cause := definitionCause(err)
+		if m := namedColumn.FindStringSubmatch(err.Error()); m != nil && slices.ContainsFunc(cols, func(c colDecl) bool { return c.Name == m[1] }) {
+			cause += fmt.Sprintf(", column %q", m[1])
+		}
+		return nil, cause
+	}
+	return c, ""
 }
 
 // close releases the filters, then the schema. A filter holds a counted
@@ -221,22 +225,4 @@ func (c *compiled) close() {
 	c.alone.close()
 	c.filters.closeAll()
 	_ = c.schema.Close()
-}
-
-// describeCompileError keeps ClickHouse's own refusal (a real code) distinct
-// from chtypes declining to answer — the two mean different things to an
-// operator and to the HTTP status a caller picks.
-func describeCompileError(err error) string {
-	var se *chtypes.SchemaError
-	if errors.As(err, &se) {
-		return fmt.Sprintf("compile refused with ClickHouse code %d: %s", se.ChCode, se.Message)
-	}
-	var ue *chtypes.UnsupportedError
-	if errors.As(err, &ue) {
-		if ue.Reason == "" {
-			return "chtypes declined: " + ue.Message
-		}
-		return fmt.Sprintf("chtypes declined: %s (reason %s)", ue.Message, ue.Reason)
-	}
-	return err.Error()
 }

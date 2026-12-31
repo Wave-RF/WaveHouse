@@ -31,6 +31,8 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
@@ -42,6 +44,7 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/mq/natstest"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
+	"github.com/Wave-RF/WaveHouse/internal/testutil/storedir"
 	"github.com/Wave-RF/WaveHouse/internal/typelayer"
 	"github.com/Wave-RF/WaveHouse/pkg/policy"
 	"github.com/Wave-RF/WaveHouse/pkg/settings"
@@ -498,6 +501,41 @@ func writeSettingsFiles(dir string, files map[string][]byte) error {
 	return nil
 }
 
+// bootApp boots a process of its own over settingsDir, with limits, and returns its
+// base URL once it is live.
+func bootApp(t *testing.T, settingsDir string, limits config.Ingest) string {
+	t.Helper()
+	ctx := context.Background()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	a, err := app.New(ctx, app.Options{Listener: ln, Config: &config.Config{
+		DataDir:  storedir.New(t),
+		Server:   config.Server{ShutdownTimeout: 10},
+		MQ:       embeddedMQ(),
+		Cache:    config.Cache{Backend: config.CacheLocal, L1MaxCost: 1 << 20},
+		Dedupe:   config.Dedupe{Backend: config.DedupePebble},
+		Coord:    config.Coord{Backend: config.CoordLocal},
+		Ingest:   limits,
+		Roles:    config.AllRoles(),
+		Settings: config.Settings{Dir: settingsDir},
+	}})
+	require.NoError(t, err)
+	runCtx, stop := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- a.Run(runCtx) }()
+	t.Cleanup(func() {
+		stop()
+		assert.NoError(t, <-runDone)
+		closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		assert.NoError(t, a.Close(closeCtx))
+	})
+	baseURL := "http://" + ln.Addr().String()
+	require.NoError(t, waitForLive(ctx, baseURL, 30*time.Second))
+	return baseURL
+}
+
 // waitForLive polls /livez until it returns 200 or the timeout elapses,
 // reporting the last response so a degraded boot's diagnostic surfaces.
 func waitForLive(ctx context.Context, baseURL string, timeout time.Duration) error {
@@ -572,6 +610,10 @@ func startClickHouse(ctx context.Context) (*chInstance, error) {
 		Files: []testcontainers.ContainerFile{{
 			Reader:            strings.NewReader("<clickhouse><shutdown_wait_unfinished>1</shutdown_wait_unfinished></clickhouse>"),
 			ContainerFilePath: "/etc/clickhouse-server/config.d/test_shutdown.xml",
+			FileMode:          0o644,
+		}, {
+			Reader:            strings.NewReader(testUsers()),
+			ContainerFilePath: "/etc/clickhouse-server/users.d/test_users.xml",
 			FileMode:          0o644,
 		}},
 		WaitingFor: wait.ForAll(

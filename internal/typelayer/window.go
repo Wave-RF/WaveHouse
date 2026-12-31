@@ -15,6 +15,7 @@ import (
 
 	"github.com/wave-rf/chtypes/go/v2/chtypes"
 
+	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
 
@@ -120,11 +121,18 @@ type cursor struct {
 	off    int               // where the next window starts in body
 	rows   int               // records earlier windows answered
 	array  bool              // a JSONEachRow body that is one JSON array
+	opens  int               // the offset just past its `[`
 	prefix []byte            // repeated before every later window
 	grow   int               // multiplies lim.Bytes, for a window read again
 	tried  int               // the end of the window being grown, 0 when none is
 	whole  bool              // read the rest in one call
 	done   bool
+	keyed  bool // the body's keys have been through literalKeys
+	left   bool // and it left one as it is
+
+	rereads   int  // of maxRereads in this window
+	unsettled bool // whether settle left most of the rows it compared, and is not worth its time
+	naming    int  // of maxNaming
 }
 
 // newCursor validates format and opts and builds the walk over body.
@@ -161,23 +169,27 @@ func newCursor(format Format, opts IngestOptions, body []byte) (*cursor, error) 
 		}
 		c.later[key] = "0"
 	case FormatJSONEachRow:
-		c.array = startsArray(body)
+		c.opens = arrayAt(body)
+		c.array = c.opens > 0
 	}
 	return c, nil
 }
 
-// startsArray reports whether the first byte past a UTF-8 BOM and whitespace
-// is `[`; chtypes' own Framing confirms it after the first window.
-func startsArray(b []byte) bool {
-	b = bytes.TrimPrefix(b, []byte("\xEF\xBB\xBF"))
-	for _, x := range b {
+// arrayAt is the offset just past b's `[` when that is its first byte past a
+// UTF-8 BOM and whitespace, else 0; chtypes' own Framing confirms it after the
+// first window.
+func arrayAt(b []byte) int {
+	bom := len(b) - len(bytes.TrimPrefix(b, []byte("\xEF\xBB\xBF")))
+	for i, x := range b[bom:] {
 		switch x {
 		case ' ', '\t', '\n', '\r', '\f', '\v':
 			continue
+		case '[':
+			return bom + i + 1
 		}
-		return x == '['
+		return 0
 	}
-	return false
+	return 0
 }
 
 // fit caps a window's records at the limits' values over a table of columns
@@ -193,7 +205,8 @@ func (c *cursor) next() (int, bool) {
 	if c.whole {
 		return len(c.body), true
 	}
-	limit := min(len(c.body), c.off+max(c.lim.Bytes*c.grow-len(c.prefix), 1))
+	// What precedes an array's `[` does not count: a window without it reads as no array.
+	limit := min(len(c.body), max(c.off, c.opens)+max(c.lim.Bytes*c.grow-len(c.prefix), 1))
 	end := c.scan(limit)
 	if end <= c.tried {
 		// The window was already full of records and the reader stopped in the
@@ -292,6 +305,14 @@ func (c *cursor) scan(limit int) int {
 	return limit
 }
 
+// settings are the ones the next window is read with.
+func (c *cursor) settings() map[string]string {
+	if c.off > 0 {
+		return c.later
+	}
+	return c.first
+}
+
 // window is the bytes one call reads for body[c.off:end], with how many
 // bytes of our own lead them.
 func (c *cursor) window(end int, final bool) (win []byte, lead int) {
@@ -329,9 +350,9 @@ func (c *cursor) advance(res chtypes.BatchResult, lead, kept, next int, desc []c
 		case c.array:
 			c.prefix = []byte("[")
 		case c.format == FormatCSVWithNames || c.format == FormatTSVWithNames:
-			c.prefix = head
+			c.prefix = shortHeader(c.format, head)
 		case c.format == FormatCSV || c.format == FormatTSV:
-			if p := detectedHeader(c.format, head, desc); p != nil {
+			if p := detectedHeader(c.format, shortHeader(c.format, head), desc); p != nil {
 				c.prefix, c.later = p, c.first
 			}
 		}
@@ -380,12 +401,85 @@ func detectedHeader(format Format, head []byte, desc []chtypes.Column) []byte {
 	return append(out, eol...)
 }
 
-// headerRows splits a detected header into its non-empty rows of fields, as
-// the reader reads them (CSV: `"` quoting with `""`, unquoted fields trimmed
-// of spaces and tabs, a line ending at LF, CRLF or CR; TSV: backslash
-// escapes, a line ending at LF), and the line end its last row had.
+// separated is FormatTSV for a TSV format and FormatCSV for a CSV one.
+func separated(format Format) Format {
+	if format == FormatTSV || format == FormatTSVWithNames {
+		return FormatTSV
+	}
+	return FormatCSV
+}
+
+// shortHeader is head, the bytes before a CSV or TSV body's first record, without the
+// space and the empty lines a client can fill it with, which add nothing to the names.
+func shortHeader(format Format, head []byte) []byte {
+	format = separated(format)
+	rows, eol := headerRows(format, bytes.TrimPrefix(head, []byte("\xEF\xBB\xBF")))
+	var out []byte
+	for _, row := range rows {
+		for i, field := range row {
+			switch {
+			case format == FormatTSV && i > 0:
+				out = append(out, '\t')
+			case i > 0:
+				out = append(out, ',')
+			}
+			if format == FormatTSV {
+				out = append(out, tsvField.Replace(field)...)
+			} else {
+				out = append(out, `"`+strings.ReplaceAll(field, `"`, `""`)+`"`...)
+			}
+		}
+		out = append(out, eol...)
+	}
+	if len(out) >= len(head) {
+		return head
+	}
+	return out
+}
+
+// headOf is the header before the records of win, which res read, as shortHeader
+// writes it, and with types after a detected one's names (detectedHeader), so that no
+// record is read as them. A JSON body has none: an array's records are lines by
+// themselves.
+func headOf(format Format, win []byte, res chtypes.BatchResult, desc []chtypes.Column) []byte {
+	first := res.Rows[0].InputSpan
+	if format == FormatJSONEachRow || first == nil {
+		return nil
+	}
+	head := shortHeader(format, win[:min(offset(first.Off), len(win))])
+	if format == FormatCSV || format == FormatTSV {
+		return detectedHeader(format, head, desc)
+	}
+	return head
+}
+
+// headerRows splits a detected header into its non-empty rows of names, or of types, and
+// returns the line end its last row had.
 func headerRows(format Format, b []byte) (rows [][]string, eol string) {
-	var row []string
+	lines, eol := fieldRows(format, b)
+	for _, line := range lines {
+		row := make([]string, len(line))
+		for i, field := range line {
+			row[i] = field.text
+		}
+		rows = append(rows, row)
+	}
+	return rows, eol
+}
+
+// textField is a field of a CSV or TSV line, without its quotes and escapes.
+type textField struct {
+	text   string
+	quoted bool // in CSV
+}
+
+// fieldRows splits the lines of a CSV or TSV text that are not empty into fields, as
+// the reader reads them (CSV: `"` quoting with `""`, unquoted fields trimmed
+// of spaces and tabs, as is what follows a closing quote, a line ending at LF,
+// CRLF or CR; TSV: backslash escapes, a line ending at LF), and the line end
+// its last row had.
+func fieldRows(format Format, b []byte) (rows [][]textField, eol string) {
+	var row []textField
 	var field []byte
 	quoted, inQuote := false, false
 	end := func(term string) {
@@ -393,9 +487,9 @@ func headerRows(format Format, b []byte) (rows [][]string, eol string) {
 		if format == FormatCSV && !quoted {
 			f = strings.Trim(f, " \t")
 		}
-		row = append(row, f)
+		row = append(row, textField{f, quoted})
 		if term != "" {
-			if len(row) > 1 || row[0] != "" || quoted {
+			if len(row) > 1 || f != "" || quoted {
 				rows, eol = append(rows, row), term
 			}
 			row = nil
@@ -427,6 +521,7 @@ func headerRows(format Format, b []byte) (rows [][]string, eol string) {
 			end("\r\n")
 		case x == '\n', format == FormatCSV && x == '\r':
 			end(string(x))
+		case quoted && (x == ' ' || x == '\t'):
 		default:
 			field = append(field, x)
 		}
@@ -484,17 +579,23 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 		return Batch{}, t.unavailable()
 	}
 	c.fit(len(t.cols))
+	if !c.keyed && c.format == FormatJSONEachRow && len(t.c.keyed) > 0 {
+		fields := 1
+		if c.array {
+			fields = 2
+		}
+		var left string
+		c.body, left = literalKeys(c.body, fields, t.c.keyed)
+		c.left = left != ""
+	}
+	c.keyed = true
 	chk := t.checkFilter(checks)
 	for {
 		end, final := c.next()
 		win, lead := c.window(end, final)
-		settings := c.first
-		if c.off > 0 {
-			settings = c.later
-		}
-		res, err := t.parse(c, win, settings, chk)
+		res, err := t.parse(c, win, t.withInference(c.settings(), false), chk)
 		if err != nil {
-			return callAnswer(err)
+			return t.callAnswer(err)
 		}
 		if !final && (!spansKnown(res) || (c.off == 0 && c.format == FormatJSONEachRow && res.Framing != nil &&
 			(res.Framing.Container == "array") != c.array)) {
@@ -570,13 +671,9 @@ func (t *Table) closeAt(c *cursor, res chtypes.BatchResult, lead, j int, chk *ch
 		win = append(win, c.prefix...)
 	}
 	win = append(append(win, c.body[c.off:end]...), suffix...)
-	settings := c.first
-	if c.off > 0 {
-		settings = c.later
-	}
-	closed, err := t.parse(c, win, settings, chk)
+	closed, err := t.parse(c, win, t.withInference(c.settings(), false), chk)
 	if err != nil {
-		return callAnswer(err)
+		return t.callAnswer(err)
 	}
 	b := t.batch(c, win, closed, chk, len(closed.Rows))
 	c.done = b.Refused != nil || b.Declined != ""
@@ -660,8 +757,9 @@ func (e *Engine) TakeParseSlot(ctx context.Context) (release func(), err error) 
 // IngestRole parses body as the role's view of table (RoleTable), a window
 // at a time, re-acquiring the view for each window and releasing it between
 // them, so a rebind waits on one window rather than the whole body. Every
-// window must come from the one compiled handle the first did: a rebind
-// between two is ErrRecompiled, retried by the caller.
+// window must come from the one compiled handle opts.Schema names, or the
+// first did: a rebind before or between them is ErrRecompiled, for the client
+// to send the body again.
 //
 // A parse slot is held for one window and given back, so one-window bodies
 // take turns with long ones instead of waiting for them to end. A body of
@@ -682,7 +780,7 @@ func (e *Engine) IngestRole(ctx context.Context, id tenant.ID, table string, sha
 	if err != nil {
 		return Batch{}, err
 	}
-	long, err := e.isLong(id, table, shape, c)
+	long, err := e.isLong(id, table, shape, opts.Schema, c)
 	if err != nil {
 		return Batch{}, err
 	}
@@ -694,11 +792,11 @@ func (e *Engine) IngestRole(ctx context.Context, id tenant.ID, table string, sha
 	}
 
 	var out Batch
-	var handle *compiled
+	schema, started := opts.Schema, false
 	var spent, waited time.Duration
 	window := func() (Batch, error) {
 		wait, busy := slotWait, ErrBusy
-		if handle != nil {
+		if started {
 			wait, busy = 0, ErrLongBusy
 			if opts.TimeLimit > 0 {
 				wait = max(opts.TimeLimit-waited, 1)
@@ -711,22 +809,18 @@ func (e *Engine) IngestRole(ctx context.Context, id tenant.ID, table string, sha
 			return Batch{}, err
 		}
 		defer func() { <-e.slots }()
-		tbl, err := e.RoleTable(id, table, shape)
+		tbl, err := e.roleTableOf(id, table, shape, schema)
 		if err != nil {
 			return Batch{}, err
 		}
 		defer tbl.Release()
-		if handle == nil {
-			handle = tbl.c
-		} else if tbl.c != handle {
-			return Batch{}, ErrRecompiled
-		}
+		schema, started = tbl.schema, true
 		start := time.Now()
 		defer func() { spent += time.Since(start) }()
 		return tbl.ingestNext(c, checks)
 	}
 	for !c.done {
-		if handle != nil {
+		if started {
 			if err := ctx.Err(); err != nil {
 				return Batch{}, err
 			}
@@ -746,8 +840,8 @@ func (e *Engine) IngestRole(ctx context.Context, id tenant.ID, table string, sha
 }
 
 // isLong reports whether c's body takes more than one window of the table.
-func (e *Engine) isLong(id tenant.ID, table string, shape RoleShape, c *cursor) (bool, error) {
-	tbl, err := e.RoleTable(id, table, shape)
+func (e *Engine) isLong(id tenant.ID, table string, shape RoleShape, schema *discovery.TableSchema, c *cursor) (bool, error) {
+	tbl, err := e.roleTableOf(id, table, shape, schema)
 	if err != nil {
 		return false, err
 	}

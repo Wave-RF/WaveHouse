@@ -67,8 +67,9 @@ func (e *RoleRefused) Error() string {
 }
 
 // ErrRecompiled is Engine.IngestRole's answer for a body whose table was
-// recompiled between two of its windows: a schema change, which a retry reads
-// under the new schema.
+// recompiled between two of its windows, or since the caller read the schema it
+// decided the role's shape from (IngestOptions.Schema): a schema change, which a
+// retry reads under the new schema.
 var ErrRecompiled = errors.New("typelayer: the table was recompiled while the request's body was being read")
 
 // ErrCallRefused is Ingest's answer when chtypes refused the call for

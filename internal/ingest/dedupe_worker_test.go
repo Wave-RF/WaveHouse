@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -342,6 +343,23 @@ func TestDedupeWorker_AFullIngestQueueHoldsItsShard(t *testing.T) {
 	full.Store(false)
 	h.wait(t, 3)
 	assert.Equal(t, []string{"e1", "o1", "e2"}, h.out.records(), "in the order delivered, each once")
+}
+
+// An event the ingest queue refuses for its size is sent again as it is, and never
+// without its source: nobody judged that row.
+func TestDedupeWorker_SendsOnlyTheEventItWasGiven(t *testing.T) {
+	const event = `{"table_name":"events","scope":"","received_timestamp":"t","format":"JSONCompactEachRow","columns":["id","v"],"row":[1,20],"source":{"v":20.0}}`
+	h := startDedupe(t, 1, nil)
+	h.out.fail = func(n int) error {
+		if n <= 2 {
+			return fmt.Errorf("wrapped: %w", mq.ErrTooLarge)
+		}
+		return nil
+	}
+	h.stage.deliver(events, event, "1", 0)
+	h.wait(t, 1)
+	assert.Equal(t, []string{event}, h.out.records())
+	assert.Equal(t, 3, h.out.attempts())
 }
 
 // A publish the ingest queue could not take for another reason holds the

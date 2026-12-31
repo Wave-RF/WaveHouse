@@ -210,7 +210,7 @@ func TestEngineAbort(t *testing.T) {
 		{"recompiled between windows", typelayer.ErrRecompiled, 503, unavailable, "5", nil, refusalUnavailable, "WARN"},
 		{"no slot", typelayer.ErrBusy, 503, "ingest validation is busy", "1", nil, refusalBusy, "WARN"},
 		{"no long body's place", typelayer.ErrLongBusy, 503, "ingest validation is busy", "5", nil, refusalBusy, "WARN"},
-		{"time limit", typelayer.ErrTimeLimit, 422, "ingest validation took longer than the time limit (90s)", "", nil, refusalTimeLimit, "WARN"},
+		{"time limit", typelayer.ErrTimeLimit, 422, "ingest validation took longer than the time limit (90s), set by ingest.parse_timeout", "", nil, refusalTimeLimit, "WARN"},
 		{"a role that cannot be enforced", &typelayer.RoleRefused{Cause: "c"}, 500, "this role's insert permissions cannot be enforced on this table", "", final, refusalRoleRefused, "ERROR"},
 		{"a call chtypes refuses", fmt.Errorf("%w: no such setting", typelayer.ErrCallRefused), 500, failed, "", final, refusalFailed, "ERROR"},
 		{"a library fault", errors.New("chtypes: internal error"), 500, failed, "", nil, refusalFailed, "ERROR"},
