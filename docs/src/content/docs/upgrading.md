@@ -7,7 +7,7 @@ sidebar:
 
 WaveHouse is pre-1.0, so a minor release can change configuration, wire formats and on-disk state without an automatic migration. This page lists what to do for each upgrade, in order. The [changelog](https://github.com/Wave-RF/WaveHouse/blob/main/CHANGELOG.md) has the full list of changes behind each step.
 
-## From 0.3.0 to the next release
+## From 0.3.0 to 0.4.0
 
 This section covers the unreleased changes on `main`, and may change before the release. It lists only the breaking items a deployment must act on; the [changelog](https://github.com/Wave-RF/WaveHouse/blob/main/CHANGELOG.md) has the rest. Do steps 1 to 17 before the upgrade, while 0.3.0 still runs: the first twelve decide whether ingest works and what gets stored. Steps 18 to 23 are what clients, dashboards and alerts see afterwards, and step 24 is for a rollback.
 
@@ -71,6 +71,7 @@ This section covers the unreleased changes on `main`, and may change before the 
 22. **Expect the stored `DEFAULT`, not `NULL`, for an omitted key.** A record that omits a `Nullable(T) DEFAULT …` column now stores the default, where 0.2.0 through 0.3.0 stored `NULL`.
 23. **Check readers of float values in `JSON` and `Dynamic` columns.** A float with no fraction, such as `20.0`, is now stored as an `Int64` there, so `v.price.:Float64` is `NULL` for that row, and one from 2^64 up, or below -2^63, as a `String`, until 1e21 (or -1e21), from where it stays a float. Give the path a type (`JSON(price Float64)`), which keeps it. On ClickHouse 26.3, such a large number in a `JSON` column goes to the dead-letter queue instead, and some very large and very small values of `Float` columns change in the last digit. See [numbers on their way to ClickHouse](/deployment#chtypes-artifacts).
 24. **Before rolling back to 0.3.0, remove the new keys.** 0.3.0 refuses a key it does not know. Take `ingest.parse_timeout` out of every `config.json`, and the `ingest` block and the `clickhouse.chtypes_*` keys out of boot config, with their `WH_INGEST_*` and `WH_CHTYPES_*` environment variables. With a boot key or variable left, 0.3.0 does not start; with the `config.json` key left, a flat settings directory does not boot, and in a [nested](/deployment#the-nested-settings-directory) one that tenant answers `503`. ClickHouse can stay on 26.8.
+25. **Check clients that write the `/v1/query` body themselves.** A key the query does not have is now refused with `400 unknown field "<key>"`, where it used to be dropped and the rest of the query run: a misspelled `filter` returned every row. So is anything after the query object, and a `time_range` with a `since` or `until` but no `column`. A `time_range` with an `until` and no `since` now applies its `until`, where it used to apply no window at all ([Structured Query](/api#post-v1querytabletable--structured-query)). Both SDKs send only keys the server has.
 
 ### Versions
 
