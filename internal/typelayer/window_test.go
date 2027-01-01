@@ -811,6 +811,34 @@ func TestShortHeader(t *testing.T) {
 	assert.Equal(t, plain, padded)
 }
 
+// TestIngest_NoRecords: a body without a record, only a header or nothing at all, has the
+// same answer whatever the columns' types are.
+func TestIngest_NoRecords(t *testing.T) {
+	t.Parallel()
+	columns := []discovery.Column{{Name: "id", Type: "UInt32"}, {Name: "v", Type: "UInt32"}}
+	typed := []string{"Dynamic", "Array(Dynamic)", "Variant(Int64, String)", "JSON", "Map(String, JSON)"}
+	onEachLine(t, columns, func(t *testing.T, eng *Engine, line string) {
+		var schemas []*discovery.TableSchema
+		for _, typ := range append([]string{"UInt32"}, typed...) {
+			schemas = append(schemas, &discovery.TableSchema{Name: typ, Columns: []discovery.Column{columns[0], {Name: "v", Type: typ, Position: 2}}})
+		}
+		eng.Bind("none", line+".1.1", "UTC", schemas)
+		for _, format := range []Format{FormatCSV, FormatTSV, FormatCSVWithNames, FormatTSVWithNames, FormatJSONEachRow} {
+			for _, body := range []string{"", "id,v", "id,v\n", "id\tv", "id\tv\n", "v\n"} {
+				judge := func(table string) Batch {
+					b, err := eng.IngestRole(t.Context(), "none", table, RoleShape{}, format, IngestOptions{}, []byte(body))
+					require.NoError(t, err)
+					return b
+				}
+				want := judge("UInt32")
+				for _, typ := range typed {
+					assert.Equal(t, want, judge(typ), "%s, format %v: %q", typ, format, body)
+				}
+			}
+		}
+	})
+}
+
 // TestIngest_HeaderInLaterWindows: a header that ClickHouse detected is one for every
 // window and for every record judged by itself, whatever the columns' types are, and no
 // record is read as the types that can follow the names.

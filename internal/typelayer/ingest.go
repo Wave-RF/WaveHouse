@@ -473,6 +473,9 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 		return Batch{Declined: "chtypes exported other columns than the table's wire columns"}
 	}
 	out := Batch{Rows: make([]RowVerdict, keep), Columns: res.ExportColumns}
+	if keep == 0 {
+		return out
+	}
 	for i := range out.Rows {
 		out.Rows[i] = t.verdict(c, win, res, i, chk)
 	}
