@@ -571,7 +571,8 @@ func (a *alone) typedOnly(typed map[string]bool) *chtypes.Schema {
 }
 
 // hashes is typedOnly with a column after each typed one, and each JSON, that has the hash
-// of its value, in which the types of all that it holds count.
+// of its value, in which the types of all that it holds count, but for those of one value
+// whose bytes are the same: an Int64 and a UInt64, or a type and its Nullable.
 func (a *alone) hashes(src *sourceColumns) *chtypes.Schema {
 	return a.lazy(&a.hashed, func() (cols []colDecl) {
 		for _, c := range typesOnly(a.cols) {
