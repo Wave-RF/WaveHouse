@@ -270,6 +270,28 @@ func TestWithTimes(t *testing.T) {
 	}
 }
 
+// TestWithTimes_Escapes: a time or a key with one stays as the client wrote it where only
+// its escapes differ from the exported text, since a Variant picks a type by them.
+func TestWithTimes_Escapes(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct{ typ, sent, cell, want string }{
+		{"Variant(DateTime, String)", `"2020-01-01T00:00:00\u005a"`, `"2020-01-01T00:00:00Z"`, `"2020-01-01T00:00:00\u005a"`},
+		{"Variant(DateTime, String)", `"2020-01-01 00:00:00"`, `"2020-01-01T00:00:00Z"`, `"2020-01-01T00:00:00Z"`},
+		{"Variant(DateTime, String)", `"2020-01-01 \u0061"`, `"2020-01-01 a"`, `"2020-01-01 \u0061"`},
+		{"Array(Variant(Date, String))", `["2020-01-0\u0031",18262]`, `["2020-01-01","2020-01-01"]`, `["2020-01-0\u0031","2020-01-01"]`},
+		{"Variant(Map(Date, UInt8), Map(String, UInt8))", `{"2020-01-0\u0031":1}`, `{"2020-01-01":1}`, `{"2020-01-0\u0031":1}`},
+		{"Variant(JSON, DateTime)", `"2020-01-01T00:00:00\u005a"`, `"2020-01-01T00:00:00Z"`, `"2020-01-01T00:00:00\u005a"`},
+		{"Variant(DateTime, Enum8('2020-01-01T00:00:00Z' = 1))", `"2020-01-01 00:00:00"`, `"2020-01-01T00:00:00Z"`, ""},
+		{"Variant(DateTime, Enum8('2020-01-01T00:00:00Z' = 1))", `1577836800`, `"2020-01-01T00:00:00Z"`, ""},
+	} {
+		m := newSourceColumns("26.8.1.1", []chtypes.Column{{Name: "v", Type: tt.typ}})
+		text, ok := m.withTimes(FormatJSONEachRow, "v", []byte(tt.cell), []byte(tt.sent))
+		assert.Equal(t, tt.want != "", ok, "%s: %s", tt.typ, tt.sent)
+		assert.Equal(t, tt.want, string(text), "%s: %s", tt.typ, tt.sent)
+		assert.False(t, m.sameText("v", []byte(tt.cell), []byte(tt.sent)), "%s: %s", tt.typ, tt.sent)
+	}
+}
+
 // TestSameTimes: a cell and what was read of it pair value by value, or their times are not
 // known to be the same.
 func TestSameTimes(t *testing.T) {

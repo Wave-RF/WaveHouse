@@ -1307,6 +1307,8 @@ func (m *sourceColumns) sameText(column string, cell, own []byte) bool {
 		}
 		text, wrote := own[leaf.start:leaf.end], cell[at.start:at.end]
 		switch {
+		case m.variants[column] && !bytes.Equal(bytes.TrimRight(own[leaf.key:leaf.start], " \t\r\n:"), bytes.TrimRight(cell[at.key:at.start], " \t\r\n:")):
+			return false // the key of a Map, which picks a member too
 		case at.kind != leaf.kind, leaf.kind == '[' && at.size != leaf.size:
 			return false
 		case leaf.kind == '[' || leaf.kind == '{' || bytes.Equal(text, wrote):
@@ -1372,7 +1374,7 @@ func placesOf(typ string, inJSON bool) *declared {
 	case "Tuple":
 		return &declared{places: of(typeArgs(args))}
 	case "Variant":
-		return &declared{either: of(typeArgs(args))}
+		return &declared{either: of(typeArgs(args)), free: enumOfTimes.MatchString(args)}
 	case "Map":
 		pair := of(typeArgs(args))
 		return &declared{box: '{', keys: pair[0] != nil, each: pair[1]}
@@ -1400,6 +1402,9 @@ func placesOf(typ string, inJSON bool) *declared {
 	// A time type, or one that this does not know, of which everything counts as one.
 	return &declared{value: clock, below: clock && args != "" && !timeType.MatchString(name), free: !clock}
 }
+
+// enumOfTimes matches an Enum with a name that can be a time's text.
+var enumOfTimes = regexp.MustCompile(`\bEnum\w*\(.*'(\d{4}-\d\d-\d\d|-?\d+:\d\d:\d\d)`)
 
 // objectType matches the type of a path of a JSON that takes an object sent there.
 var objectType = regexp.MustCompile(`^(Nullable\()?(Tuple|Map|JSON)`)
@@ -1483,8 +1488,10 @@ func (d *declared) mark(cell []byte, leaves []jsonLeaf) {
 // it stores that as the client wrote it. An array or object that it read as a text goes
 // as that text when there is space in it, which EncodeCells would leave out, or when it
 // is in a CSV or TSV field, where the INSERT could read more in it than the field's
-// reader did. It reports false when it cannot say which of cell's times own's is, for a
-// key that is in cell twice, or whether one is of a declared type.
+// reader did. A time that the client wrote as the exported one, but for its escapes, stays
+// as it is, and so does such a key: a Variant takes a text with escapes for its String,
+// not for its time. It reports false when it cannot say which of cell's times own's is,
+// for a key that is in cell twice, or whether one is of a declared type.
 func (m *sourceColumns) withTimes(format Format, column string, cell, own []byte) ([]byte, bool) {
 	clocks, texts := m.clocks[column], format != FormatJSONEachRow && !m.jsons[column]
 	if !clocks && !bytes.Contains(cell, []byte(`"[`)) && !bytes.Contains(cell, []byte(`"{`)) {
@@ -1511,19 +1518,26 @@ func (m *sourceColumns) withTimes(format Format, column string, cell, own []byte
 		if at == nil {
 			continue
 		}
-		if key := cell[at.key:at.start]; at.timeKey && read[i].renamed && timeText.Match(key) {
+		if key := cell[at.key:at.start]; at.timeKey && read[i].renamed && timeText.Match(key) && keyOf(cell, *at) != keyOf(own, leaf) {
 			put(leaf.key, leaf.start, key)
 		}
-		switch text := cell[at.start:at.end]; {
-		case at.kind != 's':
-		case at.time && at.untyped && leaf.kind == 's' && timeText.Match(text) && !bytes.Equal(text, own[leaf.start:leaf.end]):
+		text := cell[at.start:at.end]
+		clock := at.kind == 's' && at.time && timeText.Match(text) &&
+			(leaf.kind == '0' || leaf.kind == 's' && !sameString(text, own[leaf.start:leaf.end]))
+		switch {
+		case clock && at.untyped:
 			return nil, false // of a Variant's JSON or of another of its types
-		case (leaf.kind == '[' || leaf.kind == '{') && (texts || spacedText(own[leaf.start:leaf.end], text)),
-			at.time && timeText.Match(text) && (leaf.kind == '0' || leaf.kind == 's'):
+		case clock, at.kind == 's' && (leaf.kind == '[' || leaf.kind == '{') && (texts || spacedText(own[leaf.start:leaf.end], text)):
 			put(leaf.start, leaf.end, text)
 		}
 	}
 	return append(out, own[done:]...), true
+}
+
+// sameString reports whether the JSON strings a and b differ in nothing but escapes.
+func sameString(a, b []byte) bool {
+	var x, y string
+	return bytes.Equal(a, b) || json.Unmarshal(a, &x) == nil && json.Unmarshal(b, &y) == nil && x == y
 }
 
 // timeAtTwo reports whether cell has a declared time at a path that two of leaves, its
