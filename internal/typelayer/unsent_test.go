@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -431,6 +432,11 @@ func TestCanAskUnsent(t *testing.T) {
 		{typ: "Array(Dynamic)", json: `[]`, csv: `"[]"`},
 		{typ: "Map(String, Variant(UInt8, String))", json: `{}`, csv: `"{}"`},
 	}
+	schemas := make([]*discovery.TableSchema, len(types))
+	for i, c := range types {
+		schemas[i] = &discovery.TableSchema{Name: strconv.Itoa(i), Columns: []discovery.Column{{Name: "id", Type: c.typ, Position: 1}, {Name: "s", Type: "String", Position: 2}}}
+	}
+	eng := testEngine(t, schemas...)
 	for i, c := range types {
 		t.Run(c.typ, func(t *testing.T) {
 			t.Parallel()
@@ -439,7 +445,6 @@ func TestCanAskUnsent(t *testing.T) {
 				_, ok := unlikely(c.typ, asJSON, n)
 				require.True(t, ok)
 			}
-			eng := testEngine(t, &discovery.TableSchema{Name: "one", Columns: []discovery.Column{{Name: "id", Type: c.typ, Position: 1}, {Name: "s", Type: "String", Position: 2}}})
 			csv, tsv := cmp.Or(c.csv, c.json), cmp.Or(c.tsv, c.json)
 			if tsv == "-" {
 				tsv = "" // an empty TSV field is an empty string
@@ -454,7 +459,7 @@ func TestCanAskUnsent(t *testing.T) {
 				{FormatTSV, tsv + "\ta\n\\N\tb\n"},
 			} {
 				want := map[Format][]bool{FormatJSONEachRow: {false, true, true}, FormatCSV: {false}, FormatCSVWithNames: {true}, FormatTSV: {false, true}}[b.format]
-				got, err := eng.IngestRole(t.Context(), tenant.Default, "one", RoleShape{}, b.format, IngestOptions{Unsent: askUnsent("id", c.typ)}, []byte(b.body))
+				got, err := eng.IngestRole(t.Context(), tenant.Default, strconv.Itoa(i), RoleShape{}, b.format, IngestOptions{Unsent: askUnsent("id", c.typ)}, []byte(b.body))
 				require.NoError(t, err)
 				require.Nil(t, got.Refused, "%d format %d: %+v", i, b.format, got.Refused)
 				require.Empty(t, got.Declined, "format %d", b.format)

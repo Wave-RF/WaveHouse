@@ -6,7 +6,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
@@ -32,5 +34,33 @@ func TestIngest_WindowsAcceptABigMapBody(t *testing.T) {
 		if !r.Accepted {
 			t.Fatalf("record %d: %s", i+1, r.Message)
 		}
+	}
+}
+
+// TestIngest_WindowsAnswerAsOneCall: whatever the window size, a body gets
+// the answer one call over it gives: the same verdicts and exported lines in
+// the same order, or the same refusal numbered from the body's first record.
+func TestIngest_WindowsAnswerAsOneCall(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, windowTable())
+	tbl, err := eng.Table(tenant.Default, "win")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	now := time.Date(2026, 3, 4, 5, 6, 7, 123456789, time.UTC)
+	for _, c := range windowBodies() {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var want string
+			for i, lim := range windowSizes {
+				b, err := tbl.IngestWith(c.format, IngestOptions{StrictPositional: c.strict, Now: now, Window: lim}, []byte(c.body))
+				require.NoError(t, err)
+				if i == 0 {
+					want = answer(b)
+					continue
+				}
+				assert.Equal(t, want, answer(b), "window %+v", lim)
+			}
+			t.Log(want)
+		})
 	}
 }

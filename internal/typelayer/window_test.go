@@ -213,34 +213,6 @@ func windowBodies() []struct {
 	}
 }
 
-// TestIngest_WindowsAnswerAsOneCall: whatever the window size, a body gets
-// the answer one call over it gives: the same verdicts and exported lines in
-// the same order, or the same refusal numbered from the body's first record.
-func TestIngest_WindowsAnswerAsOneCall(t *testing.T) {
-	t.Parallel()
-	eng := testEngine(t, windowTable())
-	tbl, err := eng.Table(tenant.Default, "win")
-	require.NoError(t, err)
-	t.Cleanup(tbl.Release)
-	now := time.Date(2026, 3, 4, 5, 6, 7, 123456789, time.UTC)
-	for _, c := range windowBodies() {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-			var want string
-			for i, lim := range windowSizes {
-				b, err := tbl.IngestWith(c.format, IngestOptions{StrictPositional: c.strict, Now: now, Window: lim}, []byte(c.body))
-				require.NoError(t, err)
-				if i == 0 {
-					want = answer(b)
-					continue
-				}
-				assert.Equal(t, want, answer(b), "window %+v", lim)
-			}
-			t.Log(want)
-		})
-	}
-}
-
 // TestCursor_ScanCountsTheReadersRecords: scan ends a record where
 // ClickHouse's reader does, for every body the reader accepts, so a window's
 // record cap counts records and not the newlines inside them.
@@ -339,12 +311,12 @@ func TestIngest_DeclineNamesTheBodysRecord(t *testing.T) {
 	tbl, err := eng.Table(tenant.Default, "snow")
 	require.NoError(t, err)
 	t.Cleanup(tbl.Release)
-	for _, record := range []int{405, 4500, 9000} { // in windows one, two and three
+	for _, record := range []int{41, 450, 900} { // in windows one, two and three
 		t.Run(strconv.Itoa(record), func(t *testing.T) {
 			t.Parallel()
 			const line = `{"page":"/a","sid":1}` + "\n"
-			body := strings.Repeat(line, record-1) + `{"page":"/b"}` + "\n" + strings.Repeat(line, 10_000-record)
-			b, err := tbl.Ingest(FormatJSONEachRow, []byte(body))
+			body := strings.Repeat(line, record-1) + `{"page":"/b"}` + "\n" + strings.Repeat(line, 1000-record)
+			b, err := tbl.IngestWith(FormatJSONEachRow, IngestOptions{Window: Limits{Records: 410, Bytes: 1 << 20}}, []byte(body))
 			require.NoError(t, err)
 			assert.Equal(t, fmt.Sprintf(`reason non-reproducible-expression, column "sid", at record %d`, record), b.Declined)
 			assert.Empty(t, b.Rows)
