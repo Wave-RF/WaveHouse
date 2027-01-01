@@ -185,3 +185,21 @@ func TestIntegration_ServerZoneAgreesWithClickHouse(t *testing.T) {
 		assert.Equal(t, server, checked, "insert check vs WHERE %s %v", expr, params)
 	}
 }
+
+// try is do for a statement that the server may refuse: its HTTP status and answer.
+func (ch *zonedCH) try(sql string, settings map[string]string) (int, string) {
+	ch.t.Helper()
+	q := url.Values{}
+	for k, v := range settings {
+		q.Set(k, v)
+	}
+	req, err := http.NewRequestWithContext(ch.t.Context(), http.MethodPost, ch.url+"/?"+q.Encode(), strings.NewReader(sql))
+	require.NoError(ch.t, err)
+	req.SetBasicAuth("default", "test")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(ch.t, err)
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(ch.t, err)
+	return resp.StatusCode, string(body)
+}
