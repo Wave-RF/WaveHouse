@@ -421,7 +421,7 @@ func (t *Table) readStored(c *cursor, own []map[string]clientText, alone map[int
 	var sourced []*insertRow
 	for len(rows) > 0 {
 		var again, unread []*insertRow
-		for i, read := range t.readRows(c, rows, chk.stored) {
+		for i, read := range t.readRows(c, rows, chk.stored, cmp) {
 			row, v := rows[i], &out.Rows[rows[i].at]
 			switch {
 			case read.CheckReason != "" || chk.stored != nil && !read.refused && read.Line == nil:
@@ -462,7 +462,7 @@ func (t *Table) readStored(c *cursor, own []map[string]clientText, alone map[int
 	for _, row := range sourced {
 		row.line = row.judged
 	}
-	for i, read := range t.readRows(c, sourced, chk.stored) {
+	for i, read := range t.readRows(c, sourced, chk.stored, cmp) {
 		if v := &out.Rows[sourced[i].at]; read.Line == nil || t.c.source.besideOthers(t.WireColumns, read.Line) {
 			failCheck(v, read)
 		}
@@ -516,8 +516,8 @@ func (t *Table) declineOther(c *cursor, cmp *typeComparison, rows []*insertRow, 
 // returns which they are. The setting that keeps the records of a window apart
 // (withInference) also keeps the elements of an array apart, which an INSERT of the
 // record does not. own is the client's text of each record, and res its answer to the
-// bytes win.
-func (t *Table) judgeAlone(c *cursor, win []byte, res chtypes.BatchResult, own []map[string]clientText, chk *checkState, out Batch) map[int]bool {
+// bytes win. cmp keeps what their values are read as.
+func (t *Table) judgeAlone(c *cursor, win []byte, res chtypes.BatchResult, own []map[string]clientText, cmp *typeComparison, chk *checkState, out Batch) map[int]bool {
 	var some []int
 	alone, mixed := map[int]bool{}, t.mixedRecords(own, out)
 	for i, v := range out.Rows {
@@ -525,7 +525,7 @@ func (t *Table) judgeAlone(c *cursor, win []byte, res chtypes.BatchResult, own [
 			some, alone[i] = append(some, i), true
 		}
 	}
-	judge := func(some []int) bool { return t.judgeApart(c, win, res, some, chk, out) }
+	judge := func(some []int) bool { return t.judgeApart(c, win, res, some, cmp, chk, out) }
 	for part := range parts(some, func(i int) int { return len(inputOf(win, res.Rows[i])) }) {
 		if len(part) > 1 && judge(part) {
 			continue
@@ -647,7 +647,7 @@ func parts[T any](some []T, size func(T) int) iter.Seq[[]T] {
 
 // judgeApart is judgeAlone for the records some names, in one call. Where it is false,
 // one of them was not accepted there, and out is as it was.
-func (t *Table) judgeApart(c *cursor, win []byte, res chtypes.BatchResult, some []int, chk *checkState, out Batch) bool {
+func (t *Table) judgeApart(c *cursor, win []byte, res chtypes.BatchResult, some []int, cmp *typeComparison, chk *checkState, out Batch) bool {
 	body, base := slices.Clone(headOf(c.format, win, res, t.c.desc)), c.settings()
 	if len(body) == 0 {
 		base = c.later // which takes no record for a header
@@ -658,9 +658,16 @@ func (t *Table) judgeApart(c *cursor, win []byte, res chtypes.BatchResult, some 
 		}
 	}
 	settings := t.apart(base, len(some))
-	read, err := t.parse(c, body, settings, chk)
-	if err != nil || !exportedAll(read, len(some)) || !slices.Equal(read.ExportColumns, t.WireColumns) {
-		return false
+	read, hashes := cmp.withHashes(c.format, body, settings, t.parseOptions(c), chk.filter)
+	if hashes == nil || len(read.Rows) != len(some) {
+		var err error
+		if read, err = t.parse(c, body, settings, chk); err != nil || !exportedAll(read, len(some)) || !slices.Equal(read.ExportColumns, t.WireColumns) {
+			return false
+		}
+		hashes = nil
+	}
+	for n, row := range hashes {
+		cmp.judged[some[n]] = row
 	}
 	// A record that failed its check beside the others was not asked for its id then.
 	ask := Batch{Rows: make([]RowVerdict, len(some)), Columns: out.Columns}
@@ -672,7 +679,7 @@ func (t *Table) judgeApart(c *cursor, win []byte, res chtypes.BatchResult, some 
 			ask.Rows[n] = out.Rows[i]
 		}
 	}
-	err = t.markUnsent(c, body, len(some), settings, ask)
+	err := t.markUnsent(c, body, len(some), settings, ask)
 	for n, i := range some {
 		switch {
 		case ask.Rows[n].Line == nil:
@@ -977,8 +984,9 @@ type readBack struct {
 // second.
 const maxRereads = 1024
 
-// readRows reads the lines of rows as the INSERT will.
-func (t *Table) readRows(c *cursor, rows []*insertRow, filter *chtypes.Filter) []readBack {
+// readRows reads the lines of rows as the INSERT will. cmp, if any, keeps what the values of
+// the ones judged alone are read as.
+func (t *Table) readRows(c *cursor, rows []*insertRow, filter *chtypes.Filter, cmp *typeComparison) []readBack {
 	out := make([]readBack, len(rows))
 	var alone, others []int
 	for i, row := range rows {
@@ -988,23 +996,33 @@ func (t *Table) readRows(c *cursor, rows []*insertRow, filter *chtypes.Filter) [
 			others = append(others, i)
 		}
 	}
-	t.readBlock(rows, others, t.withInference(c.later, false), filter, out)
+	t.readBlock(rows, others, t.withInference(c.later, false), filter, nil, out)
 	for part := range parts(alone, func(i int) int { return len(rows[i].line) }) {
-		t.readBlock(rows, part, t.apart(c.later, len(part)), filter, out)
+		t.readBlock(rows, part, t.apart(c.later, len(part)), filter, cmp, out)
 	}
 	return out
 }
 
 // readBlock reads the lines of the rows that some names, into out.
-func (t *Table) readBlock(rows []*insertRow, some []int, settings map[string]string, filter *chtypes.Filter, out []readBack) {
+func (t *Table) readBlock(rows []*insertRow, some []int, settings map[string]string, filter *chtypes.Filter, cmp *typeComparison, out []readBack) {
 	lines := make([][]byte, len(some))
 	for n, i := range some {
-		lines[n] = rows[i].line
+		if lines[n] = rows[i].line; cmp != nil {
+			delete(cmp.stores, rows[i].at)
+		}
 	}
-	// No column list: it is the wire columns, and naming them costs more than the parse.
-	refused := readLines(lines, func(body []byte) (chtypes.BatchResult, error) {
+	var hashes []hashedRow // of the call before
+	refused := readLines(lines, func(body []byte) (res chtypes.BatchResult, err error) {
+		if res, hashes = cmp.withHashes(chtypes.JSONCompactEachRow, body, settings, nil, filter); hashes != nil {
+			return res, nil
+		}
+		cmp = nil // the next call is not tried twice either
+		// No column list: it is the wire columns, and naming them costs more than the parse.
 		return exportFrom(t.c.schema, chtypes.JSONCompactEachRow, body, settings, nil, filter)
 	}, func(i int, res chtypes.BatchResult, n int) {
+		if hashes != nil {
+			cmp.stores[rows[some[i]].at] = hashes[n]
+		}
 		out[some[i]] = readBack{RowVerdict: rowVerdict(res.Rows[n], span(res, n), filter != nil)}
 	})
 	for _, i := range refused {

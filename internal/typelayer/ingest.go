@@ -352,10 +352,7 @@ func (b *Batch) merge(w Batch) bool {
 // parse is one chtypes call over win, with the role's column list and insert
 // options and the check filter, if there is one.
 func (t *Table) parse(c *cursor, win []byte, settings map[string]string, chk *checkState) (chtypes.BatchResult, error) {
-	insert := t.insertOptions(c.format)
-	if c.whole {
-		insert = append(insert, chtypes.WithMemoryLimit(wholeMemory))
-	}
+	insert := t.parseOptions(c)
 	res, err := exportFrom(t.c.schema, c.format, win, settings, insert, chk.filter)
 	if _, misuse := errors.AsType[*chtypes.UsageError](err); misuse && chk.filter != nil {
 		// The cached filter was evicted and closed between lookup and use,
@@ -380,6 +377,15 @@ func (t *Table) parse(c *cursor, win []byte, settings map[string]string, chk *ch
 			"a check value cannot be its column's default, among %s: %s", joinQuoted(names), callCode(err))}
 	}
 	return res, err
+}
+
+// parseOptions is the insert options of a parse of c's body.
+func (t *Table) parseOptions(c *cursor) []chtypes.RowsOption {
+	insert := t.insertOptions(c.format)
+	if c.whole {
+		insert = append(insert, chtypes.WithMemoryLimit(wholeMemory))
+	}
+	return insert
 }
 
 // callRefused reports whether chtypes refused the call for its inputs: misuse,
@@ -484,8 +490,8 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 	if err := t.markUnsent(c, win, len(res.Rows), t.withInference(c.settings(), false), out); err != nil {
 		return Batch{Declined: c.unsentCause(err)}
 	}
-	alone := t.judgeAlone(c, win, res, own, chk, out)
 	cmp := t.comparison(c, win, res, own)
+	alone := t.judgeAlone(c, win, res, own, cmp, chk, out)
 	t.readStored(c, own, alone, cmp, chk, out)
 	cmp.compareTypes(alone, out)
 	return out

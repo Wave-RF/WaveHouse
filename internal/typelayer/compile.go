@@ -12,6 +12,7 @@ import (
 	"github.com/wave-rf/chtypes/go/v2/chtypes"
 
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
+	"github.com/Wave-RF/WaveHouse/pkg/chsql"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
 
@@ -89,6 +90,9 @@ type compiled struct {
 	alone   alone
 	source  *sourceColumns
 	keyed   map[string]bool // the columns that take an object's fields by name (keyedColumns)
+	stmt    string
+	compile func(stmt string) (*compiled, error) // on the same server handle
+	hashed  lazyTable                            // withHashes'
 }
 
 // compileStatement compiles stmt on srv and reads its columns back.
@@ -106,7 +110,48 @@ func compileStatement(lib *chtypes.Library, srv *chtypes.Server, stmt string) (*
 	return &compiled{
 		schema: s, filters: newFilterCache(filterCacheSize), desc: d.Columns,
 		source: newSourceColumns(lib.BuildInfo().ClickHouseVersion, d.Columns),
+		stmt:   stmt, compile: func(stmt string) (*compiled, error) { return compileStatement(lib, srv, stmt) },
 	}, nil
+}
+
+// withHashes is the table with a column after its own for each typed one, the hash of its
+// value (hashOf), so that one call answers for a record and hashes what it read. It is nil
+// when that does not compile. The caller holds the table's lock.
+func (c *compiled) withHashes() *compiled {
+	c.hashed.once.Do(func() {
+		end := columnsEnd(c.stmt)
+		if end < 0 {
+			return
+		}
+		stmt := c.stmt[:end]
+		for _, col := range c.desc {
+			if c.source.typed[col.Name] {
+				stmt += ", " + chsql.QuoteIdent(hashOf(col.Name)) + " Nullable(String) DEFAULT " + hashExpression(col.Name)
+			}
+		}
+		c.hashed.c, _ = c.compile(stmt + c.stmt[end:])
+	})
+	return c.hashed.c
+}
+
+// columnsEnd is where the list of columns in stmt, a CREATE TABLE, ends; -1 without one.
+func columnsEnd(stmt string) int {
+	quoted, depth := chsql.Opaque(stmt), 0
+	for i := 0; i < len(stmt); i++ {
+		if len(quoted) > 0 && i == quoted[0].Start {
+			i, quoted = quoted[0].End-1, quoted[1:]
+			continue
+		}
+		switch stmt[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth--; depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // compileSchema compiles a table from its own definition
@@ -223,6 +268,7 @@ func (c *compiled) close() {
 		return
 	}
 	c.alone.close()
+	c.hashed.c.close()
 	c.filters.closeAll()
 	_ = c.schema.Close()
 }

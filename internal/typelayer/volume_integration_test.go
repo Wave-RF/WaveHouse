@@ -162,7 +162,7 @@ func TestReadRows_HasEveryAnswer(t *testing.T) {
 				rows[i].line = []byte(`[20, {"a":{}}]`)
 			}
 		}
-		for i, read := range tbl.readRows(c, rows, nil) {
+		for i, read := range tbl.readRows(c, rows, nil, nil) {
 			require.Equal(t, i%8 == 0, read.refused, i)
 			require.Equal(t, i%8 != 0, read.Line != nil, i)
 		}
@@ -259,7 +259,7 @@ func TestReadRows_BesideRefused(t *testing.T) {
 			for i, line := range lines {
 				rows[i] = &insertRow{at: i, line: []byte(line)}
 			}
-			return tbl.readRows(c, rows, nil)
+			return tbl.readRows(c, rows, nil, nil)
 		}
 		kinds := []string{`[7,"ok"]`, `["x","ok"]`, `[7,"bad"]`, `[7,"fine"]`}
 		alone := map[string]readBack{}
@@ -1063,4 +1063,110 @@ func TestIngest_GrownWindowsKeepTheRecordCap(t *testing.T) {
 			assert.Greater(t, largest, lim.Records/2, "the small records still fill their windows")
 		})
 	}
+}
+
+// TestIngest_HashesInTheSameCall: a body has the same answer whether the hashes of its
+// values come with the table's own answer or from a call of their own, which they need
+// where a value can be another than the one in the body, and for a role's check.
+func TestIngest_HashesInTheSameCall(t *testing.T) {
+	t.Parallel()
+	const name = "v `) (" // of the column with the values
+	column := func(name, typ, kind, expr string) discovery.Column {
+		return discovery.Column{Name: name, Type: typ, HasDefault: kind != "", DefaultKind: kind, DefaultExpression: expr}
+	}
+	of := func(typ string, more ...discovery.Column) discovery.TableSchema {
+		return discovery.TableSchema{Columns: append([]discovery.Column{{Name: "id", Type: "UInt32"}, {Name: name, Type: typ}}, more...)}
+	}
+	defined := of("Dynamic", column("n", "String", "MATERIALIZED", "concat(toString(id), ')')"),
+		column("e", "UInt8", "EPHEMERAL", "1"), column("x", "UInt64", "DEFAULT", "(id + e) * 2"))
+	defined.DDL = "CREATE TABLE db.defined (`id` UInt32 COMMENT ')', `v \\`) (` Dynamic, `n` String MATERIALIZED concat(toString(id), ')'), " +
+		"`e` UInt8 EPHEMERAL 1, `x` UInt64 DEFAULT (id + e) * 2, INDEX i (id) TYPE minmax, CONSTRAINT c CHECK (id < 1000)) " +
+		"ENGINE = MergeTree PARTITION BY (id % 2) ORDER BY (id) COMMENT 'the last ('"
+	withDefault := of("Dynamic")
+	withDefault.Columns[1] = column(name, "Dynamic", "DEFAULT", "7")
+	tables := []struct {
+		name   string
+		schema discovery.TableSchema
+		shape  RoleShape
+		checks []Predicate
+		mixed  string // a value that is read as a body of its own, "" where its hash needs another call
+	}{
+		{name: "dynamic", schema: of("Dynamic"), mixed: "[1,'x']"},
+		{name: "array", schema: of("Array(Dynamic)"), mixed: "[1,'x']"},
+		{name: "map", schema: of("Map(String, Dynamic)"), mixed: "{'a':[1,'x']}"},
+		{name: "tuple", schema: of("Tuple(Dynamic, UInt8)"), mixed: "([1,2.5],7)"},
+		{name: "variant", schema: of("Variant(Array(Dynamic), Int64, String)"), mixed: "[1,'x']"},
+		{name: "several", schema: of("Dynamic", column("b", "Array(Dynamic)", "", ""), column("j", "JSON", "", "")), mixed: "[1,'x']"},
+		{name: "defined", schema: defined, mixed: "[1,'x']"},
+		{name: "granted", schema: of("Dynamic", column("b", "Dynamic", "", "")), shape: RoleShape{Columns: []string{"id", name}}, mixed: "[1,'x']"},
+		{name: "default", schema: withDefault},
+		{name: "filled", schema: of("Dynamic"), shape: RoleShape{Defaults: map[string]string{name: "5"}}},
+		{name: "checked", schema: of("Dynamic"), checks: []Predicate{{Column: "id", Op: "<", Values: []string{"20"}}}},
+	}
+	values := []string{
+		"5", "true", "[1,'x']", "[1,2.5]", "[true,2]", "[[1],(2)]", "[(1,2),(3,4,5)]", `{"a":[1,2.5,"x"]}`, `[{"a":1},{"a":"x"}]`, "[1,'2026-01-02']", "",
+		"{'a':1,'b':2.5}", "{'a':[1,2.5],'b':[true]}", "{'a':[1],'b':(2,3)}", "(1,2)", "([1,2.5],7)", "([1,(2,3)],7)", "[1,", "[1,2.5]]",
+	}
+	onEachLine(t, tables[0].schema.Columns, func(t *testing.T, eng *Engine, line string) {
+		const joined, apart = tenant.ID("joined"), tenant.ID("apart")
+		var schemas []*discovery.TableSchema
+		for _, tt := range tables {
+			schema := tt.schema
+			schema.Name, schema.Columns = tt.name, slices.Clone(schema.Columns)
+			for i := range schema.Columns {
+				schema.Columns[i].Position = uint64(i + 1)
+			}
+			schemas = append(schemas, &schema)
+		}
+		eng.Bind(joined, line+".1.1", "UTC", schemas)
+		eng.Bind(apart, line+".1.1", "UTC", schemas)
+		for _, tt := range tables {
+			compiledOf := func(who tenant.ID) *compiled {
+				tbl, err := eng.Table(who, tt.name)
+				require.NoError(t, err)
+				defer tbl.Release()
+				return tbl.c
+			}
+			compiledOf(apart).hashed.once.Do(func() {}) // as if it did not compile
+			seen := map[string]int{}
+			judge := func(format Format, values ...string) (refused bool) {
+				body := map[Format]string{FormatCSVWithNames: "\"" + name + "\",id\n", FormatTSVWithNames: name + "\tid\n"}[format]
+				for i, value := range values {
+					if format == FormatTSVWithNames {
+						body += fmt.Sprintf("%s\t%d\n", value, i)
+					} else {
+						body += fmt.Sprintf("\"%s\",%d\n", strings.ReplaceAll(value, `"`, `""`), i)
+					}
+				}
+				var answers []Batch
+				for _, who := range []tenant.ID{joined, apart} {
+					b, err := eng.IngestRole(t.Context(), who, tt.name, tt.shape, format, IngestOptions{}, []byte(body), tt.checks...)
+					require.NoError(t, err)
+					answers = append(answers, b)
+				}
+				assert.Equal(t, answers[1], answers[0], "%s, format %v: %q", tt.name, format, body)
+				for _, row := range answers[0].Rows {
+					seen[fmt.Sprintf("accepted %t, declined %t", row.Accepted, row.Declined)]++
+				}
+				return answers[0].Refused != nil
+			}
+			formats := []Format{FormatCSVWithNames, FormatTSVWithNames}
+			if tt.mixed != "" {
+				for _, format := range formats {
+					judge(format, slices.Repeat([]string{tt.mixed}, 3)...)
+				}
+				assert.NotNil(t, compiledOf(joined).hashed.c, tt.name)
+			}
+			if tt.name == "several" { // whose rows are all read back (settle), with their hashes
+				assert.Nil(t, compiledOf(joined).alone.hashed.c, tt.name)
+			}
+			for _, format := range formats {
+				taken := slices.DeleteFunc(slices.Clone(values), func(value string) bool { return judge(format, value) })
+				judge(format, slices.Repeat(taken, 2)...)
+				judge(format, append(taken, "[1,")...)
+			}
+			assert.Greater(t, seen["accepted true, declined false"], 5, tt.name)
+			assert.Equal(t, tt.mixed == "", compiledOf(joined).hashed.c == nil, tt.name)
+		}
+	})
 }

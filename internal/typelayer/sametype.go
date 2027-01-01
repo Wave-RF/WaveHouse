@@ -29,6 +29,15 @@ type typeComparison struct {
 	own      []map[string]clientText // their fields, nil for a table that needs none
 	defaults map[string]bool         // the columns with a DEFAULT
 	settled  map[int]bool            // the records that settle accepted
+	filled   bool                    // a DEFAULT or the role's check can give a value of columns
+
+	judged, stores map[int]hashedRow // the records judged alone, as sent and as they are stored
+}
+
+// hashedRow is a row as exported, with the hashes of its typed columns by hashOf.
+type hashedRow struct {
+	line   []byte
+	hashes map[string]json.RawMessage
 }
 
 // typedRow is a record, or some of its columns, to compare.
@@ -46,7 +55,10 @@ type typedRow struct {
 // [1,2], an array. Their text is the same, so readStored cannot tell. It has no columns where
 // there is nothing to compare: a JSON record's value reaches the INSERT as the JSON value it was.
 func (t *Table) comparison(c *cursor, win []byte, res chtypes.BatchResult, own []map[string]clientText) *typeComparison {
-	cmp := &typeComparison{table: t, cursor: c, win: win, res: res, own: own, defaults: map[string]bool{}, settled: map[int]bool{}}
+	cmp := &typeComparison{
+		table: t, cursor: c, win: win, res: res, own: own, defaults: map[string]bool{}, settled: map[int]bool{},
+		judged: map[int]hashedRow{}, stores: map[int]hashedRow{},
+	}
 	if c.format == FormatJSONEachRow || len(t.c.source.typed)+len(t.c.source.jsons) == 0 {
 		return cmp
 	}
@@ -57,12 +69,62 @@ func (t *Table) comparison(c *cursor, win []byte, res chtypes.BatchResult, own [
 	for _, name := range t.WireColumns {
 		if t.c.source.typed[name] && slices.Contains(cmp.fields, name) {
 			cmp.columns = append(cmp.columns, name)
+			cmp.filled = cmp.filled || cmp.defaults[name] || t.role.fills(name)
 		}
 	}
 	if len(cmp.columns) > 0 {
 		cmp.schema = t.c.alone.typedOnly(t.c.source.typed)
 	}
 	return cmp
+}
+
+// withHashes is the table's own answer to body, each record a body of its own, and the
+// hashes of the values it read, so that hashed needs no read of them. It has no hashes
+// where only the table's own call answers: when a value can be another than the one in
+// body, for a role's check, and when ClickHouse does not take every record.
+func (cmp *typeComparison) withHashes(format Format, body []byte, settings map[string]string, insert []chtypes.RowsOption, filter *chtypes.Filter) (chtypes.BatchResult, []hashedRow) {
+	if cmp == nil || len(cmp.columns) == 0 || cmp.filled || filter != nil {
+		return chtypes.BatchResult{}, nil
+	}
+	t := cmp.table
+	on := t.c.withHashes()
+	if on == nil {
+		return chtypes.BatchResult{}, nil
+	}
+	if format != FormatCSVWithNames && format != FormatTSVWithNames && (format == chtypes.JSONCompactEachRow || t.columnList(format) == nil) {
+		insert = append(insert, chtypes.WithColumns(t.WireColumns)) // not the hashes
+	}
+	res, err := exportFrom(on.schema, format, body, settings, insert, nil)
+	n := len(t.WireColumns)
+	if err != nil || !exportedAll(res, len(res.Rows)) || len(res.ExportColumns) < n || !slices.Equal(res.ExportColumns[:n], t.WireColumns) {
+		return chtypes.BatchResult{}, nil
+	}
+	rows := make([]hashedRow, len(res.Rows))
+	for i := range rows {
+		line := span(res, i)
+		rows[i].hashes = make(map[string]json.RawMessage, len(res.ExportColumns)-n)
+		for _, name := range slices.Backward(res.ExportColumns[n:]) { // no hash has a comma in it
+			at := bytes.LastIndexByte(line, ',')
+			if at < 0 {
+				return chtypes.BatchResult{}, nil
+			}
+			rows[i].hashes[name] = bytes.TrimSpace(bytes.TrimSuffix(line[at+1:], []byte("]")))
+			line = line[:at]
+		}
+		line = append(line, ']') // in place of the comma
+		rows[i].line, res.Spans[i] = line, &chtypes.Span{Off: res.Spans[i].Off, Len: uint64(len(line))}
+	}
+	res.ExportColumns = t.WireColumns
+	return res, rows
+}
+
+// cells is the row's cells and hashes by column, as exportedCells has them.
+func (row hashedRow) cells(columns []string) map[string]json.RawMessage {
+	named := cellsByName(row.line, columns)
+	if named != nil {
+		maps.Copy(named, row.hashes)
+	}
+	return named
 }
 
 // row is record i, judged as line, and source the cells that the INSERT gets as the
@@ -210,14 +272,13 @@ const (
 //
 // It is nil when ClickHouse does not read one of the rows.
 func (cmp *typeComparison) hashed(rows []typedRow) []told {
-	schema := cmp.table.c.alone.hashes(cmp.table.c.source)
-	sent, stored := cmp.sent(schema, rows, chtypes.JSONCompactEachRow), cmp.stored(schema, rows, chtypes.JSONCompactEachRow)
-	if sent.Rows == nil || stored.Rows == nil {
+	sent, stored := cmp.withHash(rows, cmp.judged, cmp.sent), cmp.withHash(rows, cmp.stores, cmp.stored)
+	if sent == nil || stored == nil {
 		return nil
 	}
 	out := make([]told, len(rows))
 	for r, row := range rows {
-		read, back, unsure := exportedCells(sent, r), exportedCells(stored, r), false
+		read, back, unsure := sent[r], stored[r], false
 		for i, name := range cmp.columns {
 			switch cell, hash := read[name], read[hashOf(name)]; {
 			case cell == nil || hash == nil:
@@ -241,6 +302,26 @@ func (cmp *typeComparison) hashed(rows []typedRow) []told {
 		if out[r].answer == notTold && !unsure {
 			out[r].answer = sameValue
 		}
+	}
+	return out
+}
+
+// withHash is the cells of rows with their hashes: from known, the calls that have read all
+// of them before, or from a call of read. It is nil when ClickHouse does not read one.
+func (cmp *typeComparison) withHash(rows []typedRow, known map[int]hashedRow, read func(*chtypes.Schema, []typedRow, Format) chtypes.BatchResult) []map[string]json.RawMessage {
+	out := make([]map[string]json.RawMessage, len(rows))
+	if !slices.ContainsFunc(rows, func(row typedRow) bool { return known[row.at].line == nil }) {
+		for i, row := range rows {
+			out[i] = known[row.at].cells(cmp.table.WireColumns)
+		}
+		return out
+	}
+	res := read(cmp.table.c.alone.hashes(cmp.table.c.source), rows, chtypes.JSONCompactEachRow)
+	if res.Rows == nil {
+		return nil
+	}
+	for i := range rows {
+		out[i] = exportedCells(res, i)
 	}
 	return out
 }
@@ -459,13 +540,17 @@ func (cmp *typeComparison) read(schema *chtypes.Schema, format Format, body []by
 
 // exportedCells is the i-th row of res as its cells by column.
 func exportedCells(res chtypes.BatchResult, i int) map[string]json.RawMessage {
+	return cellsByName(span(res, i), res.ExportColumns)
+}
+
+func cellsByName(line []byte, columns []string) map[string]json.RawMessage {
 	var cells []json.RawMessage
-	line, _ := literalKeys(span(res, i), 0, nil)
-	if json.Unmarshal(line, &cells) != nil || len(cells) != len(res.ExportColumns) {
+	line, _ = literalKeys(line, 0, nil)
+	if json.Unmarshal(line, &cells) != nil || len(cells) != len(columns) {
 		return nil
 	}
 	named := make(map[string]json.RawMessage, len(cells))
-	for n, name := range res.ExportColumns {
+	for n, name := range columns {
 		named[name] = cells[n]
 	}
 	return named
@@ -495,7 +580,7 @@ func (a *alone) hashes(src *sourceColumns) *chtypes.Schema {
 				cols = append(cols, c)
 				continue
 			}
-			cols = append(cols, c, colDecl{Name: hashOf(c.Name), Type: "Nullable(String)", DefaultKind: "DEFAULT", DefaultExpression: "hex(sipHash128(" + chsql.QuoteIdent(c.Name) + "))"})
+			cols = append(cols, c, colDecl{Name: hashOf(c.Name), Type: "Nullable(String)", DefaultKind: "DEFAULT", DefaultExpression: hashExpression(c.Name)})
 		}
 		return cols
 	})
@@ -503,3 +588,7 @@ func (a *alone) hashes(src *sourceColumns) *chtypes.Schema {
 
 // hashOf names the column with the hash of the one named column.
 func hashOf(column string) string { return "hash of " + column }
+
+func hashExpression(column string) string {
+	return "hex(sipHash128(" + chsql.QuoteIdent(column) + "))"
+}

@@ -198,7 +198,7 @@ func TestJudgeApart_OneCall(t *testing.T) {
 			for i := range some {
 				some[i] = i
 			}
-			assert.True(t, tbl.judgeApart(c, body, res, some, chk, out), "%d records", len(values))
+			assert.True(t, tbl.judgeApart(c, body, res, some, nil, chk, out), "%d records", len(values))
 			return out.Rows
 		}
 		values := slices.Repeat(besideOthers, maxApart/len(besideOthers))
@@ -233,7 +233,7 @@ func TestReadRows_Alone(t *testing.T) {
 			for i, j := range values {
 				rows[i] = &insertRow{at: i, line: []byte("[" + j + "]"), alone: true}
 			}
-			return tbl.readRows(&cursor{format: FormatJSONEachRow, first: settings, later: settings}, rows, nil)
+			return tbl.readRows(&cursor{format: FormatJSONEachRow, first: settings, later: settings}, rows, nil, nil)
 		}
 		values := slices.Repeat(besideOthers, maxApart/len(besideOthers)+1)
 		for i := range values {

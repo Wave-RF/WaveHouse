@@ -22,7 +22,7 @@ func TestReadRows_OneCall(t *testing.T) {
 		got := tbl.readRows(&cursor{format: FormatJSONEachRow, first: settings, later: settings}, []*insertRow{
 			{at: 0, line: []byte(`[{"a":"2026-12-25 08:00:00"}]`), alone: true},
 			{at: 1, line: []byte(`[{"a":"5"}]`), alone: true},
-		}, nil)
+		}, nil, nil)
 		assert.JSONEq(t, `[{"a":"2026-12-25T08:00:00Z"}]`, string(got[0].Line))
 		assert.JSONEq(t, `[{"a":"5"}]`, string(got[1].Line))
 	})
