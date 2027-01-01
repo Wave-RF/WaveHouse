@@ -37,17 +37,20 @@ func TestLiteralKeys(t *testing.T) {
 		{name: "records of an array", text: `[{"t":{"\u00e9":1}},{"s":{"\u00e9":2}},{"t":{"\u00e9":3}}]`, fields: 2, columns: []string{"t"}, want: `[{"t":{"é":1}},{"s":{"\u00e9":2}},{"t":{"é":3}}]`},
 		{name: "a control character", text: `{"t":{"\u0000\u00e9":1}}`, fields: 1, columns: []string{"t"}, want: `{"t":{"\u0000é":1}}`, left: "t"},
 		{name: "half a surrogate pair", text: `{"s":{"\ud83d":1},"t":{"\ud83d\u0061":1}}`, fields: 1, columns: []string{"t"}, want: `{"s":{"\ud83d":1},"t":{"\ud83da":1}}`, left: "t"},
+		{name: "a column that refuses them", text: `{"refused":{"\u00e9":1},"t":{"\u00e9":1}}`, fields: 1, columns: []string{"t"}, want: `{"refused":{"\u00e9":1},"t":{"é":1}}`, left: "refused"},
+		{name: "escapes that decide no type", text: `{"picks":{"\u00e9\u0026\u003c\u0022\u005c\\u0041":1}}`, fields: 1, columns: []string{"t"}, want: `{"picks":{"é&<\"\\\\u0041":1}}`},
+		{name: "one that can", text: `{"picks":{"\u00e9":1,"2020\u002d01-01":1}}`, fields: 1, columns: []string{"t"}, want: `{"picks":{"é":1,"2020\u002d01-01":1}}`, left: "picks"},
 		{name: "not JSON", text: `{"t":{"\u00zz":1,"\u00e9`, fields: 1, columns: []string{"t"}, left: "t"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var columns map[string]bool
+			var columns map[string]keyRule
 			for _, c := range tt.columns {
 				if columns == nil {
-					columns = map[string]bool{}
+					columns = map[string]keyRule{"picks": keyPicks, "refused": keyRefused}
 				}
-				columns[c] = true
+				columns[c] = keyWritten
 			}
 			if tt.want == "" {
 				tt.want = tt.text
@@ -170,6 +173,37 @@ func TestIngest_KeyWithNoTextOfItsOwn(t *testing.T) {
 		require.Len(t, b.Rows, 1)
 		assert.Equal(t, `[1, null, {"a":0}, {"\u0001":1}, {"\u0001":1}]`, string(b.Rows[0].Line))
 	})
+}
+
+// TestIngest_KeyThatPicksAMap: in a column whose keys are written out, one with an escape
+// that can decide which Map a Variant picks declines its record.
+func TestIngest_KeyThatPicksAMap(t *testing.T) {
+	t.Parallel()
+	columns := []discovery.Column{
+		{Name: "a", Type: "Tuple(Variant(Map(DateTime, UInt8), Map(String, UInt8)), UInt8)"},
+		{Name: "b", Type: "Array(Variant(Tuple(k UInt8), Map(LowCardinality(UInt8), UInt8)))"},
+		{Name: "c", Type: "Tuple(Variant(UInt8, Map(LowCardinality(String), UInt8)), Map(FixedString(1), UInt8))"},
+		{Name: "d", Type: "Tuple(Variant(Map(Enum8('é' = 1), UInt8), Map(String, UInt8)), UInt8)"},
+	}
+	eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: columns})
+	for _, tt := range []struct{ record, want, refused string }{
+		{`{"a":[{"2020-01-01 00:00:00":1},7]}`, `[[{"2020-01-01T00:00:00Z":1},7], [], [null,{}], [null,0]]`, ""},
+		{`{"a":[{"\u00e9\u0026":1},7]}`, `[[{"é&":1},7], [], [null,{}], [null,0]]`, ""},
+		{`{"a":[{"2020-01-01 00:00:0\u0030":1},7]}`, "", "a"},
+		{`{"b":[{"1":1},{"k":1}]}`, `[[null,0], [{"1":1},{"k":1}], [null,{}], [null,0]]`, ""},
+		{`{"b":[{"\u0031":1}]}`, "", "b"},
+		{`{"c":[{"\u0031":1},{"\u0031":1}]}`, `[[null,0], [], [{"1":1},{"1":1}], [null,0]]`, ""},
+		{`{"d":[{"é":1},7]}`, `[[null,0], [], [null,{}], [{"é":1},7]]`, ""},
+		{`{"d":[{"\u00e9":1},7]}`, "", "d"},
+	} {
+		b := ingestSource(t, eng, RoleShape{}, tt.record)
+		require.Nil(t, b.Refused, "%s: %+v", tt.record, b.Refused)
+		require.Len(t, b.Rows, 1, tt.record)
+		assert.Equal(t, tt.want, string(b.Rows[0].Line), tt.record)
+		if tt.refused != "" {
+			assert.Equal(t, fmt.Sprintf(`column %q holds an object key with a \u escape, which decides the type that the object is stored as`, tt.refused), b.Rows[0].Message)
+		}
+	}
 }
 
 // onEachLine runs f on the test version and on each other line that chtypes

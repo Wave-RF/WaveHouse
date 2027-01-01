@@ -89,7 +89,7 @@ type compiled struct {
 	desc    []chtypes.Column
 	alone   alone
 	source  *sourceColumns
-	keyed   map[string]bool // the columns that take an object's fields by name (keyedColumns)
+	keyed   map[string]keyRule // of the columns that take an object's fields by name (keyedColumns)
 	stmt    string
 	compile func(stmt string) (*compiled, error) // on the same server handle
 	hashed  lazyTable                            // withHashes'

@@ -2,12 +2,14 @@ package typelayer
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -23,14 +25,39 @@ var (
 	declaredFields = regexp.MustCompile(`^(?:Array\(|Nullable\(|Map\(.*?, )*(?:Tuple|Nested|Variant\(.*\b(?:Tuple|Nested))\b`)
 )
 
-func keyedColumns(desc []chtypes.Column, asText bool) map[string]bool {
-	keyed, fields := map[string]bool{}, namedFields
+// keyRule is what becomes of an object's key with \u escapes.
+type keyRule int
+
+const (
+	keyStays   keyRule = iota
+	keyWritten         // as the characters themselves
+	keyPicks           // as they are too, but refused where an escape can decide which Map a Variant picks
+	keyRefused         // as keyPicks, for every escape
+)
+
+// mapKeys matches a Map with its keys' type.
+var mapKeys = regexp.MustCompile(`\bMap\((?:LowCardinality\()?(\w+)`)
+
+// keyedColumns is the rule of each column of desc whose keys do not just stay.
+func keyedColumns(desc []chtypes.Column, asText bool) map[string]keyRule {
+	keyed, fields := map[string]keyRule{}, namedFields
 	if asText {
 		fields = declaredFields
 	}
 	for _, c := range desc {
-		if fields.MatchString(c.Type) {
-			keyed[c.Name] = true
+		if !fields.MatchString(c.Type) {
+			continue
+		}
+		keyed[c.Name] = keyWritten
+		if _, members, ok := strings.Cut(c.Type, "Variant("); ok {
+			for _, m := range mapKeys.FindAllStringSubmatch(members, -1) {
+				switch {
+				case strings.HasPrefix(m[1], "Enum"):
+					keyed[c.Name] = keyRefused
+				case m[1] != "String" && m[1] != "FixedString":
+					keyed[c.Name] = max(keyed[c.Name], keyPicks)
+				}
+			}
 		}
 	}
 	return keyed
@@ -43,8 +70,8 @@ var unicodeEscape = []byte(`\u`)
 // key has \u escapes for them, or their short escapes. With columns, text is
 // records whose fields are at depth fields, and only the objects in those columns
 // are changed: the text of one sent for a String is the value. left names a column
-// that has a key no such text exists for, "" when there is none.
-func literalKeys(text []byte, fields int, columns map[string]bool) (out []byte, left string) {
+// that has a key no such text exists for, or one that is refused, "" when there is none.
+func literalKeys(text []byte, fields int, columns map[string]keyRule) (out []byte, left string) {
 	if !bytes.Contains(text, unicodeEscape) {
 		return text, ""
 	}
@@ -64,7 +91,7 @@ func literalKeys(text []byte, fields int, columns map[string]bool) (out []byte, 
 				}
 			}
 			field := columns != nil && depth == fields
-			if i >= len(text) || !field && (!escaped || columns != nil && !columns[column]) || !isKey(text[i+1:]) {
+			if i >= len(text) || !field && (!escaped || columns != nil && columns[column] == keyStays) || !isKey(text[i+1:]) {
 				continue
 			}
 			if field {
@@ -73,9 +100,14 @@ func literalKeys(text []byte, fields int, columns map[string]bool) (out []byte, 
 				}
 				continue
 			}
-			key, all := literalKey(text[start : i+1])
-			if !all && left == "" {
-				left = column
+			key, all, typed := literalKey(text[start : i+1])
+			rule := columns[column]
+			refused := rule == keyRefused || rule == keyPicks && typed
+			if !all || refused {
+				left = cmp.Or(left, column)
+			}
+			if refused { // and stays, for unmatchedKey to find
+				continue
 			}
 			out = append(append(out, text[from:start]...), key...)
 			from = i + 1
@@ -97,7 +129,9 @@ var shortEscapes = map[rune]string{'"': `\"`, '\\': `\\`, '\b': `\b`, '\f': `\f`
 
 // literalKey is key, a JSON string, without \u escapes, but for a control
 // character that has no other escape and half a surrogate pair: all is false then.
-func literalKey(key []byte) (out []byte, all bool) {
+// typed is true with an escape for a character that a number, a time, a UUID or an
+// address can have: any of ASCII's but those that encoders escape for HTML's sake.
+func literalKey(key []byte) (out []byte, all, typed bool) {
 	unit := func(at int) rune {
 		if at+6 > len(key) || key[at] != '\\' || key[at+1] != 'u' {
 			return -1
@@ -121,6 +155,7 @@ func literalKey(key []byte) (out []byte, all bool) {
 			}
 		}
 		short := shortEscapes[r]
+		typed = typed || r >= ' ' && r < 0x7f && !strings.ContainsRune("\"\\&'<>`", r)
 		switch {
 		case key[i+1] != 'u':
 			out = append(out, key[i:i+2]...)
@@ -135,7 +170,7 @@ func literalKey(key []byte) (out []byte, all bool) {
 		}
 		i += size - 1
 	}
-	return out, all
+	return out, all, typed
 }
 
 // unmatchedKey is why the record is declined when it has a key that literalKeys
@@ -144,6 +179,9 @@ func (t *Table) unmatchedKey(record []byte) string {
 	_, column := literalKeys(record, 1, t.c.keyed)
 	if column == "" {
 		return ""
+	}
+	if t.c.keyed[column] >= keyPicks {
+		return fmt.Sprintf("%s holds an object key with a \\u escape, which decides the type that the object is stored as", t.columnName(column))
 	}
 	return fmt.Sprintf("%s holds an object key with a control character or half a surrogate pair, which cannot be passed on as text", t.columnName(column))
 }

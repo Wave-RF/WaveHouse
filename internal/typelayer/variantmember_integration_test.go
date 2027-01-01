@@ -42,6 +42,7 @@ func TestIntegration_TypeAVariantPicks(t *testing.T) {
 		{"Map(String, Variant(DateTime, String))", `{"k": %s}`, false},
 		{"Variant(Array(DateTime), Array(String))", `[%s]`, false},
 		{"Variant(Map(DateTime, UInt8), Map(String, UInt8))", `{%s: 1}`, false},
+		{"Tuple(Variant(Map(DateTime, UInt8), Map(String, UInt8)), UInt8)", `[{%s: 1}, 7]`, true},
 		{"JSON(t Variant(DateTime, String))", `{"t": %s}`, false},
 		{"JSON(t DateTime)", `{"t": %s}`, false},
 		{"JSON(t DateTime64(3))", `{"t": %s}`, false},
