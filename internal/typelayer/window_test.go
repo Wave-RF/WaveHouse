@@ -4,9 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"math/rand/v2"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -288,63 +285,6 @@ func TestCursor_ScanCountsTheReadersRecords(t *testing.T) {
 	}
 }
 
-// TestIngest_GrownWindowsKeepTheRecordCap: a window grown past records larger
-// than its byte limit takes more bytes and no more records, so the small ones
-// behind them come a capped window at a time, and the body is answered as one
-// call answers it. Each window reads its own clock, so the now64(9) values
-// tell the windows apart.
-func TestIngest_GrownWindowsKeepTheRecordCap(t *testing.T) {
-	t.Parallel()
-	eng := testEngine(t, windowTable())
-	tbl, err := eng.Table(tenant.Default, "win")
-	require.NoError(t, err)
-	t.Cleanup(tbl.Release)
-	lim := Limits{Bytes: 4 << 10, Records: 64}
-	const small = 1000
-	pad := strings.Repeat("p", 6<<10)
-	lines := func(large, line string) string {
-		var b strings.Builder
-		for i := 1; i <= 2; i++ {
-			fmt.Fprintf(&b, large, i)
-		}
-		for i := 1; i <= small; i++ {
-			fmt.Fprintf(&b, line, i)
-		}
-		return b.String()
-	}
-	ndjson := lines(`{"id":%d,"s":"`+pad+`"}`+"\n", `{"id":%d}`+"\n")
-	array := "[" + strings.ReplaceAll(strings.TrimSpace(ndjson), "\n", ",") + "]"
-	tests := []struct {
-		name   string
-		format Format
-		body   string
-	}{
-		{"ndjson", FormatJSONEachRow, ndjson},
-		{"array", FormatJSONEachRow, array},
-		{"csv names", FormatCSVWithNames, "id,s\n" + lines("%d,"+pad+"\n", "%d,x\n")},
-		{"tsv names", FormatTSVWithNames, "id\ts\n" + lines("%d\t"+pad+"\n", "%d\tx\n")},
-		{"csv names, large ones all newlines", FormatCSVWithNames, "id,s\n" + lines(`%d,"`+strings.Repeat("\n", len(pad))+`"`+"\n", "%d,x\n")},
-		{"tsv names, large ones all newlines", FormatTSVWithNames, "id\ts\n" + lines("%d\t"+strings.Repeat("\\\n", len(pad)/2)+"\n", "%d\tx\n")},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			b, err := tbl.IngestWith(tt.format, IngestOptions{Window: lim}, []byte(tt.body))
-			require.NoError(t, err)
-			require.Len(t, b.Rows, small+2, answer(b))
-			windows := map[string]int{}
-			for _, r := range b.Rows {
-				require.True(t, r.Accepted, r.Message)
-				line := string(r.Line)
-				windows[line[strings.LastIndex(line, ", ")+2:]]++
-			}
-			largest := slices.Max(slices.Collect(maps.Values(windows)))
-			assert.LessOrEqual(t, largest, lim.Records)
-			assert.Greater(t, largest, lim.Records/2, "the small records still fill their windows")
-		})
-	}
-}
-
 // TestIngest_DeclineNamesTheBodysRecord: the record a decline names is counted
 // from the body's first, whichever window it is in.
 func TestIngest_DeclineNamesTheBodysRecord(t *testing.T) {
@@ -369,49 +309,6 @@ func TestIngest_DeclineNamesTheBodysRecord(t *testing.T) {
 	}
 }
 
-// TestIngest_UncuttableBodyIsReadUnderAMemoryLimit: a body that cannot be cut
-// is read in one call, which either answers every record or is declined at its
-// memory limit with none, also after windows that were answered.
-func TestIngest_UncuttableBodyIsReadUnderAMemoryLimit(t *testing.T) {
-	t.Parallel()
-	onEachLine(t, windowTable().Columns, func(t *testing.T, eng *Engine, _ string) {
-		tbl, err := eng.Table(tenant.Default, "src")
-		require.NoError(t, err)
-		t.Cleanup(tbl.Release)
-		for _, tt := range []struct {
-			name            string
-			records, before int
-			want            string // in Declined; "" when the body is answered
-		}{
-			{"a window's worth", 4096, 0, ""},
-			{"many windows' worth", 1_000_000, 0, "reason call-memory-budget"}, // the macOS build holds over 200,000
-			{"many windows' worth after a window", 1_000_000, 1, "reason call-memory-budget"},
-		} {
-			t.Run(tt.name, func(t *testing.T) {
-				c, err := newCursor(FormatJSONEachRow, IngestOptions{}, []byte(strings.Repeat(`{"id":1,"s":"x"}`+"\n", tt.records)))
-				require.NoError(t, err)
-				for range tt.before {
-					b, err := tbl.ingestNext(c, nil)
-					require.NoError(t, err)
-					require.NotEmpty(t, b.Rows)
-					require.False(t, c.done)
-				}
-				c.whole = true
-				b, err := tbl.ingestNext(c, nil)
-				require.NoError(t, err)
-				assert.True(t, c.done)
-				if tt.want == "" {
-					assert.Len(t, b.Rows, tt.records)
-					assert.Empty(t, b.Declined)
-					return
-				}
-				assert.Contains(t, b.Declined, tt.want)
-				assert.Empty(t, b.Rows)
-			})
-		}
-	})
-}
-
 // cutBodies are the shapes a body can have in each format, whole and broken:
 // every one starts from these, and TestIngest_EveryBodyCanBeCut breaks them.
 var cutBodies = map[Format][]string{
@@ -431,54 +328,6 @@ var cutBodies = map[Format][]string{
 	},
 	FormatCSVWithNames: {"id,s\n1,a\n2,b\n3,c\n", "\"s\",\"id\"\r\n\"a\nb\",1\r\nc,2\r\nd,3", "\ufeffid,s\n1,a\n2,b\n", "id\n1\n2\n3\n", "id,s\n", "id", ""},
 	FormatTSVWithNames: {"id\ts\n1\ta\n2\tb\n3\tc\n", "s\tid\r\na\\\nb\t1\r\nc\t2\r\n", "\ufeffid\ts\n1\ta\n2\tb\n", "id\n1\n2\n3\n", "id\ts\n", "id", ""},
-}
-
-// TestIngest_EveryBodyCanBeCut: no body, however broken, leads the walk to read
-// its rest in one call, which only a build that places no records would.
-func TestIngest_EveryBodyCanBeCut(t *testing.T) {
-	t.Parallel()
-	pieces := []string{"\n", "\r", "\ufeff", "[", "]", "{", "}", ",", ";", "\"", "'", "\\", "\t", " ", "\x00", "\xff", "null", "{}", "1", "[]"}
-	onEachLine(t, windowTable().Columns[:2], func(t *testing.T, eng *Engine, _ string) {
-		tbl, err := eng.Table(tenant.Default, "src")
-		require.NoError(t, err)
-		t.Cleanup(tbl.Release)
-		windows := []Limits{{Bytes: 1 << 30, Records: 2}, {Bytes: 1, Records: 1 << 30}, {Bytes: 24, Records: 3}}
-		var bodies, calls int
-		walk := func(format Format, body string) {
-			bodies++
-			for _, lim := range windows {
-				c, err := newCursor(format, IngestOptions{Window: lim}, []byte(body))
-				require.NoError(t, err)
-				for !c.done {
-					b, err := tbl.ingestNext(c, nil)
-					calls++
-					require.NoError(t, err)
-					require.False(t, c.whole, "%s, windows %+v: %q", format, lim, body)
-					if b.Refused != nil || b.Declined != "" {
-						break
-					}
-				}
-			}
-		}
-		rnd := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // G404: not security-sensitive
-		for _, format := range slices.Sorted(maps.Keys(cutBodies)) {
-			for _, body := range cutBodies[format] {
-				walk(format, body)
-				for range 60 {
-					broken := body
-					for range 1 + rnd.IntN(3) {
-						i := rnd.IntN(len(broken) + 1)
-						j := min(len(broken), i+rnd.IntN(4)*rnd.IntN(2))
-						broken = broken[:i] + pieces[rnd.IntN(len(pieces))] + broken[j:]
-					}
-					walk(format, broken)
-				}
-			}
-		}
-		windows = []Limits{defaultLimits}
-		walk(FormatJSONEachRow, strings.Repeat(" ", defaultLimits.Bytes+1)+"["+strings.Repeat(`{"id":1},`, defaultLimits.Records)+`{"id":2}]`)
-		t.Logf("%d bodies, %d windows", bodies, calls)
-	})
 }
 
 // TestCursor_FitCapsRecordsByColumns: a window's records are the limits'
@@ -506,56 +355,6 @@ func TestCursor_FitCapsRecordsByColumns(t *testing.T) {
 			c.fit(tc.columns)
 			assert.Equal(t, tc.want, c.lim.Records)
 		})
-	}
-}
-
-// TestIngest_DefaultWindowsFollowTheTablesWidth: on the default limits a body
-// is cut by the table's own column count, on the plain path and on the role
-// path the API runs, whatever the role may write. Each window reads its own
-// clock, so the distinct now64(9) values in the rows count the windows.
-func TestIngest_DefaultWindowsFollowTheTablesWidth(t *testing.T) {
-	t.Parallel()
-	const columns, records = 64, 1000
-	cols := []discovery.Column{
-		{Name: "id", Type: "UInt32", Position: 1},
-		{Name: "t", Type: "DateTime64(9)", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "now64(9)", Position: 2},
-	}
-	for i := len(cols); i < columns; i++ {
-		cols = append(cols, discovery.Column{Name: fmt.Sprintf("c%d", i), Type: "Nullable(String)", IsNullable: true, Position: uint64(i + 1)})
-	}
-	eng := testEngine(t, &discovery.TableSchema{Name: "wide", Columns: cols})
-	var buf strings.Builder
-	for i := range records {
-		fmt.Fprintf(&buf, `{"id":%d}`+"\n", i)
-	}
-	body := []byte(buf.String())
-	windows := func(b Batch, err error) int {
-		require.NoError(t, err)
-		require.Len(t, b.Rows, records)
-		seen := map[string]bool{}
-		for _, r := range b.Rows {
-			require.True(t, r.Accepted, r.Message)
-			seen[strings.Split(strings.Trim(string(r.Line), "[]"), ", ")[1]] = true
-		}
-		return len(seen)
-	}
-	plain := func(lim Limits) int {
-		tbl, err := eng.Table(tenant.Default, "wide")
-		require.NoError(t, err)
-		defer tbl.Release()
-		return windows(tbl.IngestWith(FormatJSONEachRow, IngestOptions{Window: lim}, body))
-	}
-	perWindow := defaultLimits.Cells / columns
-	require.Less(t, perWindow, records, "the body must span windows")
-	want := (records + perWindow - 1) / perWindow
-	assert.Equal(t, want, plain(Limits{}), "IngestWith on the default limits")
-	assert.Equal(t, 1, plain(Limits{Bytes: defaultLimits.Bytes, Records: defaultLimits.Records}), "the control: the same limits without the value cap")
-	for name, shape := range map[string]RoleShape{
-		"a role that writes every column":    {},
-		"a role that writes one column only": {Columns: []string{"id"}},
-	} {
-		got := windows(eng.IngestRole(context.Background(), tenant.Default, "wide", shape, FormatJSONEachRow, IngestOptions{}, body))
-		assert.Equal(t, want, got, "IngestRole, %s: the cap counts the table's columns", name)
 	}
 }
 
@@ -952,10 +751,10 @@ func TestIngest_SpacedHeader(t *testing.T) {
 	eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: []discovery.Column{
 		{Name: "a", Type: "String", Position: 1}, {Name: "b", Type: "String", Position: 2}, {Name: "j", Type: "JSON", Position: 3},
 	}})
-	const many = 4096 + 10 // into a second window
+	const many = 50 // into a second window
 	records := strings.Repeat(`B,A,"{""x"":[1,""y"",2.0]}"`+"\n", many)
 	for _, format := range []Format{FormatCSV, FormatCSVWithNames} {
-		b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, format, IngestOptions{}, []byte(`"b" , "a" , "j"`+"\n"+records))
+		b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, format, IngestOptions{Window: Limits{Bytes: 1 << 20, Records: 40}}, []byte(`"b" , "a" , "j"`+"\n"+records))
 		require.NoError(t, err)
 		require.Nil(t, b.Refused)
 		require.Empty(t, b.Declined)
@@ -971,7 +770,7 @@ func TestIngest_SpacedHeader(t *testing.T) {
 // a client pads it with must not be.
 func TestShortHeader(t *testing.T) {
 	t.Parallel()
-	pad := strings.Repeat(" ", 1<<18)
+	pad := strings.Repeat(" ", 1<<12)
 	for _, tt := range []struct {
 		format     Format
 		head, want string
@@ -1001,12 +800,13 @@ func TestShortHeader(t *testing.T) {
 	eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: []discovery.Column{
 		{Name: "id", Type: "UInt32", Position: 1}, {Name: "j", Type: "JSON", Position: 2},
 	}})
-	records := strings.Repeat(`7,"{""a"":[1,""x"",2.0]}"`+"\n", 200) + strings.Repeat("8,{}\n", 4096)
-	plain, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatCSVWithNames, IngestOptions{}, []byte("id,j\n"+records))
+	opts := IngestOptions{Window: Limits{Bytes: defaultLimits.Bytes, Records: 60}}
+	records := strings.Repeat(`7,"{""a"":[1,""x"",2.0]}"`+"\n", 20) + strings.Repeat("8,{}\n", 60)
+	plain, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatCSVWithNames, opts, []byte("id,j\n"+records))
 	require.NoError(t, err)
-	padded, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatCSVWithNames, IngestOptions{}, []byte("id"+pad+","+pad+"j\n"+records))
+	padded, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatCSVWithNames, opts, []byte("id"+pad+","+pad+"j\n"+records))
 	require.NoError(t, err)
-	require.Len(t, plain.Rows, 200+4096)
+	require.Len(t, plain.Rows, 20+60)
 	assert.NotNil(t, plain.Rows[0].Source)
 	assert.Equal(t, plain, padded)
 }

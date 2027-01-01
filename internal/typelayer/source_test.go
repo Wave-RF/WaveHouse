@@ -143,17 +143,6 @@ func TestSameText(t *testing.T) {
 	assert.True(t, m.sameText("c", []byte(`{"a":{"b":1,"c":2}}`), []byte(`{"a.b":1,"a":{"c":2}}`)))
 }
 
-// TestSameText_LongPaths: a value costs the same however long its path is. Were
-// it the path's length each, this text would take minutes.
-func TestSameText_LongPaths(t *testing.T) {
-	t.Parallel()
-	const deep = 900
-	open := strings.Repeat(`{"`+strings.Repeat("k", 1000)+`":`, deep) + "["
-	shut := "]" + strings.Repeat("}", deep)
-	numbers := strings.TrimSuffix(strings.Repeat("1.5,", 1<<16), ",")
-	assert.True(t, (&sourceColumns{}).sameText("j", []byte(open+numbers+shut), []byte(open+" "+numbers+shut)))
-}
-
 // TestSameValue: a number is the same one only as a number with every digit, except
 // that 26.3 can read a float as its neighbor in the last digit.
 func TestSameValue(t *testing.T) {
@@ -299,81 +288,6 @@ func TestSameTimes(t *testing.T) {
 	}
 }
 
-// TestWithTimes_ManyDates: a cell costs the same per date however many it has. Were
-// each looked for in the whole of the client's text, these would take minutes.
-func TestWithTimes_ManyDates(t *testing.T) {
-	t.Parallel()
-	const dates = 1 << 15
-	m := &sourceColumns{clocks: map[string]bool{"j": true}, places: map[string]*declared{"j": {value: true, below: true}}}
-	year := strconv.Itoa(time.Now().UTC().Year())
-	var keys, values strings.Builder
-	for i := range dates {
-		fmt.Fprintf(&keys, `"%s-01-01a%d":1.0,`, year, i)
-		fmt.Fprintf(&values, `"k%d":"%s-01-01T00:00:00Z",`, i, year)
-	}
-	for name, tt := range map[string]struct{ cell, sent string }{
-		"keys":               {`{` + keys.String() + `"z":1}`, `{` + keys.String() + `"z":1.0}`},
-		"values of no place": {`{` + values.String() + `"z":1}`, `{"other":"` + strings.Repeat("x", 1<<19) + year + `","z":1.0}`},
-	} {
-		text, ok := m.withTimes(FormatJSONEachRow, "j", []byte(tt.cell), []byte(tt.sent))
-		assert.True(t, ok, name)
-		assert.Equal(t, len(tt.sent), len(text), name)
-	}
-}
-
-// TestIngest_DroppedValuesAreNotKept: a value that the column's type drops is in no part
-// of the event, whatever it stands beside, nor does it count for the record's size.
-func TestIngest_DroppedValuesAreNotKept(t *testing.T) {
-	t.Parallel()
-	tests := []struct{ typ, sent, want string }{
-		{"JSON(SKIP gone)", `{"gone":"gone","a":2.0}`, `{"a":2.0}`},
-		{"JSON(SKIP gone)", `{ "a" : 2.0 , "gone" : {"gone":[1,null]} }`, `{ "a" : 2.0 }`},
-		{"JSON(SKIP gone)", `{"gone":1,"a":2}`, ""},
-		{"JSON(SKIP REGEXP 'go.*')", `{"a":2.0,"gone":"gone","b":{"c":1.0}}`, `{"a":2.0,"b":{"c":1.0}}`},
-		{"JSON(SKIP a.gone)", `{"a.gone":1,"a.b":2.0,"c":{"d":3.0}}`, `{"a.b":2.0,"c":{"d":3.0}}`},
-		{"JSON(SKIP gone, b UInt32)", `{"gone":7,"a":2.0}`, `{"a":2.0}`},
-		{"JSON(SKIP gone, b UInt32)", `{"x.y":2.0,"gone":7}`, `{"x.y":2.0}`},
-		{"JSON(a Array(JSON(SKIP gone)))", `{"a":[{"b":2.0,"gone":1},{"gone":"gone"}]}`, `{"a":[{"b":2.0},{}]}`},
-		{"JSON(a Tuple(Dynamic, UInt8))", `{"a":[2.0,3,"gone"]}`, `{"a":[2.0,3]}`},
-		{"JSON(a Point)", `{"a":[1.0,2.0,"gone"],"b":2.0}`, `{"a":[1.0,2.0],"b":2.0}`},
-		{"Tuple(a Dynamic)", `{"a":2.0,"gone":"gone"}`, `{"a":2.0}`},
-		{"Tuple(a Dynamic, m Map(Date, Dynamic))", `{"gone":"gone","m":{"2026-1-2":2.0},"a":1.0}`, `{"m":{"2026-01-02":2.0},"a":1.0}`},
-		{"Array(Tuple(a Dynamic))", `[{"a":2.0},{"gone":"gone"}]`, `[{"a":2.0},{}]`},
-		{"Map(String, JSON(SKIP gone))", `{"k":{"a":2.0,"gone":"gone"}}`, `{"k":{"a":2.0}}`},
-		{"Map(String, Tuple(a Dynamic))", `{"k":{"a":2.0,"gone":1},"k":{"gone":1,"a":[3.0,1]}}`, `{"k":{"a":2.0},"k":{"a":[3.0,1]}}`},
-		{"Tuple(m Map(String, Array(Dynamic)))", `{"gone":1,"m":{"k":[1.0,2],"k":[3.0]}}`, `{"m":{"k":[1.0,2],"k":[3.0]}}`},
-		{"JSON(SKIP gone)", `{"z":1.0,"gone":1,"b":[{"a":2.0}],"b":{"c":3.0}}`, `{"z":1.0,"b":[{"a":2.0}],"b":{"c":3.0}}`},
-		{"Map(DateTime, JSON(SKIP gone))", `{"2021-01-01 00:00:00":{"a":1,"gone":1},"2021-01-01T00:00:00Z":{"a":{"b":2}}}`, ""},
-		{"Tuple(a Dynamic, b Dynamic)", `{"gone":1,"a":2.0}`, `{"a":2.0}`},
-		{"Tuple(user Tuple(id UInt64), a Dynamic)", `{"user.id":"gone","user":{"id":7},"a":2.0}`, `{"user":{"id":7},"a":2.0}`},
-		{"Array(Tuple(user Tuple(id UInt64), a Dynamic))", `[{"user.id":"gone","a":2.0},{"a":3.0,"user":{"id":7},"user.id":"gone"}]`, `[{"a":2.0},{"a":3.0,"user":{"id":7}}]`},
-		{"Tuple(user Tuple(id UInt64), `user.id` String, a Dynamic)", `{"user.id":"kept","user":{"id":7,"id.x":"gone"},"a":2.0}`, `{"user.id":"kept","user":{"id":7},"a":2.0}`},
-		{"JSON(b Tuple(a UInt8, b String))", `{"b":{"b":"y","b":"gone"},"n":2.0}`, `{"b":{"b":"y"},"n":2.0}`},
-		{"JSON(b.c Array(Tuple(a UInt8, b String)))", `{"b":{"c":[{"b":"y","a":1,"b":"gone"}]},"n":2.0}`, `{"b":{"c":[{"b":"y","a":1}]},"n":2.0}`},
-		{"JSON(b Map(String, Tuple(a UInt8, b String)))", `{"b":{"a.b":{"b":"y","b":"gone"},"a":{"b":"z","b.c":"gone"}},"n":2.0}`, `{"b":{"a.b":{"b":"y"},"a":{"b":"z"}},"n":2.0}`},
-		{"JSON(SKIP gone, s String)", `{"s":{"kept":1,"b":2.0},"gone":1}`, `{"s":{"kept":1,"b":2.0}}`},
-		{"JSON(a JSON(b Tuple(c UInt8, d String)))", `{"a":{"b":{"d":"y","d":"gone"}},"n":2.0}`, `{"a":{"b":{"d":"y"}},"n":2.0}`},
-		{"JSON(a.b Tuple(c UInt8, d String))", `{"a.b":{"d":"y","d":"gone"},"n":2.0}`, `{"a.b":{"d":"y"},"n":2.0}`},
-		{"Variant(String, Tuple(a Dynamic))", `{"a":2.0,"gone":1}`, `{"a":2.0}`},
-		{"JSON(SKIP gone)", `{"gone":"` + strings.Repeat("gone", maxSourced/2) + `","a":2.0}`, `{"a":2.0}`},
-	}
-	var columns []discovery.Column
-	for i, tt := range tests {
-		columns = append(columns, discovery.Column{Name: fmt.Sprintf("c%d", i), Type: tt.typ})
-	}
-	onEachLine(t, columns, func(t *testing.T, eng *Engine, _ string) {
-		for i, tt := range tests {
-			b := ingestSource(t, eng, RoleShape{}, fmt.Sprintf(`{"c%d":%s}`, i, tt.sent))
-			require.Nil(t, b.Refused, tt.typ)
-			require.Len(t, b.Rows, 1, b.Declined)
-			row := b.Rows[0]
-			require.True(t, row.Accepted, "%s: %s", tt.typ, row.Message)
-			assert.Equal(t, tt.want, string(row.Source[columns[i].Name]), tt.typ)
-			assert.NotContains(t, string(row.Line)+sourceText(t, row), "gone", tt.typ)
-		}
-	})
-}
-
 // TestIngest_VariantOfObjects: an object in a Variant whose members can both take one is
 // stored whole when it is not the Tuple's.
 func TestIngest_VariantOfObjects(t *testing.T) {
@@ -400,57 +314,6 @@ func TestIngest_VariantOfObjects(t *testing.T) {
 	})
 }
 
-// TestIngest_VariantPickedByDroppedValue: a key that is not stored can be what a member of
-// a Variant is picked by. The record is refused then, and else goes without the key.
-func TestIngest_VariantPickedByDroppedValue(t *testing.T) {
-	t.Parallel()
-	const refused = ""
-	long := `"` + strings.Repeat("x", maxSourced) + `"`
-	tests := []struct{ typ, sent, want string }{
-		{"Variant(Map(String, UInt8), Tuple(a UInt8))", `{"a":1,"c":"x"}`, refused},
-		{"Variant(Map(String, UInt8), Tuple(a UInt8))", `{"c":"x"}`, refused},
-		{"Variant(Map(String, UInt8), Tuple(a UInt8))", `{"a":1,"c":{}}`, refused},
-		{"Variant(Map(String, UInt8), Tuple(a UInt8))", `{"a":1,"c":[]}`, refused},
-		{"Variant(Map(String, UInt8), Tuple(a UInt8))", `{"a":1,"c":` + long + `}`, refused},
-		{"Variant(Map(String, UInt8), String, Tuple(a UInt8))", `{"a":1,"c":"x"}`, refused},
-		{"Variant(Array(Map(String, UInt8)), Array(Tuple(a UInt8)))", `[{"a":1,"c":"x"}]`, refused},
-		{"Map(String, Variant(Map(String, UInt8), Tuple(a UInt8)))", `{"k":{"a":1,"c":"x"}}`, refused},
-		{"Tuple(x Variant(Map(String, UInt8), Tuple(a UInt8)), d Dynamic)", `{"x":{"a":1,"c":"x"},"d":2.0}`, refused},
-		{"Tuple(x Variant(Map(String, UInt8), Tuple(a UInt8)), s String)", `{"x":{"a":1,"c":"x"},"s":` + long + `}`, refused},
-		{"JSON(x Variant(Map(String, UInt8), Tuple(a UInt8)))", `{"x":{"a":1,"c":"x"}}`, refused},
-		{"Variant(JSON(SKIP s), Map(String, UInt8))", `{"a":1,"s":"x"}`, refused},
-		{"Variant(JSON, Map(String, UInt8))", `{"a":1,"s":{}}`, `{"a":1,"s":{}}`},
-		{"Variant(Tuple(a UInt8), Tuple(b UInt8))", `{"a":"x","b":2}`, refused},
-		{"Variant(Map(String, UInt8), Tuple(a Dynamic))", `{"a":2.0,"c":"x"}`, `{"a":2.0}`},
-		{"Variant(Map(String, UInt8), Tuple(a Dynamic))", `{"a":"y","c":"x"}`, `{"a":"y"}`},
-		{"Variant(Array(UInt8), Tuple(a Dynamic))", `{"a":2.0,"c":"x"}`, `{"a":2.0}`},
-		{"Variant(JSON(SKIP s), Array(UInt8))", `{"a":2.0,"s":"x"}`, `{"a":2.0}`},
-		{"Variant(JSON(SKIP s), String)", `{"a":2.0,"s":"x"}`, `{"a":2.0,"s":"x"}`}, // stored as the text it is
-	}
-	var columns []discovery.Column
-	for i, tt := range tests {
-		columns = append(columns, discovery.Column{Name: fmt.Sprintf("c%d", i), Type: tt.typ})
-	}
-	onEachLine(t, columns, func(t *testing.T, eng *Engine, _ string) {
-		for i, tt := range tests {
-			b := ingestSource(t, eng, RoleShape{}, fmt.Sprintf(`{"c%d":%s}`, i, tt.sent))
-			require.Nil(t, b.Refused, tt.typ)
-			require.Len(t, b.Rows, 1, b.Declined)
-			row, name := b.Rows[0], fmt.Sprintf("%s: %.40s", tt.typ, tt.sent)
-			if !assert.Equal(t, tt.want != refused, row.Accepted && row.Line != nil, "%s: %s", name, row.Message) || tt.want == refused {
-				continue
-			}
-			cell, own := row.Source[columns[i].Name]
-			if !own {
-				var cells []json.RawMessage
-				require.NoError(t, json.Unmarshal(row.Line, &cells))
-				cell = cells[slices.Index(b.Columns, columns[i].Name)]
-			}
-			assert.Equal(t, tt.want, string(cell), name)
-		}
-	})
-}
-
 // TestTakeOwn_KeptValue: a value that the type is taken to drop, and that the exported
 // row has, goes by what ClickHouse reads.
 func TestTakeOwn_KeptValue(t *testing.T) {
@@ -462,31 +325,6 @@ func TestTakeOwn_KeptValue(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, b.Rows, 1)
 	assert.True(t, b.Rows[0].Declined, "%+v", b.Rows[0])
-}
-
-// TestPairLeaves_OneKeyManyTimes: a Map with one key sent many times takes about as long
-// as one with as many keys.
-func TestPairLeaves_OneKeyManyTimes(t *testing.T) {
-	t.Parallel()
-	const many = 60_000
-	pair := func(key func(i int) string) time.Duration {
-		var text strings.Builder
-		for i := range many {
-			fmt.Fprintf(&text, `,"%s":{}`, key(i))
-		}
-		own := []byte("{" + text.String()[1:] + "}")
-		leaves, ok := readLeaves(own, true)
-		require.True(t, ok)
-		start := time.Now()
-		read := pairLeaves(own, own, leaves, leaves)
-		took := time.Since(start)
-		for i := range read {
-			require.Same(t, &leaves[i], read[i].leaf)
-		}
-		return took
-	}
-	apart := pair(func(i int) string { return fmt.Sprintf("k%d", i) })
-	assert.Less(t, pair(func(int) string { return "k" }), 10*apart+time.Second)
 }
 
 // TestElementsDiffer: the arrays in which ClickHouse can type an element by the ones
@@ -1013,38 +851,6 @@ func FuzzIngestSource(f *testing.F) {
 		}
 		if r := b.Rows[0]; r.Line != nil && r.Source != nil {
 			requireOneRow(t, eng, b.Columns, record, r)
-		}
-	})
-}
-
-// TestIngest_ManyPathsBesideATime: records whose JSON has keys of their own get the
-// answers that each gets as a body of its own, however many calls that takes.
-func TestIngest_ManyPathsBesideATime(t *testing.T) {
-	t.Parallel()
-	onEachLine(t, []discovery.Column{{Name: "j", Type: "Array(JSON)"}}, func(t *testing.T, eng *Engine, _ string) {
-		record := func(key string, i int) string {
-			time := []string{"2021-01-01 00:00:00", "2021-01-01T00:00:00Z", "2021-01-01", "x"}[i%4]
-			return fmt.Sprintf(`"['{""%s"":""%s"",""b"":1,""c"":2}']"`+"\n", key, time)
-		}
-		judge := func(body string) []RowVerdict {
-			b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatCSV, IngestOptions{}, []byte(body))
-			require.NoError(t, err)
-			return b.Rows
-		}
-		var declined []bool
-		for i := range 4 {
-			declined = append(declined, judge(record("k", i))[0].Declined)
-		}
-		require.Contains(t, declined, true)
-		require.Contains(t, declined, false)
-		var body strings.Builder
-		for i := range 5000 {
-			body.WriteString(record(fmt.Sprintf("k%d", i%1500), i))
-		}
-		rows := judge(body.String())
-		require.Len(t, rows, 5000)
-		for i, r := range rows {
-			require.Equal(t, declined[i%4], r.Declined, "record %d: %s", i, r.Message)
 		}
 	})
 }

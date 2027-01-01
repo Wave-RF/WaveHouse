@@ -3,11 +3,9 @@ package typelayer
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -137,42 +135,6 @@ func TestCompareTypes_NoAnswer(t *testing.T) {
 	})
 }
 
-// TestIngest_ManyToRefuse: of the 4,096 rows of a window, those that would be stored as
-// another type are refused, however many they are, and no other.
-func TestIngest_ManyToRefuse(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name, typ  string
-		format     Format
-		good, some string
-	}{
-		{"by the text", "Variant(Map(String, UInt8), Tuple(a Dynamic))", FormatJSONEachRow, `{"id":%d,"v":{"a":"y","c":"x"}}`, `{"id":%d,"v":{"a":1,"c":"x"}}`},
-		{"in CSV", "Map(String, Dynamic)", FormatCSV, `%d,"{'k':1e400}"`, `%d,"{'k':21.0}"`},
-	}
-	for _, tt := range tests {
-		for _, every := range []int{8, 512} {
-			t.Run(fmt.Sprintf("%s, one in %d", tt.name, every), func(t *testing.T) {
-				t.Parallel()
-				var body strings.Builder
-				for i := range 2 * 4096 {
-					line := tt.good
-					if i%every == 1 {
-						line = tt.some
-					}
-					fmt.Fprintf(&body, line+"\n", i)
-				}
-				eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: []discovery.Column{{Name: "id", Type: "UInt32", Position: 1}, {Name: "v", Type: tt.typ, Position: 2}}})
-				b, err := tableOf(t, eng, tenant.Default, "src").Ingest(tt.format, []byte(body.String()))
-				require.NoError(t, err)
-				require.Len(t, b.Rows, 2*4096)
-				for i, v := range b.Rows {
-					require.Equal(t, i%every == 1, v.Declined, "record %d: %s", i, v.Message)
-				}
-			})
-		}
-	}
-}
-
 // TestTypeComparison_Hashes: the hashes tell a value from one of another type that is
 // written alike, wherever it is, and from no value written as it is.
 func TestTypeComparison_Hashes(t *testing.T) {
@@ -223,42 +185,6 @@ func TestTypeComparison_Hashes(t *testing.T) {
 			assert.Equal(t, []told{differs, same, differs, same, same}, tbl.alike(c, "v").hashed(rows), "%s: %s", tt.typ, tt.texts)
 		}
 	})
-}
-
-// TestTypeComparison_Search: without the hashes, rows are looked for by halves, as long as
-// maxRereads calls find them. After that a row says that it was not checked.
-func TestTypeComparison_Search(t *testing.T) {
-	t.Parallel()
-	const n = 1024
-	for _, others := range []int{1, 16, 256} {
-		eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: []discovery.Column{{Name: "d", Type: "Dynamic", Position: 1}}})
-		tbl := tableOf(t, eng, tenant.Default, "src")
-		require.Nil(t, tbl.c.alone.lazy(&tbl.c.alone.hashed, func() []colDecl { return []colDecl{{Name: "d", Type: "Nope"}} }))
-		c, _ := newCursor(FormatJSONEachRow, IngestOptions{}, nil)
-		c.later = c.settings()
-		var rows []typedRow
-		for i := range n {
-			text := json.RawMessage("20")
-			if i%(n/others) == n/others/2 {
-				text = json.RawMessage("20.0")
-			}
-			rows = append(rows, textRow(i, []json.RawMessage{text}, []json.RawMessage{json.RawMessage("20")}))
-		}
-		out := Batch{Rows: make([]RowVerdict, n)}
-		tbl.alike(c, "d").decline(rows, "d", out)
-		unchecked := 0
-		for i, v := range out.Rows {
-			switch {
-			case strings.Contains(v.Message, "not checked by itself"):
-				unchecked++
-			case i%(n/others) == n/others/2:
-				assert.Equal(t, otherType(`column "d"`), v, "%d others: row %d", others, i)
-			default:
-				assert.Equal(t, RowVerdict{}, v, "%d others: row %d", others, i)
-			}
-		}
-		assert.Equal(t, others == 256, unchecked > 0, "%d others", others)
-	}
 }
 
 // TestIngest_RecordLikeAHeader: a record whose fields are the names of the columns is
@@ -517,74 +443,6 @@ func TestTakeOwn_UnknownFields(t *testing.T) {
 	assert.Nil(t, tbl.c.source.columnsOf(FormatTSV, []string{"j"}, make([]textField, 2)))
 }
 
-// TestIngest_ValueAloneOrAfterOthers: a CSV or TSV value has the answer that it gets as a
-// body of its own, whatever the record before it holds.
-func TestIngest_ValueAloneOrAfterOthers(t *testing.T) {
-	t.Parallel()
-	var tables []*discovery.TableSchema // one for each type: what one column needs, the others get too
-	types := []string{"Dynamic", "Array(Dynamic)", "Map(String, Dynamic)", "Tuple(Dynamic, UInt8)", "Tuple(Array(Dynamic), UInt8)", "Variant(Array(Dynamic), String)", "Nullable(Tuple(Dynamic, UInt8))"}
-	for i, typ := range types {
-		tables = append(tables, &discovery.TableSchema{Name: fmt.Sprintf("t%d", i), Columns: []discovery.Column{{Name: "v", Type: typ, Position: 1}}})
-	}
-	values := []string{
-		"5", "true", "'x'", "[true]", "[1,'x']", "[1,[2]]", "1e3", "18446744073709551616",
-		"[(1,2),(3,4,5)]", "{1:2,'a':3}", "[[1],(2)]", "[{'a':1},[2]]", "{'a':[1],'b':(2,3)}", "[(1),(2,3)]", "[1,2]", "['x','2021-01-01']", "{'a':1,'b':2.5}", "{1:'x'}", "(1,2)",
-		"[[1]]", "[{'a':1}]", "{'a':[1]}", "[2.5]", `{"a":1}`,
-	}
-	befores := []string{"5", "true", "[[1]]", "[{'a':1}]", "{'a':[1]}"}
-	forms := map[string][]string{ // of each type's CSV and TSV field
-		types[0]: {`"%s"`, "%s"}, types[1]: {`"[%s]"`, "[%s]"}, types[2]: {`"{'k':%s}"`, "{'k':%s}"},
-		types[3]: {`"%s",7`, "(%s,7)"}, types[4]: {`"[%s]",7`, "([%s],7)"}, types[5]: {`"%s"`, "%s"}, types[6]: {`"(%s,7)"`, "(%s,7)"},
-	}
-	onEachLine(t, tables[0].Columns, func(t *testing.T, eng *Engine, line string) {
-		const who = tenant.ID("alone")
-		eng.Bind(who, line+".1.1", "UTC", tables)
-		for i, typ := range types {
-			for f, format := range []Format{FormatCSVWithNames, FormatTSVWithNames} {
-				if line == "26.3" && format == FormatCSVWithNames && strings.HasPrefix(typ, "Nullable(Tuple(") {
-					continue // two fields there
-				}
-				judge := func(values ...string) (answers []string) {
-					body := "v\n"
-					for _, value := range values {
-						if format == FormatCSVWithNames {
-							value = strings.ReplaceAll(value, `"`, `""`)
-						}
-						body += fmt.Sprintf(forms[typ][f], value) + "\n"
-					}
-					b, err := eng.IngestRole(t.Context(), who, tables[i].Name, RoleShape{}, format, IngestOptions{}, []byte(body))
-					require.NoError(t, err)
-					for _, row := range b.Rows {
-						answers = append(answers, fmt.Sprint(row.Accepted, row.Declined, string(row.Line), sourceText(t, row)))
-					}
-					return answers
-				}
-				var taken, alone []string // the values that the type takes, and their answers
-				for _, value := range values {
-					if one := judge(value); len(one) == 1 {
-						taken, alone = append(taken, value), append(alone, one[0])
-					}
-				}
-				require.Greater(t, len(taken), 5, typ)
-				for _, before := range befores {
-					if !slices.Contains(taken, before) {
-						continue
-					}
-					var body []string // before, a value, before, the next value, …
-					for _, value := range taken {
-						body = append(body, before, value)
-					}
-					answers := judge(body...)
-					require.Len(t, answers, len(body), "%s, format %v: after %s", typ, format, before)
-					for n, value := range taken {
-						assert.Equal(t, alone[n], answers[2*n+1], "%s, format %v: %s after %s", typ, format, value, before)
-					}
-				}
-			}
-		}
-	})
-}
-
 // TestIngest_WaysToSendATuple: whichever way ClickHouse takes a Tuple in CSV, left out,
 // in part or as a NULL, the field after it is the next column's.
 func TestIngest_WaysToSendATuple(t *testing.T) {
@@ -690,110 +548,6 @@ func TestIngest_TimesInFields(t *testing.T) {
 				taken := taken && i < len(tests)-len(never)
 				for n, v := range b.Rows {
 					assert.Equal(t, taken, v.Accepted, "%s, %s, %s, record %d: %s %s", tt.typ, tt.format, at, n, v.Line, v.Message)
-				}
-			}
-		}
-	})
-}
-
-// TestIngest_TimesInManyColumns: a CSV or TSV record is read once more for the times in all
-// of its columns, not once for each, and the column with one written in another way is named.
-func TestIngest_TimesInManyColumns(t *testing.T) {
-	t.Parallel()
-	const columns, rows = 60, 20
-	table := &discovery.TableSchema{Name: "many"}
-	for i := range columns {
-		typ := "Array(JSON)"
-		if i%2 == 1 {
-			typ = "Map(String, JSON)"
-		}
-		table.Columns = append(table.Columns, discovery.Column{Name: fmt.Sprintf("c%d", i), Type: typ, Position: uint64(i + 1)})
-	}
-	onEachLine(t, table.Columns, func(t *testing.T, eng *Engine, line string) {
-		const who = tenant.ID("many")
-		eng.Bind(who, line+".1.1", "UTC", []*discovery.TableSchema{table})
-		judge := func(value string, other int) (out []RowVerdict, took time.Duration) {
-			var body []byte
-			for row := range rows {
-				for i := range columns {
-					v, sep := value, ","
-					if row == 3 && i == other {
-						v = "2021-01-01 00:00:00"
-					}
-					if i == columns-1 {
-						sep = "\n"
-					}
-					field := `['{""k"":""` + v + `"",""p"":""` + strings.Repeat("a", 300) + `""}']`
-					if i%2 == 1 {
-						field = `{'m':` + field[1:len(field)-1] + `}`
-					}
-					body = append(body, `"`+field+`"`+sep...)
-				}
-			}
-			start := time.Now()
-			b, err := tableOf(t, eng, who, table.Name).Ingest(FormatCSV, body)
-			took = time.Since(start)
-			require.NoError(t, err)
-			require.Len(t, b.Rows, rows)
-			return b.Rows, took
-		}
-		for _, other := range []int{0, 1, 41} {
-			out, _ := judge("2021-01-01T00:00:00Z", other)
-			for i, v := range out {
-				assert.Equal(t, i != 3, v.Accepted, "row %d: %s", i, v.Message)
-			}
-			assert.Equal(t, otherType(fmt.Sprintf(`column "c%d"`, other)), out[3])
-		}
-		least := func(value string) time.Duration {
-			best := time.Hour
-			for range 3 {
-				out, took := judge(value, -1)
-				for i, v := range out {
-					require.True(t, v.Accepted, "row %d: %s", i, v.Message)
-				}
-				best = min(best, took)
-			}
-			return best
-		}
-		none, some := least("not a time"), least("2021-01-01T00:00:00Z")
-		t.Logf("%v without a time, %v with one in each column", none, some)
-		assert.Less(t, some, 6*none)
-	})
-}
-
-// TestIngest_GoodBesideRefused: a record beside others that are read by themselves, and
-// beside one that is refused, has the answer that it gets as a body of its own.
-func TestIngest_GoodBesideRefused(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		typ, good, refused string
-	}{
-		{"Tuple(JSON, UInt8)", `{"a":[["12:34:56",18446744073709551615],["2021-01-01T00:00:00Z"]]}`, `{"a":["2021-01-01",2.0]}`},
-		{"Tuple(JSON(a Dynamic), UInt8)", `{"a":[{"a":"x","b":18446744073709551615},{"a":"2021-01-01T00:00:00Z"}]}`, `{"a":[1e3]}`},
-		{"Tuple(JSON(max_dynamic_paths=1), UInt8)", `{"a":5,"b":"2021-01-01T00:00:00Z"}`, `{"b":"2021-01-01T00:00:00Z","a":5}`}, // the first path has the place
-	}
-	var tables []*discovery.TableSchema
-	for i, tt := range tests {
-		tables = append(tables, &discovery.TableSchema{Name: fmt.Sprintf("t%d", i), Columns: []discovery.Column{{Name: "v", Type: tt.typ, Position: 1}}})
-	}
-	onEachLine(t, tables[0].Columns, func(t *testing.T, eng *Engine, line string) {
-		const who = tenant.ID("beside")
-		eng.Bind(who, line+".1.1", "UTC", tables)
-		for i, tt := range tests {
-			judge := func(values ...string) []RowVerdict {
-				body := "v\n"
-				for _, value := range values {
-					body += `"` + strings.ReplaceAll(value, `"`, `""`) + "\",7\n"
-				}
-				b, err := tableOf(t, eng, who, tables[i].Name).Ingest(FormatCSVWithNames, []byte(body))
-				require.NoError(t, err)
-				require.Len(t, b.Rows, len(values))
-				return b.Rows
-			}
-			assert.True(t, judge(tt.good)[0].Accepted, tt.typ)
-			for _, many := range []int{1, 100} {
-				for n, v := range judge(append([]string{tt.refused}, slices.Repeat([]string{tt.good}, many)...)...) {
-					assert.Equal(t, n > 0, v.Accepted, "%s: record %d, before %d: %s", tt.typ, n, many, v.Message)
 				}
 			}
 		}

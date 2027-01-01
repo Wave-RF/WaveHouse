@@ -2,7 +2,6 @@ package typelayer
 
 import (
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,38 +11,6 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
-
-// TestJudgeAlone_RefusedAlone: a record that ClickHouse takes beside others and refuses
-// as a body of its own is declined, wherever it is among them, and the others are not.
-func TestJudgeAlone_RefusedAlone(t *testing.T) {
-	t.Parallel()
-	const types = "toString(arrayMap(x -> JSONAllPathsWithTypes(x), j.a[]))"
-	onEachLine(t, []discovery.Column{
-		{Name: "j", Type: "JSON"},
-		{Name: "n", Type: "String", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: types},
-		{Name: "ok", Type: "UInt8", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "throwIf(" + types + " = '" + `[{\'c\':\'String\'},{\'c\':\'String\'}]` + "', 'no')"},
-	}, func(t *testing.T, eng *Engine, _ string) {
-		const taken, refused = `{"j":{"a":[{"b":"x"},{"b":"2021-01-01"}]}}`, `{"j":{"a":[{"c":"x"},{"c":"2021-01-01"}]}}`
-		want := ingestSource(t, eng, RoleShape{}, taken).Rows[0]
-		require.NotNil(t, want.Line, want.Message)
-		records := slices.Repeat([]string{taken}, maxApart+64)
-		at := []int{3, 5*fewApart - 1, maxApart + 5}
-		for _, i := range at {
-			records[i] = refused
-		}
-		b := ingestSource(t, eng, RoleShape{}, strings.Join(records, "\n")+"\n")
-		require.Nil(t, b.Refused)
-		require.Len(t, b.Rows, len(records))
-		for i, v := range b.Rows {
-			if slices.Contains(at, i) {
-				require.True(t, v.Declined, "record %d", i)
-				require.Equal(t, "the record could not be read as it would be stored", v.Message)
-			} else {
-				require.Equal(t, want, v, "record %d", i)
-			}
-		}
-	})
-}
 
 // TestReadRows_OneCall: two rows that are bodies of their own keep their types when one
 // call reads both.

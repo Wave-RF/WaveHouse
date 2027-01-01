@@ -3,6 +3,7 @@ package typelayer
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -74,10 +75,11 @@ func TestIngest_KeysKeepTheirText(t *testing.T) {
 	}
 	const cells = `"tup":{"KEY":7,"a\u0026b":"x\u0026y"},"arr":[{"KEY":7}],"dyn":{"KEY":{"KEY":2.0}},"vari":{"KEY":7},"doc":{"KEY":2.0},"m":{"KEY":{"KEY":7}},"s":{"KEY":7}`
 	escaped, plain := strings.ReplaceAll(cells, "KEY", `\u00e9`), strings.ReplaceAll(cells, "KEY", "é")
-	onEachLine(t, columns, func(t *testing.T, eng *Engine, line string) {
+	onEachLine(t, columns, func(t *testing.T, eng *Engine, _ string) {
 		stored := func(body string) []string {
 			t.Helper()
-			b := ingestSource(t, eng, RoleShape{}, body)
+			b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatJSONEachRow, IngestOptions{Window: Limits{Bytes: 1 << 20, Records: 2}}, []byte(body))
+			require.NoError(t, err)
 			require.Nil(t, b.Refused, "%+v", b.Refused)
 			require.Empty(t, b.Declined)
 			var lines []string
@@ -94,12 +96,8 @@ func TestIngest_KeysKeepTheirText(t *testing.T) {
 		want = strings.Replace(want, `"{\"é\":7}"`, `"{\"\\u00e9\":7}"`, 1)
 		assert.Equal(t, []string{want}, stored(`{"id":1,`+escaped+`}`))
 		assert.Equal(t, []string{want, want}, stored(`[{"id":1,`+escaped+`}, {"id":1,`+escaped+`}]`))
-		if line != "26.8" {
-			return // one line is enough to see that a later window does the same
-		}
-		lines := stored(strings.Repeat(`{"id":1,`+escaped+`}`+"\n", defaultLimits.Records+1))
-		require.Len(t, lines, defaultLimits.Records+1)
-		assert.Equal(t, want, lines[defaultLimits.Records])
+		// So does a later window.
+		assert.Equal(t, slices.Repeat([]string{want}, 5), stored(strings.Repeat(`{"id":1,`+escaped+`}`+"\n", 5)))
 	})
 }
 

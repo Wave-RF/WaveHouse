@@ -210,9 +210,10 @@ func TestIngest_EdgesOfTheQueuesLimit(t *testing.T) {
 		t.Run(fmt.Sprintf("dedupe=%t", deduped), func(t *testing.T) {
 			t.Parallel()
 			outcomes, nearest := map[string]int{}, map[bool]int{true: limit, false: limit}
+			h := sourceHandler(t, nil)
 			for n := limit - 300; n < limit; n++ {
 				pub := &sizedPublisher{max: limit}
-				h := sourceHandler(t, pub)
+				h.Publisher = pub
 				if deduped {
 					h.Dedupe, h.Publisher = pub, &sizedPublisher{}
 					h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
