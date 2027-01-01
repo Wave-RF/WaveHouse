@@ -3,6 +3,7 @@
 package typelayer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1008,12 +1009,10 @@ func TestIngest_DefaultWindowsFollowTheTablesWidth(t *testing.T) {
 	}
 }
 
-// TestIngest_GrownWindowsKeepTheRecordCap: a window grown past records larger
-// than its byte limit takes more bytes and no more records, so the small ones
-// behind them come a capped window at a time, and the body is answered as one
-// call answers it. Each window reads its own clock, so the now64(9) values
-// tell the windows apart.
-func TestIngest_GrownWindowsKeepTheRecordCap(t *testing.T) {
+// TestIngest_LargeRecordsAreReadAlone: a record larger than a window is read by itself,
+// and the small ones behind it come a capped window at a time. Each window reads its own
+// clock, so the now64(9) values tell the windows apart.
+func TestIngest_LargeRecordsAreReadAlone(t *testing.T) {
 	t.Parallel()
 	eng := testEngine(t, windowTable())
 	tbl, err := eng.Table(tenant.Default, "win")
@@ -1053,14 +1052,78 @@ func TestIngest_GrownWindowsKeepTheRecordCap(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, b.Rows, small+2, answer(b))
 			windows := map[string]int{}
+			clock := func(r RowVerdict) string {
+				return string(r.Line[bytes.LastIndex(r.Line, []byte(", "))+2:])
+			}
 			for _, r := range b.Rows {
 				require.True(t, r.Accepted, r.Message)
-				line := string(r.Line)
-				windows[line[strings.LastIndex(line, ", ")+2:]]++
+				windows[clock(r)]++
+			}
+			for i, r := range b.Rows[:2] {
+				assert.Equal(t, 1, windows[clock(r)], "records beside large record %d", i+1)
 			}
 			largest := slices.Max(slices.Collect(maps.Values(windows)))
 			assert.LessOrEqual(t, largest, lim.Records)
 			assert.Greater(t, largest, lim.Records/2, "the small records still fill their windows")
+		})
+	}
+}
+
+// TestIngest_RecordOfManyWindows: a record several times the size of the default window
+// is judged by itself, whatever it holds and wherever in the body it stands, and the
+// small ones around it are stored.
+func TestIngest_RecordOfManyWindows(t *testing.T) {
+	t.Parallel()
+	const size, small = 12 << 20, 50
+	cols := []discovery.Column{{Name: "id", Type: "UInt32", Position: 1}, {Name: "v", Type: "JSON", Position: 2}}
+	eng := testEngine(t, &discovery.TableSchema{
+		Name: "big", Columns: cols,
+		DDL: "CREATE TABLE db.big (`id` UInt32, `v` JSON, CONSTRAINT c CHECK id != 999) ENGINE = MergeTree ORDER BY id",
+	})
+	tbl, err := eng.Table(tenant.Default, "big")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	var keys strings.Builder
+	for i := 0; keys.Len() < size; i++ {
+		fmt.Fprintf(&keys, `"k%d":%d,`, i, i)
+	}
+	text := `{"a":"` + strings.Repeat("x", size) + `"}`
+	checks := []Predicate{{Column: "id", Op: ">", Values: []string{"0"}}}
+	line := strings.Repeat(`{"id":1,"v":{"a":1}}`+"\n", small)
+	for name, tt := range map[string]struct {
+		before, record, after string
+		want                  string // the record's answer, "" when it is stored
+	}{
+		"a text, first":         {"", text, line, ""},
+		"a text, between":       {line, text, line, ""},
+		"a text, last":          {line, text, "", ""},
+		"an array, between":     {line, `{"a":[` + strings.Repeat("1,", size/2) + `1]}`, line, ""},
+		"many keys, between":    {line, "{" + keys.String() + `"last":1}`, line, "too large to be stored as sent"},
+		"one over, in an array": {"[" + strings.ReplaceAll(line, "\n", ","), text, "," + strings.TrimSuffix(strings.ReplaceAll(line, "\n", ","), ",") + "]", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, err := newCursor(FormatJSONEachRow, IngestOptions{}, []byte(tt.before+`{"id":2,"v":`+tt.record+"}\n"+tt.after))
+			require.NoError(t, err)
+			var rows []RowVerdict
+			for at := strings.Count(tt.before, "id"); !c.done; {
+				b, err := tbl.ingestNext(c, checks)
+				require.NoError(t, err)
+				require.Empty(t, b.Declined)
+				require.Nil(t, b.Refused)
+				if from := len(rows); from <= at && at < from+len(b.Rows) {
+					assert.Len(t, b.Rows, 1, "the window with the large record")
+				}
+				rows = append(rows, b.Rows...)
+			}
+			require.Len(t, rows, strings.Count(tt.before+tt.after, "id")+1)
+			for i, r := range rows {
+				if i == strings.Count(tt.before, "id") && tt.want != "" {
+					assert.Contains(t, r.Message, tt.want)
+					continue
+				}
+				assert.True(t, r.Accepted && r.CheckReason == "", "record %d: %s %s", i+1, r.CheckReason, r.Message)
+			}
 		})
 	}
 }

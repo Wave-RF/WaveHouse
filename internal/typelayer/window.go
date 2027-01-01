@@ -93,6 +93,11 @@ func renumber(msg string, base int) string {
 //     authoritative. Its record cap never does: past two large records, a
 //     grown window would hold several windows' worth of small ones.
 //
+// A record that does not fit into a window, and the one before it, are read by
+// themselves, up to where scan says they end (single), so that no small record shares
+// a call with a large one. Nothing is cut there, so one record read to its end is the
+// body's; where the reader finds something else, the window grows as above.
+//
 // Later windows repeat what the reader consumed before the first record: a
 // WithNames header, a header bare CSV or TSV detected (with the first
 // window's settings, so its names map the fields again), or the `[` of a JSON
@@ -125,6 +130,8 @@ type cursor struct {
 	prefix []byte            // repeated before every later window
 	grow   int               // multiplies lim.Bytes, for a window read again
 	tried  int               // the end of the window being grown, 0 when none is
+	head   int               // where the first record of a CSV or TSV body starts, -1 until read
+	shared bool              // the record at off is not read by itself (single)
 	whole  bool              // read the rest in one call
 	done   bool
 	keyed  bool // the body's keys have been through literalKeys
@@ -143,7 +150,7 @@ func newCursor(format Format, opts IngestOptions, body []byte) (*cursor, error) 
 			"typelayer: Ingest cannot parse format %d; use FormatJSONEachRow, FormatCSV, FormatTSV, FormatCSVWithNames or FormatTSVWithNames",
 			int(format))
 	}
-	c := &cursor{format: format, opts: opts, body: body, lim: defaultLimits, grow: 1}
+	c := &cursor{format: format, opts: opts, body: body, lim: defaultLimits, grow: 1, head: -1}
 	if opts.Window != (Limits{}) {
 		c.lim = opts.Window
 	}
@@ -200,14 +207,18 @@ func (c *cursor) fit(columns int) {
 	}
 }
 
+// limit is how far the next window may reach into body. What precedes an array's `[`
+// does not count: a window without it reads as no array.
+func (c *cursor) limit() int {
+	return min(len(c.body), max(c.off, c.opens)+max(c.lim.Bytes*c.grow-len(c.prefix), 1))
+}
+
 // next is the end of the next window in body, and whether it is the last.
 func (c *cursor) next() (int, bool) {
 	if c.whole {
 		return len(c.body), true
 	}
-	// What precedes an array's `[` does not count: a window without it reads as no array.
-	limit := min(len(c.body), max(c.off, c.opens)+max(c.lim.Bytes*c.grow-len(c.prefix), 1))
-	end := c.scan(limit)
+	end := c.scan(c.limit())
 	if end <= c.tried {
 		// The window was already full of records and the reader stopped in the
 		// first two, so what it needs is more bytes after that point, which
@@ -224,13 +235,24 @@ func (c *cursor) next() (int, bool) {
 
 // scan counts records from c.off and returns the offset just past the one that
 // fills the window, or, at limit, past the last record end it saw when it saw
-// two, else limit. It follows the reader's own framing, since a miscount
-// either way breaks the record cap or leaves a window that cannot be cut.
+// two, else limit.
 func (c *cursor) scan(limit int) int {
-	b, seen, last := c.body, 0, 0
+	last, seen := c.ends(c.off, limit, c.lim.Records)
+	if seen == c.lim.Records || limit < len(c.body) && seen >= 2 {
+		return last
+	}
+	return limit
+}
+
+// ends counts up to most records from one's start at from to limit, and returns how
+// many end there and the offset just past the last of them. It follows the reader's own
+// framing, since a miscount either way breaks the record cap or leaves a window that
+// cannot be cut.
+func (c *cursor) ends(from, limit, most int) (last, seen int) {
+	b := c.body
 	full := func(end int) bool {
 		seen, last = seen+1, end
-		return seen == c.lim.Records
+		return seen == most
 	}
 	// Every other format is refused by parseSettings.
 	//exhaustive:ignore
@@ -244,7 +266,7 @@ func (c *cursor) scan(limit int) int {
 			}
 		}
 		inStr := false
-		for i := c.off; i < limit; i++ {
+		for i := from; i < limit; i++ {
 			x := b[i]
 			switch {
 			case inStr && x == '\\':
@@ -257,7 +279,7 @@ func (c *cursor) scan(limit int) int {
 			case x == '}' || x == ']':
 				depth--
 				if x == '}' && depth == base && full(i+1) {
-					return last
+					return last, seen
 				}
 			}
 		}
@@ -265,7 +287,7 @@ func (c *cursor) scan(limit int) int {
 		// A field is quoted when `"` is its first byte past spaces and tabs,
 		// and `""` inside one is a quote.
 		start, quoted := true, false
-		for i := c.off; i < limit; i++ {
+		for i := from; i < limit; i++ {
 			x := b[i]
 			switch {
 			case quoted && x == '"' && i+1 < len(b) && b[i+1] == '"':
@@ -274,7 +296,7 @@ func (c *cursor) scan(limit int) int {
 				quoted = x != '"'
 			case x == '\n':
 				if full(i + 1) {
-					return last
+					return last, seen
 				}
 				start = true
 			case x == ',':
@@ -285,7 +307,7 @@ func (c *cursor) scan(limit int) int {
 			}
 		}
 	default: // TSV, where `\` takes the next byte, a newline included, and `\x` two more
-		for i := c.off; i < limit; i++ {
+		for i := from; i < limit; i++ {
 			switch b[i] {
 			case '\\':
 				i++
@@ -294,15 +316,66 @@ func (c *cursor) scan(limit int) int {
 				}
 			case '\n':
 				if full(i + 1) {
-					return last
+					return last, seen
 				}
 			}
 		}
 	}
-	if limit < len(b) && seen >= 2 {
-		return last
+	return last, seen
+}
+
+// single is the window that holds the next record by itself, and where the one after it
+// starts: where that record or the next does not fit into a window. end is 0 where both
+// do, or where the record cannot be told from its neighbors: the next one starts with a
+// byte that only the middle of a body may hold (a BOM, an empty line), or something other
+// than a separator lies between them.
+func (c *cursor) single() (end, next int) {
+	from, limit := c.off, c.limit()
+	if c.off == 0 && c.format != FormatJSONEachRow {
+		from = c.head
 	}
-	return limit
+	if c.whole || c.shared || from < 0 || limit == len(c.body) {
+		return 0, 0
+	}
+	end, seen := c.ends(from, limit, 2)
+	if seen == 0 {
+		end, seen = c.ends(from, len(c.body), 1)
+	}
+	if seen != 1 {
+		return 0, 0
+	}
+	next = end
+	if c.format != FormatJSONEachRow {
+		if rest := c.body[end:]; len(rest) > 0 && (rest[0] == '\n' || rest[0] == '\r' || bytes.HasPrefix(rest, []byte("\xEF\xBB\xBF"))) {
+			return 0, 0
+		}
+		return end, next
+	}
+	space := func() {
+		for next < len(c.body) && strings.IndexByte(" \t\r\n", c.body[next]) >= 0 {
+			next++
+		}
+	}
+	space()
+	if c.array {
+		switch {
+		case next == len(c.body):
+			return 0, 0 // it never closes
+		case c.body[next] == ']' && len(bytes.Trim(c.body[next+1:], " \t\r\n")) == 0:
+			return len(c.body), len(c.body)
+		case c.body[next] != ',':
+			return 0, 0
+		}
+		next++
+		space()
+	}
+	switch {
+	case next == len(c.body) && !c.array:
+		return next, next
+	case next == len(c.body) || c.body[next] != '{':
+		return 0, 0
+	}
+	return end, next
 }
 
 // settings are the ones the next window is read with.
@@ -357,7 +430,7 @@ func (c *cursor) advance(res chtypes.BatchResult, lead, kept, next int, desc []c
 			}
 		}
 	}
-	c.off, c.rows, c.grow, c.tried = next, c.rows+kept, 1, 0
+	c.off, c.rows, c.grow, c.tried, c.shared = next, c.rows+kept, 1, 0, false
 }
 
 // detectedHeader is the prefix that makes a later window read the header the
@@ -591,6 +664,12 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 	c.keyed = true
 	chk := t.checkFilter(checks)
 	for {
+		if end, next := c.single(); end > 0 {
+			if b, answered, err := t.ingestSingle(c, end, next, chk); answered {
+				return b, err
+			}
+			c.shared = true
+		}
 		end, final := c.next()
 		win, lead := c.window(end, final)
 		res, err := t.parse(c, win, t.withInference(c.settings(), false), chk)
@@ -644,11 +723,39 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 			// holds the same rows and more, up to the whole body in one call.
 			return t.closeAt(c, res, lead, n-1, chk)
 		}
+		if c.off == 0 && c.head < 0 && n > 0 {
+			c.head = c.at(res.Rows[0].InputSpan.Off, lead)
+			if end, _ := c.single(); end > 0 {
+				continue
+			}
+		}
 		// Too few records to cut at: grow the window until it holds two, or
 		// is the rest of the body.
 		c.tried = end
 		c.grow *= 2
 	}
+}
+
+// ingestSingle reads the record that single found by itself. It does not answer where the
+// reader found something other than that one record, nor where it refused the record while
+// reading it, since its message quotes the bytes that follow.
+func (t *Table) ingestSingle(c *cursor, end, next int, chk *checkState) (Batch, bool, error) {
+	final := next == len(c.body)
+	win, lead := c.window(end, final)
+	res, err := t.parse(c, win, t.withInference(c.settings(), false), chk)
+	if err != nil {
+		b, err := t.callAnswer(err)
+		return b, true, err
+	}
+	if !final && (len(res.Rows) != 1 || !spansKnown(res) || res.Framing != nil && (res.Framing.Container == "array") != c.array ||
+		res.Outcome == chtypes.Rejected && firstOpen(res) == 0) {
+		return Batch{}, false, nil
+	}
+	b := t.batch(c, win, res, chk, len(res.Rows))
+	if c.done = final || b.Refused != nil || b.Declined != ""; !c.done {
+		c.advance(res, lead, 1, next, t.c.desc)
+	}
+	return b, true, nil
 }
 
 // closeAt reads the window again up to record j's start, every record in it

@@ -285,6 +285,49 @@ func TestCursor_ScanCountsTheReadersRecords(t *testing.T) {
 	}
 }
 
+// TestCursor_Single: a record is read by itself where it, or the one after it, does not
+// fit into a window, and only where its end and the next one's start are certain.
+func TestCursor_Single(t *testing.T) {
+	t.Parallel()
+	const window = 32
+	long := strings.Repeat("x", 40)
+	obj := `{"s":"` + long + `"}`
+	for _, tt := range []struct {
+		name      string
+		format    Format
+		off, head int
+		body      string
+		end, next int
+	}{
+		{"both fit", FormatJSONEachRow, 0, -1, "{\"a\":1}\n{\"a\":2}\n" + obj, 0, 0},
+		{"the rest fits", FormatJSONEachRow, 0, -1, "{\"a\":1}\n{\"a\":2}\n", 0, 0},
+		{"a large one", FormatJSONEachRow, 0, -1, obj + "\n{\"a\":1}\n", len(obj), len(obj) + 1},
+		{"before a large one", FormatJSONEachRow, 0, -1, "{\"a\":1}\r\n " + obj + "\n", 7, 10},
+		{"the last", FormatJSONEachRow, 8, -1, "{\"a\":1}\n" + obj + "\n", 9 + len(obj), 9 + len(obj)},
+		{"no end", FormatJSONEachRow, 0, -1, obj[:45], 0, 0},
+		{"something else behind it", FormatJSONEachRow, 0, -1, obj + ";" + obj, 0, 0},
+		{"in an array", FormatJSONEachRow, 0, -1, "[" + obj + " ,\n" + obj + "]", 1 + len(obj), 4 + len(obj)},
+		{"the array's last", FormatJSONEachRow, 9, -1, `[{"a":1},` + obj + "\n]\n", 12 + len(obj), 12 + len(obj)},
+		{"an array without end", FormatJSONEachRow, 9, -1, `[{"a":1},` + obj + "\n", 0, 0},
+		{"two array elements without a comma", FormatJSONEachRow, 0, -1, "[" + obj + obj + "]", 0, 0},
+		{"CSV, its first record not known yet", FormatCSV, 0, -1, long + "\n1\n", 0, 0},
+		{"CSV behind a header", FormatCSVWithNames, 0, 2, "s\n\"" + long + "\n\"\n1\n", 46, 46},
+		{"CSV, an empty line behind it", FormatCSV, 0, 0, long + "\n\n1\n", 0, 0},
+		{"CSV, a BOM behind it", FormatCSV, 0, 0, long + "\n\ufeff1\n", 0, 0},
+		{"TSV, an escaped newline in it", FormatTSV, 2, -1, "1\n" + long + "\\\n2\n3\n", 46, 46},
+		{"TSV, the last without a newline", FormatTSV, 2, -1, "1\n" + long, 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c, err := newCursor(tt.format, IngestOptions{Window: Limits{Bytes: window, Records: 100}}, []byte(tt.body))
+			require.NoError(t, err)
+			c.off, c.head = tt.off, tt.head
+			end, next := c.single()
+			assert.Equal(t, []int{tt.end, tt.next}, []int{end, next})
+		})
+	}
+}
+
 // TestIngest_DeclineNamesTheBodysRecord: the record a decline names is counted
 // from the body's first, whichever window it is in.
 func TestIngest_DeclineNamesTheBodysRecord(t *testing.T) {
