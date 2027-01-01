@@ -801,12 +801,12 @@ func (w *watchedWriter) blockedFor(d time.Duration) bool {
 	return since != 0 && time.Since(time.Unix(0, since)) >= d
 }
 
-// expiryServer serves h over a real connection, under claims on /v1/stream and
+// expiryServer serves h over a real connection, with ctx's values on /v1/stream and
 // through the response writer wrapper the router uses. writer yields the
 // stream's writer as it opens, and ended is closed when its handler returns.
 // /ping answers at once. Each connection's write buffer is small, so a client
 // that does not read soon blocks a write.
-func expiryServer(t *testing.T, h *StreamHandler, claims jwt.MapClaims) (srv *httptest.Server, writer <-chan *watchedWriter, ended <-chan struct{}) {
+func expiryServer(ctx context.Context, t *testing.T, h *StreamHandler) (srv *httptest.Server, writer <-chan *watchedWriter, ended <-chan struct{}) {
 	t.Helper()
 	opened, done := make(chan *watchedWriter, 1), make(chan struct{})
 	mux := http.NewServeMux()
@@ -814,10 +814,11 @@ func expiryServer(t *testing.T, h *StreamHandler, claims jwt.MapClaims) (srv *ht
 		defer close(done)
 		ww := &watchedWriter{ResponseWriter: middleware.NewWrapResponseWriter(w, r.ProtoMajor)}
 		opened <- ww
-		h.Handle(ww, withTenant(r.WithContext(auth.WithClaims(r.Context(), claims))))
+		h.Handle(ww, withTenant(r))
 	})
 	mux.HandleFunc("/ping", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("pong")) })
 	srv = httptest.NewUnstartedServer(mux)
+	srv.Config.BaseContext = func(net.Listener) context.Context { return ctx }
 	srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
 		if tcp, ok := c.(*net.TCPConn); ok && state == http.StateNew {
 			_ = tcp.SetWriteBuffer(4 << 10)
@@ -832,11 +833,12 @@ func expiryServer(t *testing.T, h *StreamHandler, claims jwt.MapClaims) (srv *ht
 // waits on nothing else: the write fails as the token expires, so the stream
 // ends then too.
 func TestSSE_EndsAtExpiryWithAWriteBlocked(t *testing.T) {
-	logs := logtest.Capture(t, slog.LevelInfo)
+	t.Parallel()
 	topic := mq.Topic{Tenant: tenant.Default, Table: "clicks"}
 	hub := stream.NewHub(nil, nil, nil)
-	claims, exp := expiringAfter(time.Second)
-	srv, writer, ended := expiryServer(t, &StreamHandler{Hub: hub}, claims)
+	claims, exp := expiringAfter(2 * time.Second)
+	ctx, logs := logtest.With(auth.WithClaims(t.Context(), claims), slog.LevelInfo)
+	srv, writer, ended := expiryServer(ctx, t, &StreamHandler{Hub: hub})
 
 	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
 	require.NoError(t, err)
@@ -883,9 +885,10 @@ func (w resumePointCutOff) Write(p []byte) (int, error) {
 // The close line names the expiry for a resume point cut off by it, which is
 // no frame to count, as it does for a frame.
 func TestSSE_ResumePointCutOffByExpiry(t *testing.T) {
-	logs := logtest.Capture(t, slog.LevelInfo)
+	t.Parallel()
 	claims, exp := expiringSoon()
-	req := httptest.NewRequestWithContext(auth.WithClaims(context.Background(), claims), http.MethodGet, "/v1/stream?table=clicks", nil)
+	ctx, logs := logtest.With(auth.WithClaims(context.Background(), claims), slog.LevelInfo)
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/stream?table=clicks", nil)
 	(&StreamHandler{Hub: stream.NewHub(nil, nil, nil)}).Handle(resumePointCutOff{httptest.NewRecorder(), exp}, withTenant(req))
 	closed := logLines(t, logs, "SSE stream closed")
 	require.Len(t, closed, 1)
@@ -898,7 +901,7 @@ func TestSSE_ResumePointCutOffByExpiry(t *testing.T) {
 func TestSSE_ExpiryLeavesTheConnectionUsable(t *testing.T) {
 	t.Parallel()
 	claims, exp := expiringSoon()
-	srv, _, _ := expiryServer(t, &StreamHandler{Hub: stream.NewHub(nil, nil, nil)}, claims)
+	srv, _, _ := expiryServer(auth.WithClaims(t.Context(), claims), t, &StreamHandler{Hub: stream.NewHub(nil, nil, nil)})
 	get := func(path string) (body string, reused bool) {
 		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) { reused = i.Reused }})
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)

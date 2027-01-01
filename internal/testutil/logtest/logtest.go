@@ -6,16 +6,54 @@ package logtest
 
 import (
 	"bytes"
-	"io"
+	"context"
 	"log/slog"
 	"sync"
 	"testing"
 )
 
-// Silence discards everything logged through the default logger. Call it from
-// a package's TestMain so a failing test's output is not buried in log lines.
+// Silence discards everything logged through the default logger but what is logged
+// with a context of With. Call it from a package's TestMain so a failing test's
+// output is not buried in log lines.
 func Silence() {
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	slog.SetDefault(slog.New(byContext{with: func(h slog.Handler) slog.Handler { return h }}))
+}
+
+// With returns ctx with a Buffer of its own. What the code under test logs with that
+// context, or with one made from it, goes there as JSON records at level and above. Unlike
+// Capture it leaves the default logger alone, which has to be Silence's, so a parallel
+// test can use it.
+func With(ctx context.Context, level slog.Level) (context.Context, *Buffer) {
+	buf := &Buffer{}
+	return context.WithValue(ctx, sinkKey{}, slog.Handler(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: level}))), buf
+}
+
+type sinkKey struct{}
+
+// byContext hands a record to the handler in its context, if there is one.
+type byContext struct {
+	with func(slog.Handler) slog.Handler // adds the logger's attributes and groups
+}
+
+func (b byContext) Enabled(ctx context.Context, level slog.Level) bool {
+	h, ok := ctx.Value(sinkKey{}).(slog.Handler)
+	return ok && h.Enabled(ctx, level)
+}
+
+func (b byContext) Handle(ctx context.Context, r slog.Record) error {
+	h, ok := ctx.Value(sinkKey{}).(slog.Handler)
+	if !ok {
+		return nil
+	}
+	return b.with(h).Handle(ctx, r)
+}
+
+func (b byContext) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return byContext{with: func(h slog.Handler) slog.Handler { return b.with(h).WithAttrs(attrs) }}
+}
+
+func (b byContext) WithGroup(name string) slog.Handler {
+	return byContext{with: func(h slog.Handler) slog.Handler { return b.with(h).WithGroup(name) }}
 }
 
 // Buffer is a concurrency-safe log sink: the code under test may log from

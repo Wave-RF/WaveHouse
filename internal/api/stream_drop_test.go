@@ -353,6 +353,7 @@ func TestSSE_CloseStreamCountsQueuedFramesByEnd(t *testing.T) {
 // A stream its token's expiry ended says so on its close line, and one whose
 // client left first says client_gone, though its token had an expiry too.
 func TestSSE_CloseLineNamesTokenExpiry(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		end    string
 		leaves bool
@@ -361,8 +362,9 @@ func TestSSE_CloseLineNamesTokenExpiry(t *testing.T) {
 		{endClientGone, true},
 	} {
 		t.Run(tt.end, func(t *testing.T) {
-			logs := logtest.Capture(t, slog.LevelInfo)
-			ctx, cancel := context.WithCancel(context.Background())
+			t.Parallel()
+			ctx, logs := logtest.With(context.Background(), slog.LevelInfo)
+			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			if tt.leaves {
 				cancel()
