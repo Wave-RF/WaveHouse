@@ -19,7 +19,6 @@ import (
 // are no strings takes one with \u escapes for what it stands for, which an INSERT of the
 // same record refuses. In a plain Map, and in one that a Variant can pick, both refuse it.
 func TestIntegration_EscapedKeysOfAMap(t *testing.T) {
-	t.Parallel()
 	ch := startZonedClickHouse(t, "UTC")
 	type key struct{ escaped, plain string }
 	keys := map[string][]key{

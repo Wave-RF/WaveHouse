@@ -99,8 +99,7 @@ func (ch *zonedCH) reload(tables ...string) {
 // it, so a tenant whose user has a zone of its own can have tables in two. An expression
 // over one computes in its table's, whichever the tenant's other tables are in, and after
 // the table is loaded in another.
-func TestIntegration_TablesInTwoZones(t *testing.T) { //nolint:tparallel // its subtests load one table in turn
-	t.Parallel()
+func TestIntegration_TablesInTwoZones(t *testing.T) {
 	const serverZone, userZone = "Asia/Tokyo", "America/New_York"
 	ch := startZonedClickHouse(t, serverZone)
 	user := map[string]string{"session_timezone": userZone}

@@ -887,7 +887,8 @@ UNIT_TIMEOUT ?= 15s
 CI_UNIT_TIMEOUT ?= 60s
 
 # INTEGRATION_TIMEOUT: go test's limit for each package of the integration
-# suite (internal/mq's tagged tests, run on their own, keep a shorter one).
+# suite (internal/mq's and internal/api's tagged tests, run on their own, keep
+# a shorter one).
 # The go command kills the package at -timeout + 1m, counting TestMain's
 # wavehouse binary build before m.Run, and the multi-process roles test runs
 # its handover steps in sequence. tests/integration took about 6m on a CI
@@ -911,9 +912,11 @@ test-unit: go-mod-download chtypes-artifact ## Run Go unit tests + render covera
 test: test-unit
 
 # The integration suite runs in parts, each a target of its own:
-#   app       tests/integration: the wired app against ClickHouse
-#   backends  the shared cache and external NATS backends' own suites, and the
-#             tagged tests of the packages in INTEGRATION_TAGGED_PKGS
+#   app        tests/integration: the wired app against ClickHouse
+#   backends   the shared cache and external NATS backends' own suites, and the
+#              tagged tests of the packages in INTEGRATION_TAGGED_PKGS
+#   typelayer  internal/typelayer's tagged tests, a part of their own because
+#              many of them start a ClickHouse of their own
 # CI runs each part as a job of its own, reading the list from
 # INTEGRATION_PARTS (scripts/ci/integration-parts.sh); test-integration runs
 # them all at once. A part only collects coverage into $(COV_INT)/data, which
@@ -921,7 +924,7 @@ test: test-unit
 # with integration-tagged tests belongs to a part: check-integration-parts,
 # which each part runs first, fails on one left out, and on a part listed
 # without a target or a target left out of the list.
-INTEGRATION_PARTS := app backends
+INTEGRATION_PARTS := app backends typelayer
 INTEGRATION_APP_PKGS     := ./tests/integration/...
 # natsspike pins the nats-server behavior the external NATS topology rests on,
 # so a server bump that changes it fails here; beside internal/cache it adds
@@ -933,12 +936,14 @@ INTEGRATION_BACKEND_PKGS := ./internal/cache/... ./internal/mq/natsspike/...
 # (the read path's filters against a ClickHouse in a non-UTC zone) and
 # internal/typelayer's (a tenant's server zone against a ClickHouse in that
 # zone).
-INTEGRATION_TAGGED_PKGS := ./internal/mq ./internal/api ./internal/typelayer
+INTEGRATION_TAGGED_PKGS    := ./internal/mq ./internal/api
+INTEGRATION_TYPELAYER_PKGS := ./internal/typelayer
 # The packages each part runs, which check-integration-parts holds against the
 # packages with tagged tests: a part dropped from INTEGRATION_PARTS drops its
 # packages from that check too.
-INTEGRATION_PKGS_app      = $(INTEGRATION_APP_PKGS)
-INTEGRATION_PKGS_backends = $(INTEGRATION_BACKEND_PKGS) $(INTEGRATION_TAGGED_PKGS)
+INTEGRATION_PKGS_app       = $(INTEGRATION_APP_PKGS)
+INTEGRATION_PKGS_backends  = $(INTEGRATION_BACKEND_PKGS) $(INTEGRATION_TAGGED_PKGS)
+INTEGRATION_PKGS_typelayer = $(INTEGRATION_TYPELAYER_PKGS)
 
 .PHONY: test-integration
 test-integration: go-mod-download ## Run Go integration tests + render coverage + gate threshold (requires Docker)
@@ -950,6 +955,18 @@ test-integration: go-mod-download ## Run Go integration tests + render coverage 
 check-integration-parts:
 	@scripts/ci/integration-parts.sh --check $(INTEGRATION_PARTS)
 	@scripts/ci/tagged-tests.sh check integration $(foreach p,$(INTEGRATION_PARTS),$(INTEGRATION_PKGS_$(p)))
+
+# run-tagged-tests runs, for each package of $(1), the tests that the tag adds,
+# with $(2) as go test's limit.
+define run-tagged-tests
+@for pkg in $(1); do \
+	run="$$(scripts/ci/tagged-tests.sh run integration "$$pkg")" && \
+	GOCOVERDIR="$(CURDIR)/$(COV_INT)/data" go tool gotestsum --format $(GOTESTSUM_FMT) -- \
+		-tags="integration $(TAGS)" -timeout $(2) -coverpkg=./... -race -count=1 \
+		-run "$$run" "$$pkg" $(ARGS) \
+		-args -test.gocoverdir="$(CURDIR)/$(COV_INT)/data" || exit 1; \
+done
+endef
 
 # -parallel 8: its parallel tests mostly wait, on leases, handovers and
 # containers, so more of them at once than there are cores still fit.
@@ -963,20 +980,20 @@ test-integration-app: go-mod-download chtypes-artifact check-integration-parts #
 		-args -test.gocoverdir="$(CURDIR)/$(COV_INT)/data"
 
 .PHONY: test-integration-backends
-test-integration-backends: go-mod-download chtypes-artifact check-integration-parts ## Integration part: the cache and NATS backends, and the tagged tests of internal/{mq,api,typelayer} (requires Docker)
+test-integration-backends: go-mod-download chtypes-artifact check-integration-parts ## Integration part: the cache and NATS backends, and the tagged tests of internal/{mq,api} (requires Docker)
 	@printf "$(CYAN)==> Running Integration Tests (backends)...$(RESET)\n"
 	@mkdir -p $(COV_INT)/data
 	@GOCOVERDIR="$(CURDIR)/$(COV_INT)/data" go tool gotestsum --format $(GOTESTSUM_FMT) -- \
 		-tags="integration $(TAGS)" -timeout $(INTEGRATION_TIMEOUT) -coverpkg=./... -race -count=1 \
 		$(INTEGRATION_BACKEND_PKGS) $(ARGS) \
 		-args -test.gocoverdir="$(CURDIR)/$(COV_INT)/data"
-	@for pkg in $(INTEGRATION_TAGGED_PKGS); do \
-		run="$$(scripts/ci/tagged-tests.sh run integration "$$pkg")" && \
-		GOCOVERDIR="$(CURDIR)/$(COV_INT)/data" go tool gotestsum --format $(GOTESTSUM_FMT) -- \
-			-tags="integration $(TAGS)" -timeout 480s -coverpkg=./... -race -count=1 \
-			-run "$$run" "$$pkg" $(ARGS) \
-			-args -test.gocoverdir="$(CURDIR)/$(COV_INT)/data" || exit 1; \
-	done
+	$(call run-tagged-tests,$(INTEGRATION_TAGGED_PKGS),480s)
+
+.PHONY: test-integration-typelayer
+test-integration-typelayer: go-mod-download chtypes-artifact check-integration-parts ## Integration part: the tagged tests of internal/typelayer (requires Docker)
+	@printf "$(CYAN)==> Running Integration Tests (typelayer)...$(RESET)\n"
+	@mkdir -p $(COV_INT)/data
+	$(call run-tagged-tests,$(INTEGRATION_TYPELAYER_PKGS),$(INTEGRATION_TIMEOUT))
 
 # test-e2e starts ClickHouse + bin/wavehouse-cov via the orchestrator under
 # scripts/, then runs the vitest harness (against the published @wavehouse/sdk

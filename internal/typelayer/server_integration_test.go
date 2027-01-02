@@ -29,18 +29,10 @@ type zonedCH struct {
 	url string
 }
 
-// servers has one place for each ClickHouse that runs at once. At most two of the tests that
-// take one may have parallel subtests: such a test keeps its place while its subtests wait for
-// their turn, so with a third no place would be left for the tests whose turn it is.
-var servers = make(chan struct{}, 3)
-
 // startZonedClickHouse runs the pinned test ClickHouse with its server zone
-// set to zone. It belongs to the test that starts it, so tests with one can be parallel; a
-// test waits here while as many run as servers has places for.
+// set to zone.
 func startZonedClickHouse(t *testing.T, zone string) *zonedCH {
 	t.Helper()
-	servers <- struct{}{}
-	t.Cleanup(func() { <-servers }) // after the container's own
 	ctx := context.Background()
 	ctr, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
@@ -136,7 +128,6 @@ func (ch *zonedCH) schema(table string) *discovery.TableSchema {
 // compiled row filter, the insert check, and the server's own WHERE agree on
 // every stored row.
 func TestIntegration_ServerZoneAgreesWithClickHouse(t *testing.T) {
-	t.Parallel()
 	ch := startZonedClickHouse(t, "Asia/Tokyo")
 	ch.do(`CREATE TABLE computed (id UInt8, ts DateTime, day Date DEFAULT toDate(ts), hour UInt8 DEFAULT toHour(ts),
 		tz String DEFAULT timezone(), minute UInt8 MATERIALIZED toMinute(ts)) ENGINE = MergeTree ORDER BY id`, nil, nil)

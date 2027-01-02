@@ -19,8 +19,7 @@ import (
 // own, ClickHouse reads a time without a zone in that one, and computes with a zone-less
 // column in the one the server loaded the table in. A record is stored as the server's
 // own INSERT stores it, and a row filter and an insert check admit what its WHERE does.
-func TestIntegration_UserZoneAgreesWithClickHouse(t *testing.T) { //nolint:tparallel // its subtests fill the same tables in turn
-	t.Parallel()
+func TestIntegration_UserZoneAgreesWithClickHouse(t *testing.T) {
 	const serverZone = "Asia/Tokyo"
 	ch := startZonedClickHouse(t, serverZone)
 	columns := []string{

@@ -14,7 +14,7 @@
 # internal/chversion pins, so its tag is read from there.
 #
 # Usage: scripts/ci/prefetch-test-images.sh [--list] <suite>
-#   <suite>  an integration part (app, backends) or e2e
+#   <suite>  an integration part (app, backends, typelayer) or e2e
 #   --list   print the images, one per line, and pull nothing
 # Each pull's result goes to $PREFETCH_LOG (default /tmp/prefetch-images.log).
 
@@ -29,6 +29,7 @@ if [ "${1:-}" = --list ]; then list=1; shift; fi
 case "${1:-}" in
   app) dirs=(tests/integration) ;;
   backends) dirs=(internal/cache internal/mq) ;;
+  typelayer) dirs=(internal/typelayer) ;;
   e2e) dirs=(scripts/orchestrator) ;;
   *) echo "prefetch-test-images: unknown suite '${1:-}'" >&2; exit 2 ;;
 esac

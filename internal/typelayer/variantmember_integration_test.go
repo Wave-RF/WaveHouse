@@ -19,8 +19,7 @@ import (
 // of the client's text stores, whichever text of it WaveHouse sends, and a time in the
 // zone of the server, or of the session that the user's profile sets. In a column where
 // declines is set it can be refused instead.
-func TestIntegration_TypeAVariantPicks(t *testing.T) { //nolint:tparallel // its subtests replace the same tables in turn
-	t.Parallel()
+func TestIntegration_TypeAVariantPicks(t *testing.T) {
 	ch := startZonedClickHouse(t, "Asia/Tokyo")
 	texts := []string{
 		`"2020-01-01T00:00:00Z"`, `"\u0032020-01-01T00:00:00Z"`, `"2020\u002d01-01T00:00:00Z"`, `"2020-01-01\u005400:00:00Z"`, `"2020-01-01T00:00:00\u005a"`,

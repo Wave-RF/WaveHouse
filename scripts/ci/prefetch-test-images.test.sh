@@ -26,6 +26,7 @@ has() {
 }
 has app clickhouse/clickhouse-server amazon/dynamodb-local nats redis
 has backends clickhouse/clickhouse-server redis valkey/valkey docker.dragonflydb.io/dragonflydb/dragonfly
+has typelayer clickhouse/clickhouse-server
 has e2e clickhouse/clickhouse-server redis
 
 # Every integration part CI runs has a case in the script.
