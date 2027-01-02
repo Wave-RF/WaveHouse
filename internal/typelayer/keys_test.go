@@ -55,7 +55,7 @@ func TestLiteralKeys(t *testing.T) {
 			if tt.want == "" {
 				tt.want = tt.text
 			}
-			out, left := literalKeys([]byte(tt.text), tt.fields, columns)
+			out, left := literalKeys([]byte(tt.text), tt.fields, nil, columns)
 			assert.Equal(t, tt.want, string(out))
 			assert.Equal(t, tt.left, left)
 		})
@@ -101,6 +101,59 @@ func TestIngest_KeysKeepTheirText(t *testing.T) {
 		assert.Equal(t, []string{want, want}, stored(`[{"id":1,`+escaped+`}, {"id":1,`+escaped+`}]`))
 		// So does a later window.
 		assert.Equal(t, slices.Repeat([]string{want}, 5), stored(strings.Repeat(`{"id":1,`+escaped+`}`+"\n", 5)))
+	})
+}
+
+func TestColumnNames(t *testing.T) {
+	t.Parallel()
+	tbl := &Table{}
+	tbl.WireColumns = []string{"page", "Two", "TWO", "É", "low", "LOW"}
+	names := tbl.names(FormatJSONEachRow)
+	for name, want := range map[string]string{
+		"page": "page", "PAGE": "page", "pAge": "page", "Two": "Two", "TWO": "TWO", "two": "two", "tWo": "tWo",
+		"É": "É", "é": "é", "low": "low", "LOW": "LOW", "Low": "low", "none": "none", "": "",
+	} {
+		assert.Equal(t, want, names.of(name), name)
+	}
+	assert.Equal(t, "PAGE", columnNames(nil).of("PAGE"))
+}
+
+// TestIngest_ColumnsInAnotherCase: a record is the same one with its columns' names in
+// another case, where ClickHouse takes it, in every format that names them.
+func TestIngest_ColumnsInAnotherCase(t *testing.T) {
+	t.Parallel()
+	onEachLine(t, []discovery.Column{
+		{Name: "id", Type: "UInt32"},
+		{Name: "tup", Type: "Tuple(a Int64, b String)"},
+		{Name: "dyn", Type: "Dynamic"},
+		{Name: "Doc", Type: "JSON"},
+		{Name: "DOC", Type: "String"},
+		{Name: "vari", Type: "Variant(Float64, Int64, String)"},
+	}, func(t *testing.T, eng *Engine, line string) {
+		ingest := func(role RoleShape, format Format, body string) Batch {
+			t.Helper()
+			b, err := eng.IngestRole(t.Context(), tenant.Default, "src", role, format, IngestOptions{Window: Limits{Bytes: 1 << 20, Records: 2}}, []byte(body))
+			require.NoError(t, err)
+			return b
+		}
+		own := RoleShape{Columns: []string{"id", "tup", "dyn", "Doc", "vari"}} // Doc is the only one of its name then
+		const json = `{"id":1,"tup":{"\u0061":1,"b":"x"},"dyn":{"\u0061":[1,2.0]},"Doc":{"a":2.0},"vari":3.0}` + "\n"
+		for format, body := range map[Format]string{
+			FormatJSONEachRow:  strings.Repeat(json, 3),
+			FormatCSVWithNames: "id,dyn,Doc,vari\n" + strings.Repeat(`1,"[1,2.0]","{""a"":2.0}",3.0`+"\n", 3),
+			FormatTSVWithNames: "id\tdyn\tDoc\tvari\n" + strings.Repeat("1\t[1,2.0]\t{\"a\":2.0}\t3.0\n", 3),
+		} {
+			want := ingest(own, format, body)
+			require.Len(t, want.Rows, 3, "%+v", want)
+			require.NotEmpty(t, want.Rows[2].Source)
+			other := strings.NewReplacer("id", "ID", "tup", "tUp", "dyn", "DYN", "Doc", "doc", "vari", "Vari").Replace(body)
+			if got := ingest(own, format, other); line == "26.3" {
+				assert.NotNil(t, got.Refused, other)
+			} else {
+				assert.Equal(t, want, got, other)
+			}
+			assert.NotNil(t, ingest(RoleShape{}, format, other).Refused, "two columns of the name doc: %s", other)
+		}
 	})
 }
 

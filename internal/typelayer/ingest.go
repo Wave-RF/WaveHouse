@@ -680,7 +680,7 @@ func exportFrom(schema *chtypes.Schema, format Format, body []byte, settings map
 // Outcome (chtypes applies every promotion), and the batch's own list through
 // batchSettingsDecline.
 func rowVerdict(r chtypes.RowResult, line []byte, filtered bool) RowVerdict {
-	line, _ = literalKeys(line, 0, nil)
+	line, _ = literalKeys(line, 0, nil, nil)
 	switch r.Outcome {
 	case chtypes.Accepted:
 		if filtered {

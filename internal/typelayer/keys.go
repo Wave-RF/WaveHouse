@@ -77,15 +77,58 @@ func variantKeys(typ string, inVariant bool) (keys []string) {
 	return keys
 }
 
+// columnNames is columns by name, and by lowerName of it: "" for that of several, unless
+// one has it as its name.
+type columnNames map[string]string
+
+// names is the columns that a body of format has fields for.
+func (t *Table) names(format Format) columnNames {
+	columns := t.listedColumns(format)
+	m := make(columnNames, 2*len(columns))
+	for _, name := range columns {
+		lower := lowerName(name)
+		if _, several := m[lower]; several {
+			name = ""
+		}
+		m[lower] = name
+	}
+	for _, name := range columns {
+		m[name] = name
+	}
+	return m
+}
+
+// of is the column that ClickHouse takes name for in a body: the one of that name, or else,
+// from 26.5, the only one of it in another case. Without one it is name itself, and of several
+// any will do: ClickHouse refuses the body.
+func (m columnNames) of(name string) string {
+	if column := m[name]; column != "" {
+		return column
+	}
+	return cmp.Or(m[lowerName(name)], name)
+}
+
+// lowerName is name with its ASCII letters in lower case, the only ones that ClickHouse
+// takes for each other.
+func lowerName(name string) string {
+	lower := []byte(name)
+	for i, x := range lower {
+		if 'A' <= x && x <= 'Z' {
+			lower[i] = x + 'a' - 'A'
+		}
+	}
+	return string(lower)
+}
+
 // unicodeEscape is what every key that literalKeys changes holds.
 var unicodeEscape = []byte(`\u`)
 
 // literalKeys is text, JSON, with the characters themselves where an object's
 // key has \u escapes for them, or their short escapes. With columns, text is
-// records whose fields are at depth fields, and only the objects in those columns
-// are changed: the text of one sent for a String is the value. left names a column
+// records whose fields, of the columns names, are at depth fields, and only the objects
+// in those columns are changed: the text of one sent for a String is the value. left names a column
 // that has a key no such text exists for, or one that is refused, "" when there is none.
-func literalKeys(text []byte, fields int, columns map[string]keyRule) (out []byte, left string) {
+func literalKeys(text []byte, fields int, names columnNames, columns map[string]keyRule) (out []byte, left string) {
 	if !bytes.Contains(text, unicodeEscape) {
 		return text, ""
 	}
@@ -112,6 +155,7 @@ func literalKeys(text []byte, fields int, columns map[string]keyRule) (out []byt
 				if column = string(text[start+1 : i]); bytes.IndexByte(text[start:i], '\\') >= 0 && json.Unmarshal(text[start:i+1], &column) != nil {
 					column = ""
 				}
+				column = names.of(column)
 				continue
 			}
 			key, all, typed := literalKey(text[start : i+1])
@@ -190,11 +234,12 @@ func literalKey(key []byte) (out []byte, all, typed bool) {
 // unmatchedKey is why the record is declined when it has a key that literalKeys
 // has no text for, "" when it has none.
 func (t *Table) unmatchedKey(record []byte) string {
-	_, column := literalKeys(record, 1, t.c.keyed)
+	names := t.names(FormatJSONEachRow)
+	_, column := literalKeys(record, 1, names, t.c.keyed)
 	if column == "" {
 		return ""
 	}
-	if _, unwritable := literalKeys(record, 1, map[string]keyRule{column: keyWritten}); unwritable == "" {
+	if _, unwritable := literalKeys(record, 1, names, map[string]keyRule{column: keyWritten}); unwritable == "" {
 		return fmt.Sprintf("%s holds an object key with a \\u escape, which decides the type that the object is stored as", t.columnName(column))
 	}
 	return fmt.Sprintf("%s holds an object key with a control character or half a surrogate pair, which cannot be passed on as text", t.columnName(column))

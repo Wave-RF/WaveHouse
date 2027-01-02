@@ -686,7 +686,7 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 			fields = 2
 		}
 		var left string
-		c.body, left = literalKeys(c.body, fields, t.c.keyed)
+		c.body, left = literalKeys(c.body, fields, t.names(c.format), t.c.keyed)
 		c.left = left != ""
 	}
 	c.keyed = true

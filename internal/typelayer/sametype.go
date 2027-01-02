@@ -548,7 +548,7 @@ func exportedCells(res chtypes.BatchResult, i int) map[string]json.RawMessage {
 
 func cellsByName(line []byte, columns []string) map[string]json.RawMessage {
 	var cells []json.RawMessage
-	line, _ = literalKeys(line, 0, nil)
+	line, _ = literalKeys(line, 0, nil, nil)
 	if json.Unmarshal(line, &cells) != nil || len(cells) != len(columns) {
 		return nil
 	}

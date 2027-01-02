@@ -613,10 +613,10 @@ func TestRecordFields(t *testing.T) {
 				want[name] = clientText{text: json.RawMessage(text), json: !loose}
 			}
 		}
-		assert.Equal(t, want, recordFields([]byte(tt.record), map[string]bool{"d": true, "e": true}), tt.record)
+		assert.Equal(t, want, recordFields([]byte(tt.record), nil, map[string]bool{"d": true, "e": true}), tt.record)
 	}
 	for _, record := range []string{`{"d":2.0`, `[2.0]`, `"d"`, ``, `{'d':2.0}`, `{"d"`, `{"d" 2.0}`, `{"d`, `{"d\`, `{"other":'"',"d":20.0}`, `{"it\'s":1,"d":2.0}`, `{"d":20.0,"d":20.0}`, `{"d":20.0,"a":1,"\u0064":5.0}`, `{"d":null,"d":20.0}`} {
-		assert.Nil(t, recordFields([]byte(record), map[string]bool{"d": true}), record)
+		assert.Nil(t, recordFields([]byte(record), nil, map[string]bool{"d": true}), record)
 	}
 }
 
@@ -651,7 +651,7 @@ func requireOneRow(t testing.TB, eng *Engine, columns []string, record []byte, r
 	require.NoError(t, err)
 	require.Equal(t, chtypes.Accepted, res.Outcome, res.ErrMsg)
 	require.Len(t, res.Rows, 1)
-	exported, _ := literalKeys(span(res, 0), 0, nil)
+	exported, _ := literalKeys(span(res, 0), 0, nil, nil)
 	require.Equal(t, string(r.Line), string(exported))
 	native := func(format chtypes.Format, column, body string) []byte {
 		stored, err := tbl.c.schema.Insert(format, []byte(body), chtypes.Native, chtypes.WithSettings(InsertSettings()), chtypes.WithColumns([]string{column}))
@@ -659,8 +659,8 @@ func requireOneRow(t testing.TB, eng *Engine, columns []string, record []byte, r
 		require.Equal(t, chtypes.Accepted, stored.Outcome, stored.ErrMsg)
 		return stored.Output
 	}
-	record, _ = literalKeys(record, 1, tbl.c.keyed)
-	fields := recordFields(record, tbl.c.source.texts)
+	record, _ = literalKeys(record, 1, nil, tbl.c.keyed)
+	fields := recordFields(record, nil, tbl.c.source.texts)
 	for name, sent := range r.Source {
 		require.Equal(t, native(chtypes.JSONEachRow, name, `{"`+name+`":`+string(fields[name].text)+`}`), native(chtypes.JSONCompactEachRow, name, `[`+string(sent)+`]`),
 			"%s: %s stored as %s", name, record, line)

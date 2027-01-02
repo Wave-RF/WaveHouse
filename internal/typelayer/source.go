@@ -1045,8 +1045,9 @@ func (t *Table) ownText(c *cursor, win []byte, res chtypes.BatchResult, keep int
 	}
 	own := make([]map[string]clientText, keep)
 	if c.format == FormatJSONEachRow {
+		names := t.names(c.format)
 		for i := range own {
-			own[i] = recordFields(inputOf(win, res.Rows[i]), t.c.source.texts)
+			own[i] = recordFields(inputOf(win, res.Rows[i]), names, t.c.source.texts)
 		}
 		return own
 	}
@@ -1086,7 +1087,7 @@ func (t *Table) ownText(c *cursor, win []byte, res chtypes.BatchResult, keep int
 			text, left := json.RawMessage(field), ""
 			strict := json.Valid(text)
 			if strict {
-				text, left = literalKeys(text, 0, nil)
+				text, left = literalKeys(text, 0, nil, nil)
 			}
 			null := string(text) == "null" // which ClickHouse reads as one, or as a text
 			if _, dynamic := t.c.source.fielded[name]; !null || dynamic {
@@ -1122,6 +1123,10 @@ func (t *Table) fieldNames(c *cursor, win []byte, res chtypes.BatchResult) []str
 	if first := res.Rows[0].InputSpan; first != nil {
 		head := bytes.TrimPrefix(win[:min(offset(first.Off), len(win))], []byte("\xEF\xBB\xBF"))
 		if header, _ := headerRows(separated(c.format), head); len(header) > 0 {
+			names := t.names(c.format)
+			for i, name := range header[0] {
+				header[0][i] = names.of(name)
+			}
 			return header[0]
 		}
 	}
@@ -2134,7 +2139,7 @@ func (v *roleView) fills(column string) bool {
 // null. It cuts them out itself, since ClickHouse's reader takes more than encoding/json
 // does. It is nil for a record that is not an object of fields, or that names one of them
 // twice: which of the two ClickHouse stores depends on the fields around them.
-func recordFields(record []byte, columns map[string]bool) map[string]clientText {
+func recordFields(record []byte, names columnNames, columns map[string]bool) map[string]clientText {
 	fields, at := map[string]clientText{}, 0
 	next := func() byte {
 		for ; at < len(record); at++ {
@@ -2164,7 +2169,7 @@ func recordFields(record []byte, columns map[string]bool) map[string]clientText 
 		at++
 		next()
 		value := text()
-		if !columns[name] {
+		if name = names.of(name); !columns[name] {
 			continue
 		}
 		if _, twice := fields[name]; twice {
