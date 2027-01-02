@@ -11,11 +11,6 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/typelayer"
 )
 
-// maxSniffBytes bounds how far the arity peek looks for the first
-// non-whitespace byte. Far beyond any reasonable amount of leading whitespace;
-// a body that is only whitespace within this window is treated as empty.
-const maxSniffBytes = 512
-
 // errUnsupportedContentType is returned when the request declares no
 // Content-Type, one whose media type is not in the accepted list, several that
 // AGREE on being unreadable, or a line carrying a comma that did not parse
@@ -292,13 +287,9 @@ func mediaTypePrefix(v string) string {
 // is skipped at the very start (and only there), and whitespace is all six
 // ASCII spaces, form feed and vertical tab included. Reading `\f[` or a
 // BOM-led array as a single object published element 0 behind a 200 and
-// dropped the rest. ok is false when there is no such byte within the sniff
-// window — the same bound the streaming reader used, kept so a body of leading
-// whitespace longer than the window still reads as empty rather than changing
-// meaning now that the whole body is in memory.
+// dropped the rest. ok is false for a body that holds no such byte.
 func firstNonSpace(body []byte) (byte, bool) {
-	window := body[:min(len(body), maxSniffBytes)]
-	for _, c := range bytes.TrimPrefix(window, utf8BOM) {
+	for _, c := range bytes.TrimPrefix(body, utf8BOM) {
 		if !isJSONSpace(c) {
 			return c, true
 		}

@@ -14,21 +14,22 @@ import (
 func TestFirstNonSpace(t *testing.T) {
 	t.Parallel()
 	for body, want := range map[string]byte{
-		"[":                         '[',
-		" \t\r\n\f\v[":              '[',
-		"\xEF\xBB\xBF[":             '[',
-		"\xEF\xBB\xBF\f\n {":        '{',
-		" \xEF\xBB\xBF[":            0xEF, // a mark after layout is not skipped, by ClickHouse either
-		"\xEF\xBB\xBF\xEF\xBB\xBF[": 0xEF,
-		"\xEF\xBBx":                 0xEF,
+		"[":                                '[',
+		" \t\r\n\f\v[":                     '[',
+		"\xEF\xBB\xBF[":                    '[',
+		"\xEF\xBB\xBF\f\n {":               '{',
+		" \xEF\xBB\xBF[":                   0xEF, // a mark after layout is not skipped, by ClickHouse either
+		"\xEF\xBB\xBF\xEF\xBB\xBF[":        0xEF,
+		"\xEF\xBBx":                        0xEF,
+		strings.Repeat(" \n", 1<<19) + "[": '[',
 	} {
 		got, ok := firstNonSpace([]byte(body))
-		assert.True(t, ok, "%q", body)
-		assert.Equal(t, want, got, "%q", body)
+		assert.True(t, ok, "%.20q", body)
+		assert.Equal(t, want, got, "%.20q", body)
 	}
-	for _, body := range []string{"", " \f\v\r\n\t", "\xEF\xBB\xBF", "\xEF\xBB\xBF\n", strings.Repeat(" ", maxSniffBytes) + "["} {
+	for _, body := range []string{"", " \f\v\r\n\t", "\xEF\xBB\xBF", "\xEF\xBB\xBF\n", strings.Repeat(" \n", 1<<19)} {
 		_, ok := firstNonSpace([]byte(body))
-		assert.False(t, ok, "%q reads as empty", body)
+		assert.False(t, ok, "%.20q reads as empty", body)
 	}
 }
 
