@@ -3,7 +3,6 @@ package discovery
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
@@ -13,21 +12,43 @@ import (
 	"github.com/Wave-RF/WaveHouse/pkg/chsql"
 )
 
-// ownZone matches the DDL of a table that is asked for its columns' zone: of the MergeTree
-// family, or Null, which ClickHouse writes in backticks. Any other's expressions are
-// computed in that of the server's tables.
-var ownZone = regexp.MustCompile("\\bENGINE = (\\w*MergeTree\\b|`?Null\\b)")
+var (
+	// asked matches the engines whose tables are asked for their columns' zone, a closed list.
+	asked = regexp.MustCompile(`^(\w*MergeTree|(Stripe|Tiny)?Log|Memory|Null)$`)
+	// innerEngine finds the engine of a materialized view's own table in its DDL.
+	innerEngine = regexp.MustCompile("\\bENGINE = `?(\\w+)")
+)
 
 // attachZones fills each table's ColumnsTimezone. A column whose type names no zone keeps the
 // session_timezone of whoever created it until ClickHouse restarts, and nothing but the column
-// shows it, so each table with such a column is asked.
-func (sr *SchemaRegistry) attachZones(ctx context.Context, conn driver.Conn, database, serverTZ string, tables map[string]*TableSchema) error {
+// shows it, so each table with such a column is asked. ZoneCause is set where there is no one
+// answer: a guess would compute the table's expressions in another zone than an INSERT does.
+func attachZones(ctx context.Context, conn driver.Conn, database, serverTZ string, tables map[string]*TableSchema) error {
+	const (
+		accessDenied = 497
+		wayOut       = "give each time in its columns' types a time zone"
+	)
 	for name, ts := range tables {
-		var times []string
+		var times, states []string
 		for _, c := range ts.Columns {
-			times = append(times, zoneless(chsql.QuoteIdent(c.Name), c.Type)...)
+			in, inState := zoneless(chsql.QuoteIdent(c.Name), c.Type)
+			times = append(times, in...)
+			if inState {
+				states = append(states, chsql.QuoteIdent(c.Name))
+			}
 		}
-		if len(times) == 0 || !ownZone.MatchString(ts.DDL) {
+		engine := ts.engine
+		if inner := innerEngine.FindStringSubmatch(ts.DDL); engine == "MaterializedView" && inner != nil {
+			engine = inner[1]
+		}
+		switch {
+		case len(times) == 0 && len(states) == 0:
+			continue
+		case !asked.MatchString(engine):
+			ts.ZoneCause = fmt.Sprintf("a table of the engine %q is not asked for the time zone of its time columns: %s", engine, wayOut)
+			continue
+		case len(times) == 0:
+			ts.ZoneCause = "ClickHouse does not tell the time zone of an AggregateFunction's times (" + strings.Join(states, ", ") + "): " + wayOut
 			continue
 		}
 		var zones []string
@@ -36,35 +57,43 @@ func (sr *SchemaRegistry) attachZones(ctx context.Context, conn driver.Conn, dat
 		code, answered := chconn.ExceptionCode(err)
 		switch {
 		case answered && chconn.ClassOfCode(code) != chconn.Unavailable:
-			ts.zonesUnclear = fmt.Sprintf("ClickHouse refused to name them (code %d)", code)
+			grant := ""
+			if code == accessDenied {
+				grant = "grant SELECT on them to this tenant's ClickHouse user, or "
+			}
+			ts.ZoneCause = fmt.Sprintf("ClickHouse refused to tell the time zone of its time columns (code %d): %s%s", code, grant, wayOut)
 		case err != nil:
 			return fmt.Errorf("query the time zones of a table's columns: %w", err)
 		case slices.ContainsFunc(zones, func(zone string) bool { return zone != zones[0] }):
 			for i := range zones {
 				zones[i] = times[i] + " " + zones[i]
 			}
-			ts.zonesUnclear = strings.Join(zones, ", ")
+			ts.ZoneCause = "its time columns are in different time zones (" + strings.Join(zones, ", ") + "): " + wayOut
 		case zones[0] != serverTZ:
 			ts.ColumnsTimezone = zones[0]
-		}
-		if before := sr.Get(name); ts.zonesUnclear != "" && (before == nil || before.zonesUnclear != ts.zonesUnclear) {
-			slog.WarnContext(ctx, "no one zone is known for the time columns of a table; its expressions are computed in the server's until ClickHouse names one, as it does once restarted",
-				"tenant", sr.tenant, "table", name, "server_tz", serverTZ, "zones", ts.zonesUnclear)
 		}
 	}
 	return nil
 }
 
 // zoneless lists an expression for each time in expr, a value of type typ, whose type names
-// no zone.
-func zoneless(expr, typ string) (times []string) {
-	in := func(expr, typ string) { times = append(times, zoneless(expr, typ)...) }
+// no zone. inState is true for one in an AggregateFunction, which no expression reads.
+func zoneless(expr, typ string) (times []string, inState bool) {
+	in := func(expr, typ string) {
+		more, state := zoneless(expr, typ)
+		times, inState = append(times, more...), inState || state
+	}
 	name, args, _ := strings.Cut(strings.TrimSuffix(chsql.BaseType(typ), ")"), "(")
 	switch name {
 	case "DateTime", "DateTime64":
 		if !strings.Contains(args, "'") {
 			times = []string{expr}
 		}
+	case "AggregateFunction":
+		for _, typ := range TypeArgs(args) {
+			in(expr, typ)
+		}
+		return nil, inState || len(times) > 0
 	case "Array":
 		in(expr+"[1]", args)
 	case "Nested":
@@ -89,7 +118,7 @@ func zoneless(expr, typ string) (times []string) {
 			}
 		}
 	}
-	return times
+	return times, inState
 }
 
 func subcolumn(expr, name string) string {

@@ -38,7 +38,7 @@ func startZonedClickHouse(t *testing.T, zone string) *zonedCH {
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        chversion.TestImage,
 			ExposedPorts: []string{"8123/tcp"},
-			Env:          map[string]string{"CLICKHOUSE_PASSWORD": "test"},
+			Env:          map[string]string{"CLICKHOUSE_PASSWORD": "test", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT": "1"},
 			Files: []testcontainers.ContainerFile{{
 				Reader:            strings.NewReader("<clickhouse><timezone>" + zone + "</timezone></clickhouse>"),
 				ContainerFilePath: "/etc/clickhouse-server/config.d/timezone.xml",

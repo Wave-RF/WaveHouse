@@ -461,7 +461,7 @@ func (*fakeRows) Close() error { return nil }
 func (r *fakeRows) Err() error { return r.err }
 
 // fakeTableRows plays a system.tables result set: one {name,
-// create_table_query} pair per table.
+// create_table_query} pair per table, the engine read off the latter.
 type fakeTableRows struct {
 	driver.Rows
 	rows [][2]string
@@ -474,7 +474,12 @@ func (r *fakeTableRows) Next() bool {
 }
 
 func (r *fakeTableRows) Scan(dest ...any) error {
-	row := r.rows[r.next-1]
+	row := append(r.rows[r.next-1][:], "View")
+	if engine := innerEngine.FindStringSubmatch(row[1]); strings.HasPrefix(row[1], "CREATE MATERIALIZED") {
+		row[2] = "MaterializedView"
+	} else if engine != nil {
+		row[2] = engine[1]
+	}
 	if len(dest) != len(row) {
 		return errors.New("unexpected system.tables scan shape")
 	}

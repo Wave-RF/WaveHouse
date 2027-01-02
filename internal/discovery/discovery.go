@@ -90,11 +90,13 @@ type TableSchema struct {
 	// profile, else the server's. ClickHouse reads a time that names none in it, while
 	// the columns keep the zone the server loaded them in (ServerTimezone).
 	Timezone string `json:"-"`
+	engine   string
 	// ColumnsTimezone is the zone of the table's columns where they are all in another than
 	// the server's tables (ServerTimezone); see attachZones.
 	ColumnsTimezone string `json:"-"`
-	// zonesUnclear says why ColumnsTimezone is not known, for the log.
-	zonesUnclear string
+	// ZoneCause says why no zone is known for them, in which case the table cannot be
+	// judged, and what to do about it.
+	ZoneCause string `json:"-"`
 	// ObjectsAsText is set where the tenant's ClickHouse user has
 	// input_format_json_try_infer_named_tuples_from_objects off. The server's own setting
 	// decides how an object without a declared type is typed: the ingest worker does not
@@ -388,7 +390,7 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 		return err
 	}
 	if userTZ != tzName {
-		if err := sr.attachZones(ctx, conn, database, tzName, tables); err != nil {
+		if err := attachZones(ctx, conn, database, tzName, tables); err != nil {
 			return err
 		}
 	}
@@ -476,7 +478,7 @@ func schemaChanges(prev, next map[string]*TableSchema) (added, removed, changed 
 		switch {
 		case !ok:
 			added = append(added, name)
-		case !slices.EqualFunc(old.Columns, ts.Columns, sameColumn), old.ColumnsTimezone != ts.ColumnsTimezone,
+		case !slices.EqualFunc(old.Columns, ts.Columns, sameColumn), old.ColumnsTimezone != ts.ColumnsTimezone, old.ZoneCause != ts.ZoneCause,
 			// An empty DDL is a table gone from system.tables between the two
 			// scans (see TableSchema.DDL), not a change to it.
 			old.DDL != "" && ts.DDL != "" && old.DDL != ts.DDL:
@@ -501,14 +503,14 @@ func sameColumn(a, b Column) bool {
 		a.DefaultExpression == b.DefaultExpression && a.Position == b.Position
 }
 
-// attachDDL fills each discovered table's DDL from system.tables. A table listed
+// attachDDL fills each discovered table's DDL and engine from system.tables. A table listed
 // there but absent from tables — a view or table whose columns the system.columns
 // scan didn't return, and one created between the two queries — is skipped rather
 // than added: a TableSchema with no columns is not a schema, and the two queries
 // are not a snapshot.
 func attachDDL(ctx context.Context, conn driver.Conn, database string, tables map[string]*TableSchema) error {
 	rows, err := conn.Query(ctx,
-		`SELECT name, create_table_query
+		`SELECT name, create_table_query, engine
 		 FROM system.tables
 		 WHERE database = ?
 		   AND name NOT LIKE '.%'`,
@@ -520,12 +522,12 @@ func attachDDL(ctx context.Context, conn driver.Conn, database string, tables ma
 	defer func() { _ = rows.Close() }()
 
 	for rows.Next() {
-		var name, ddl string
-		if err := rows.Scan(&name, &ddl); err != nil {
+		var name, ddl, engine string
+		if err := rows.Scan(&name, &ddl, &engine); err != nil {
 			return fmt.Errorf("scan table row: %w", err)
 		}
 		if ts, ok := tables[name]; ok {
-			ts.DDL = ddl
+			ts.DDL, ts.engine = ddl, engine
 		}
 	}
 	// Same reasoning as the system.columns scan: a mid-stream driver error

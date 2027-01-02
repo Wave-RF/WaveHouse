@@ -534,7 +534,8 @@ func (t *Table) headerOf(c *cursor, win []byte, res chtypes.BatchResult) (h *bod
 		return nil, ""
 	}
 	head := win[:min(offset(res.Rows[0].InputSpan.Off), len(win))]
-	rows := fieldRows(separated(c.format), bytes.TrimPrefix(head, byteOrderMark))
+	lines := bytes.TrimPrefix(head, byteOrderMark)
+	rows := fieldRows(separated(c.format), lines)
 	if len(rows) == 0 {
 		return nil, ""
 	}
@@ -545,7 +546,7 @@ func (t *Table) headerOf(c *cursor, win []byte, res chtypes.BatchResult) (h *bod
 		if field.coded || column == "" || names[column] != column || slices.Contains(h.columns, column) {
 			name := field.text
 			if separated(c.format) == FormatTSV {
-				line, _, _ := strings.Cut(strings.TrimLeft(string(head), "\n"), "\n")
+				line, _, _ := strings.Cut(strings.TrimLeft(string(lines), "\n"), "\n")
 				name = strings.Split(line, "\t")[i]
 			}
 			return nil, cmp.Or(name, `""`)

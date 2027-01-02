@@ -575,33 +575,22 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 		zone := cmp.Or(ts.ColumnsTimezone, tz)
 		sig := signature(ts, zone, userTZ)
 		if !rebuild {
-			if old, exists := current[ts.Name]; exists && old.answers(sig) {
-				continue // same columns, definition, zone and library: the handle still answers
+			if old, exists := current[ts.Name]; exists && old.answers(sig, ts.ZoneCause) {
+				continue // same columns, definition, zone and library: the handle still answers, or a compile would change nothing
 			}
 		}
-		p := pending{ts: ts, sig: sig}
+		p := pending{ts: ts, sig: sig, cause: ts.ZoneCause}
 		decl := declsOf(ts.Columns)
 		srv := servers[zone]
-		if srv == nil {
+		if p.cause == "" && srv == nil {
 			if srv, p.cause = newServer(lib, zone, zone); p.cause == "" {
 				servers[zone] = srv
 			}
 		}
-		ownZone := "" // why it does not compile in it
-		if p.cause == "" && zone != tz {
-			var c *compiled
-			if c, ownZone = compileColumns(lib, srv, decl); ownZone == "" {
-				c.close()
-			} else {
-				zone, srv = tz, servers[tz]
-			}
-		}
 		if p.cause == "" {
-			p.c, p.cause = compileSchema(s.id, lib, srv, ts, decl)
-		}
-		if p.cause == "" && ownZone != "" {
-			slog.Warn("chtypes could not compile a table in the zone of its time columns; its expressions are computed in the server's",
-				"tenant", s.id, "table", ts.Name, "server_tz", tz, "columns_tz", ts.ColumnsTimezone, "cause", ownZone)
+			if p.c, p.cause = compileSchema(s.id, lib, srv, ts, decl); strings.Contains(p.cause, "schema-server-zone") {
+				p.cause += ", a time in the zone " + zone + ": give each time in its type a time zone"
+			}
 		}
 		if p.cause == "" {
 			p.c.alone.cols, p.c.alone.probing = decl, readsProbing
@@ -620,7 +609,10 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 				p.c = nil
 			}
 		}
-		if p.cause != "" {
+		switch {
+		case ts.ZoneCause != "":
+			slog.Error("no one time zone is known for a table's columns; its ingest and row filters are unavailable", "tenant", s.id, "table", ts.Name, "server_tz", tz, "user_tz", userTZ, "cause", p.cause)
+		case p.cause != "":
 			slog.Error("chtypes could not compile table schema", "tenant", s.id, "table", ts.Name, "cause", p.cause)
 		}
 		fresh = append(fresh, p)
@@ -749,11 +741,12 @@ func (t *Table) Release() {
 	t.mu.RUnlock()
 }
 
-// answers reports whether the table already serves sig, compiled.
-func (t *Table) answers(sig string) bool {
+// answers reports whether the table already serves sig, compiled, or refuses it for
+// zoneCause, which is part of sig.
+func (t *Table) answers(sig, zoneCause string) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.sig == sig && t.c != nil
+	return t.sig == sig && (t.c != nil || zoneCause != "")
 }
 
 // unavailable is why the table has no handle. The caller holds t.mu.
@@ -802,7 +795,7 @@ func signature(ts *discovery.TableSchema, tz, userTZ string) string {
 		fmt.Fprintf(&b, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
 			c.Position, c.Name, c.Type, c.DefaultKind, c.DefaultExpression)
 	}
-	fmt.Fprintf(&b, "%s\x1e%s\x1e%t\x1e%s", tz, userTZ, ts.ObjectsAsText, ts.DDL)
+	fmt.Fprintf(&b, "%s\x1e%s\x1e%s\x1e%t\x1e%s", tz, ts.ZoneCause, userTZ, ts.ObjectsAsText, ts.DDL)
 	return b.String()
 }
 

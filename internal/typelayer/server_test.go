@@ -660,41 +660,45 @@ func TestBind_TablesInAnotherZone(t *testing.T) {
 	assert.ElementsMatch(t, slices.Collect(maps.Values(third)), closed)
 }
 
-// TestBind_TableThatItsOwnZoneRefuses: a table that compiles in the zone of the server's
-// tables and not in that of its columns is served in the first, and that is logged once.
-func TestBind_TableThatItsOwnZoneRefuses(t *testing.T) {
+// TestBind_TableWithoutAZone: a table whose zone discovery does not know, or that does not
+// compile in the one it does, is refused with what to do about it, until that changes.
+func TestBind_TableWithoutAZone(t *testing.T) {
 	eng := testEngine(t)
 	logs := logtest.Capture(t, slog.LevelWarn)
-	rollup := func(columnsZone string) []*discovery.TableSchema {
+	rollup := func(columnsZone, cause string) []*discovery.TableSchema {
 		return []*discovery.TableSchema{{
 			Name: "rollup", DDL: "CREATE TABLE d.rollup (`hour` DateTime, `last` AggregateFunction(max, DateTime), `h` UInt8 DEFAULT toHour(hour)) ENGINE = AggregatingMergeTree ORDER BY hour",
-			Timezone: "America/New_York", ColumnsTimezone: columnsZone, Columns: []discovery.Column{
+			Timezone: "America/New_York", ColumnsTimezone: columnsZone, ZoneCause: cause, Columns: []discovery.Column{
 				{Name: "hour", Type: "DateTime", Position: 1},
 				{Name: "last", Type: "AggregateFunction(max, DateTime)", Position: 2},
 				{Name: "h", Type: "UInt8", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "toHour(hour)", Position: 3},
 			},
 		}}
 	}
+	refused := func(cause string) {
+		t.Helper()
+		_, err := eng.Table("two", "rollup")
+		var gone *Unavailable
+		require.ErrorAs(t, err, &gone)
+		assert.Equal(t, cause, gone.Cause)
+		assert.True(t, gone.Standing)
+		assert.Contains(t, logs.String(), `"table":"rollup"`)
+	}
+	eng.Bind("two", testServerVersion, "UTC", rollup("America/New_York", ""))
+	refused(`chtypes declined: schema-server-zone, column "last", a time in the zone America/New_York: give each time in its type a time zone`)
+	eng.Bind("two", testServerVersion, "UTC", rollup("", "two zones"))
+	refused("two zones")
 	for range 2 {
-		eng.Bind("two", testServerVersion, "UTC", rollup("America/New_York"))
-		tbl, err := eng.RoleTable("two", "rollup", RoleShape{Columns: []string{"hour"}})
+		eng.Bind("two", testServerVersion, "UTC", rollup("", ""))
+		tbl, err := eng.Table("two", "rollup")
 		require.NoError(t, err)
 		assert.Equal(t, "UTC", describedZone(t, tbl))
-		batch, err := tbl.Ingest(FormatJSONEachRow, []byte(`{"hour":"2019-12-31 20:00:00"}`))
 		tbl.Release()
-		require.NoError(t, err)
-		require.Len(t, batch.Rows, 1)
-		assert.Contains(t, string(batch.Rows[0].Line), `"2020-01-01T01:00:00Z"`)
-		assert.True(t, strings.HasSuffix(string(batch.Rows[0].Line), ", 1]"), string(batch.Rows[0].Line))
 	}
-	records := logRecords(t, logs)
-	require.Len(t, records, 1, logs.String())
-	assert.Equal(t, "chtypes could not compile a table in the zone of its time columns; its expressions are computed in the server's", records[0]["msg"])
-	assert.Equal(t, "America/New_York", records[0]["columns_tz"])
-
-	eng.Bind("two", testServerVersion, "Asia/Tokyo", rollup(""))
-	_, err := eng.Table("two", "rollup")
-	require.True(t, IsUnavailable(err), "it compiles in UTC alone: %v", err)
+	eng.Bind("two", testServerVersion, "UTC", rollup("", "two zones"))
+	refused("two zones")
+	eng.Bind("two", testServerVersion, "Asia/Tokyo", rollup("", ""))
+	refused(`chtypes declined: schema-server-zone, column "last", a time in the zone Asia/Tokyo: give each time in its type a time zone`)
 }
 
 // waitWriterPending polls until a writer is queued on tbl's lock: TryRLock

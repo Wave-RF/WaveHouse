@@ -226,7 +226,7 @@ func (*columnRows) Close() error { return nil }
 func (*columnRows) Err() error   { return nil }
 
 // tableRows plays a system.tables result set: one {name, create_table_query}
-// pair per table.
+// pair per table, of the engine that mockDDL writes.
 type tableRows struct {
 	driver.Rows
 	rows [][2]string
@@ -239,7 +239,7 @@ func (r *tableRows) Next() bool {
 }
 
 func (r *tableRows) Scan(dest ...any) error {
-	row := r.rows[r.next-1]
+	row := append(r.rows[r.next-1][:], "MergeTree")
 	if len(dest) != len(row) {
 		return fmt.Errorf("expected %d scan dests, got %d", len(row), len(dest))
 	}
