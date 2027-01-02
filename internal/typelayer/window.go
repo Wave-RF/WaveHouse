@@ -822,11 +822,22 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 	}
 }
 
+// readsOn reports whether ClickHouse may read the last of lines, which are CSV's, on into the
+// line that follows: it skips white space before an element of a Tuple, line ends included, so
+// an empty last one does not end with its line. A Point's are numbers, which are never empty.
+func (t *Table) readsOn(format Format, lines []byte) bool {
+	return (format == FormatCSV || format == FormatCSVWithNames) && bytes.HasSuffix(bytes.TrimRight(lines, " \t\n\v\f\r"), []byte(",")) &&
+		slices.ContainsFunc(t.schema.Columns, func(col discovery.Column) bool { return strings.Contains(col.Type, "Tuple(") })
+}
+
 // ingestSingle reads the record that single found by itself. It does not answer where the
 // reader found something other than that one record, nor where it refused the record while
-// reading it, since its message quotes the bytes that follow.
+// reading it, since its message quotes the bytes that follow, nor where it may read on.
 func (t *Table) ingestSingle(c *cursor, end, next int, chk *checkState) (Batch, bool, error) {
 	final := next == len(c.body)
+	if !final && t.readsOn(c.format, c.body[c.off:end]) {
+		return Batch{}, false, nil
+	}
 	win, _ := c.window(end, final)
 	res, err := t.parse(c, win, t.withInference(c.settings(), false), chk)
 	if err != nil {

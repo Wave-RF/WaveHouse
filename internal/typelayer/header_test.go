@@ -280,6 +280,51 @@ func judgedIn(t *testing.T, eng *Engine, format Format, body string, records int
 	return b
 }
 
+// TestIngest_EmptyLastElement: ClickHouse reads an empty last element of a CSV Tuple on into
+// the next line, so a record that ends with one is answered with the line that follows it, also
+// where it is larger than a window.
+func TestIngest_EmptyLastElement(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("y", 60)
+	for _, typ := range []string{"Tuple(a UInt8, b String)", "Tuple(a UInt8, b Nullable(String))", "Tuple(a UInt8, b Dynamic)", "Point", "String", "Nullable(String)"} {
+		t.Run(typ, func(t *testing.T) {
+			t.Parallel()
+			onEachLine(t, []discovery.Column{{Name: "s", Type: "String"}, {Name: "t", Type: typ}}, func(t *testing.T, eng *Engine, _ string) {
+				tuple := strings.HasPrefix(typ, "Tuple(") || typ == "Point"
+				for _, format := range []Format{FormatCSV, FormatCSVWithNames, FormatTSV} {
+					for _, next := range []string{"b,3,7\n", "7\n", "b,3,\n"} {
+						body := long + ",3,\n" + next
+						if !tuple {
+							body = strings.ReplaceAll(body, ",3,", ",")
+						}
+						//exhaustive:ignore
+						switch format {
+						case FormatTSV:
+							body = strings.ReplaceAll(body, ",", "\t")
+						case FormatCSVWithNames:
+							body = "s,t\n" + body
+						}
+						var want Batch
+						for i, limits := range []Limits{{}, {Bytes: 30, Records: 100}, {Bytes: 30, Records: 1}} {
+							b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, format, IngestOptions{Window: limits}, []byte(body))
+							require.NoError(t, err)
+							if i == 0 {
+								want = b
+								refused, message := tuple && format != FormatTSV && next != "7\n", "Expected end of line"
+								if typ == "Point" {
+									refused, message = refused || format == FormatTSV, ""
+								}
+								require.Equal(t, refused, b.Refused != nil && strings.Contains(b.Refused.Message, message), "%v %q", format, body)
+							}
+							assert.Equal(t, want, b, "%v %q, window %+v", format, body, limits)
+						}
+					}
+				}
+			})
+		})
+	}
+}
+
 // TestIngest_CarriageReturns: a carriage return in a value stays in it, also where the value
 // starts with it and the record before ends in a line feed, and so does one that ClickHouse
 // refuses.

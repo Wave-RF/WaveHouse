@@ -31,9 +31,12 @@ func TestIntegration_Header(t *testing.T) {
 		ch.do("CREATE TABLE free_"+name+" (s Dynamic) ENGINE = Memory", nil, nil)
 		ch.do("CREATE TABLE two_"+name+" (s UInt32, d Dynamic) ENGINE = Memory", nil, nil)
 		ch.do("CREATE TABLE end_"+name+" (d Dynamic, s String) ENGINE = Memory", nil, nil)
+		ch.do("CREATE TABLE tuple_"+name+" (s String, t Tuple(a UInt8, b Nullable(String))) ENGINE = Memory", nil, nil)
+		ch.do("CREATE TABLE point_"+name+" (s String, t Point) ENGINE = Memory", nil, nil)
+		ch.do("CREATE TABLE inner_"+name+" (s String, t Tuple(a UInt8, b Tuple(c UInt8, d Dynamic))) ENGINE = Memory", nil, nil)
 	}
 	eng := testEngine(t)
-	eng.Bind(tenant.Default, strings.TrimSpace(ch.do("SELECT version()", nil, nil)), "UTC", []*discovery.TableSchema{ch.schema("stored"), ch.schema("one_stored"), ch.schema("free_stored"), ch.schema("two_stored"), ch.schema("end_stored")})
+	eng.Bind(tenant.Default, strings.TrimSpace(ch.do("SELECT version()", nil, nil)), "UTC", []*discovery.TableSchema{ch.schema("stored"), ch.schema("one_stored"), ch.schema("free_stored"), ch.schema("two_stored"), ch.schema("end_stored"), ch.schema("tuple_stored"), ch.schema("inner_stored"), ch.schema("point_stored")})
 
 	formats := map[Format]string{FormatCSV: "CSV", FormatCSVWithNames: "CSVWithNames", FormatTSV: "TSV", FormatTSVWithNames: "TSVWithNames"}
 	list := func(columns []string) string {
@@ -114,6 +117,28 @@ func TestIntegration_Header(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+	// An empty last element of a Tuple takes what the next line starts with, and only the last
+	// record of a body can end with one.
+	long := strings.Repeat("y", 60)
+	for _, tc := range []struct {
+		table, body string
+		refused     bool
+	}{
+		{"tuple_stored", long + ",3,\nb,3,7\nc,3,7\n", true},
+		{"tuple_stored", "a,3,7\n" + long + ",3,\n" + long + ",3,\n", true},
+		{"tuple_stored", long + ",3,\n7\nc,3,8\n", false},
+		{"tuple_stored", long + ",3,\n\n7\n" + long + ",3,\n", false},
+		{"tuple_stored", long + ",\n3,7\nc,3,8\n", true},
+		{"tuple_stored", long + ",\nc,3,8\n", false},
+		{"point_stored", long + ",3,\n7\nc,3,8\n", false},
+		{"point_stored", long + ",3,\nc,3,8\n", true},
+		{"inner_stored", long + ",3,4,\nb,3,4,7\n", true},
+		{"inner_stored", "a,3,4,7\nb,3,4,8\n" + long + ",3,4,\n", false},
+	} {
+		for format, header := range map[Format]string{FormatCSV: "", FormatCSVWithNames: "s,t\n"} {
+			check(tc.table, headerCase{name: fmt.Sprintf("%q", header+tc.body), format: format, refused: tc.refused}, header+tc.body)
 		}
 	}
 	// Blanks after the last field of a body are its own, unless a line end follows.
