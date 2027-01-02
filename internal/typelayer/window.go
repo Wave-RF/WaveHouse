@@ -2,6 +2,7 @@ package typelayer
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -139,6 +140,7 @@ type cursor struct {
 	done   bool
 	keyed  bool // the body's keys have been through literalKeys
 	left   bool // and it left one as it is
+	header *bodyHeader
 
 	rereads   int  // of maxRereads in this window
 	unsettled bool // whether settle left most of the rows it compared, and is not worth its time
@@ -173,11 +175,7 @@ func newCursor(format Format, opts IngestOptions, body []byte) (*cursor, error) 
 		for k, v := range settings {
 			c.later[k] = v
 		}
-		key := "input_format_csv_detect_header"
-		if format == FormatTSV {
-			key = "input_format_tsv_detect_header"
-		}
-		c.later[key] = "0"
+		c.later[detectSetting(format)] = "0"
 	case FormatJSONEachRow:
 		c.opens = arrayAt(body)
 		c.array = c.opens > 0
@@ -185,11 +183,20 @@ func newCursor(format Format, opts IngestOptions, body []byte) (*cursor, error) 
 	return c, nil
 }
 
+// detectSetting is the setting that has format, FormatCSV or FormatTSV, read a first line
+// of column names as a header.
+func detectSetting(format Format) string {
+	if format == FormatTSV {
+		return "input_format_tsv_detect_header"
+	}
+	return "input_format_csv_detect_header"
+}
+
 // arrayAt is the offset just past b's `[` when that is its first byte past a
 // UTF-8 BOM and whitespace, else 0; chtypes' own Framing confirms it after the
 // first window.
 func arrayAt(b []byte) int {
-	bom := len(b) - len(bytes.TrimPrefix(b, []byte("\xEF\xBB\xBF")))
+	bom := len(b) - len(bytes.TrimPrefix(b, byteOrderMark))
 	for i, x := range b[bom:] {
 		switch x {
 		case ' ', '\t', '\n', '\r', '\f', '\v':
@@ -349,7 +356,7 @@ func (c *cursor) single() (end, next int) {
 	}
 	next = end
 	if c.format != FormatJSONEachRow {
-		if rest := c.body[end:]; len(rest) > 0 && (rest[0] == '\n' || rest[0] == '\r' || bytes.HasPrefix(rest, []byte("\xEF\xBB\xBF"))) {
+		if rest := c.body[end:]; len(rest) > 0 && (rest[0] == '\n' || rest[0] == '\r' || bytes.HasPrefix(rest, byteOrderMark)) {
 			return 0, 0
 		}
 		return end, next
@@ -417,67 +424,23 @@ func offset(x uint64) int {
 	return int(x)
 }
 
-// advance moves the cursor past kept records of res, to body offset next.
-// t has the columns that a header names.
-func (c *cursor) advance(res chtypes.BatchResult, lead, kept, next int, t *Table) {
+// advance moves the cursor past kept records, to body offset next. t has the columns that a
+// header of our own names.
+func (c *cursor) advance(kept, next int, t *Table) {
 	if c.off == 0 {
-		head := c.body[:c.at(res.Rows[0].InputSpan.Off, lead)]
 		switch {
 		case c.array:
 			c.prefix = []byte("[")
-		case c.format == FormatCSVWithNames || c.format == FormatTSVWithNames:
-			c.prefix = shortHeader(c.format, head)
-		case c.format == FormatCSV || c.format == FormatTSV:
-			if p := detectedHeader(c.format, shortHeader(c.format, head), t.c.desc); p != nil {
-				c.prefix, c.later = p, c.first
-			} else if c.format == FormatTSV && bytes.IndexByte(c.body, '\r') >= 0 {
-				c.prefix = t.tsvHeader(t.listedColumns(c.format))
-				c.later["input_format_tsv_detect_header"] = "1"
-			}
+		case c.header != nil:
+			c.prefix, c.later = c.header.again, c.first
+		case c.format == FormatTSV && bytes.IndexByte(c.body, '\r') >= 0:
+			columns := t.listedColumns(c.format)
+			c.prefix = t.tsvHeader(columns)
+			c.header = &bodyHeader{again: c.prefix, columns: columns}
+			c.later["input_format_tsv_detect_header"] = "1"
 		}
 	}
 	c.off, c.rows, c.grow, c.tried, c.shared = next, c.rows+kept, 1, 0, false
-}
-
-// detectedHeader is the prefix that makes a later window read the header the
-// reader detected in head, the bytes before a bare body's first record; nil
-// when head holds no header. A names-only header gets a types row after it:
-// detection reads the row after a names row as types when every field is a
-// type name, which a later window's first record may be (a String column
-// holding "Date"), but never a third row.
-func detectedHeader(format Format, head []byte, desc []chtypes.Column) []byte {
-	rows, eol := headerRows(format, bytes.TrimPrefix(head, []byte("\xEF\xBB\xBF")))
-	switch len(rows) {
-	case 0:
-		return nil
-	case 1:
-	default:
-		return head
-	}
-	types := make(map[string]string, len(desc))
-	for _, col := range desc {
-		types[col.Name] = col.Type
-	}
-	sep, out := ",", slices.Clone(head)
-	if format == FormatTSV {
-		sep = "\t"
-	}
-	for i, name := range rows[0] {
-		typ, ok := types[name]
-		if !ok {
-			// Not a name we can type: the header alone, as the first window read it.
-			return head
-		}
-		if i > 0 {
-			out = append(out, sep...)
-		}
-		if format == FormatTSV {
-			out = append(out, tsvField.Replace(typ)...)
-		} else {
-			out = append(out, `"`+strings.ReplaceAll(typ, `"`, `""`)+`"`...)
-		}
-	}
-	return append(out, eol...)
 }
 
 // tsvHeader is a header of our own for the columns names, with their types. Under one, no
@@ -488,18 +451,20 @@ func (t *Table) tsvHeader(names []string) []byte {
 	for i, name := range names {
 		fields[i] = tsvField.Replace(name)
 	}
-	return detectedHeader(FormatTSV, []byte(strings.Join(fields, "\t")+"\n"), t.c.desc)
+	return slices.Concat([]byte(strings.Join(fields, "\t")+"\n"), t.typesRow(FormatTSV, names), []byte("\n"))
 }
 
-// underHeader is body, TSV records that are read again, and the settings to read it with:
-// under a header of our own where the first of them may have a carriage return at its end.
-func (t *Table) underHeader(body []byte, names []string, settings map[string]string) ([]byte, map[string]string) {
+// underHeader is body, TSV records that are read again, the settings to read it with, and
+// the size of what it puts before them: a header of our own where the first of them may have
+// a carriage return at its end.
+func (t *Table) underHeader(body []byte, names []string, settings map[string]string) ([]byte, map[string]string, int) {
 	if bytes.IndexByte(body, '\r') < 0 {
-		return body, settings
+		return body, settings, 0
 	}
 	settings = maps.Clone(settings)
 	settings["input_format_tsv_detect_header"] = "1"
-	return append(t.tsvHeader(names), body...), settings
+	header := t.tsvHeader(names)
+	return slices.Concat(header, body), settings, len(header)
 }
 
 // separated is FormatTSV for a TSV format and FormatCSV for a CSV one.
@@ -510,92 +475,152 @@ func separated(format Format) Format {
 	return FormatCSV
 }
 
-// shortHeader is head, the bytes before a CSV or TSV body's first record, without the
-// space and the empty lines a client can fill it with, which add nothing to the names.
-func shortHeader(format Format, head []byte) []byte {
-	format = separated(format)
-	rows, eol := headerRows(format, bytes.TrimPrefix(head, []byte("\xEF\xBB\xBF")))
-	var out []byte
-	for _, row := range rows {
-		for i, field := range row {
-			switch {
-			case format == FormatTSV && i > 0:
-				out = append(out, '\t')
-			case i > 0:
-				out = append(out, ',')
-			}
-			if format == FormatTSV {
-				out = append(out, tsvField.Replace(field)...)
-			} else {
-				out = append(out, `"`+strings.ReplaceAll(field, `"`, `""`)+`"`...)
-			}
-		}
-		out = append(out, eol...)
-	}
-	if len(out) >= len(head) {
-		return head
-	}
-	return out
+// bodyHeader is the header that a CSV or TSV body starts with.
+type bodyHeader struct {
+	again   []byte   // it, to be read again before other records of the body; nil where it is too large
+	columns []string // that its names are for
 }
 
-// headOf is the header before the records of win, which res read, as shortHeader
-// writes it, and with types after a detected one's names (detectedHeader), so that no
-// record is read as them. A JSON body has none: an array's records are lines by
-// themselves.
-func headOf(format Format, win []byte, res chtypes.BatchResult, desc []chtypes.Column) []byte {
+// maxPadding is how many bytes more than its names and types a header can have that is
+// read again, before every later window and every record that is judged by itself: what a
+// client pads it with must not take longer to read than they do.
+const maxPadding = 4 << 10
+
+// byteOrderMark is what some clients, Excel among them, begin a UTF-8 text with.
+var byteOrderMark = []byte("\xEF\xBB\xBF")
+
+// markedHeader reports whether win, a body's first window that res read, begins with a
+// byte order mark and a header that ClickHouse has to detect. The type of the table's
+// first column decides there whether the mark belongs to the first name, and so which
+// column that is, or whether the line is a record.
+func (t *Table) markedHeader(c *cursor, win []byte, res chtypes.BatchResult) bool {
+	if c.format != FormatCSV && c.format != FormatTSV || c.first[detectSetting(c.format)] == "0" || !bytes.HasPrefix(win, byteOrderMark) {
+		return false
+	}
+	before := func(record int) [][]textField { // what stands before a record; the window where there is none
+		end := len(win)
+		if record < len(res.Rows) && res.Rows[record].InputSpan != nil {
+			end = min(offset(res.Rows[record].InputSpan.Off), len(win))
+		}
+		return fieldRows(c.format, bytes.TrimPrefix(win[:end], byteOrderMark))
+	}
+	rows := before(0)
+	if len(rows) > 0 && len(res.Rows) > 0 && res.Rows[0].InputSpan != nil {
+		return true // ClickHouse took the line for a header
+	}
+	if len(rows) == 0 {
+		rows = before(1)
+	}
+	if len(rows) == 0 {
+		return false
+	}
+	names := t.listedColumns(c.format)
+	for i, field := range rows[0] {
+		if !slices.Contains(names, field.text) && (i > 0 || !slices.Contains(names, string(byteOrderMark)+field.text)) {
+			return false
+		}
+	}
+	return true
+}
+
+// headerOf is the header before the first record of win, a body's first window, which res
+// read; nil for a body with none. What is read again is the client's own bytes, in which
+// ClickHouse finds the same columns each time. Our types go after names that it took for a
+// header by themselves: it would take a record of type names for them, and it refuses
+// those of other columns. unclear is the first name that is not plainly a column's: one
+// with an escape or a quote in it, of no column or of one that another names too.
+func (t *Table) headerOf(c *cursor, win []byte, res chtypes.BatchResult) (h *bodyHeader, unclear string) {
+	if c.format == FormatJSONEachRow || len(res.Rows) == 0 || res.Rows[0].InputSpan == nil {
+		return nil, ""
+	}
+	head := win[:min(offset(res.Rows[0].InputSpan.Off), len(win))]
+	rows := fieldRows(separated(c.format), bytes.TrimPrefix(head, byteOrderMark))
+	if len(rows) == 0 {
+		return nil, ""
+	}
+	h = &bodyHeader{}
+	size, names := 0, t.names(c.format)
+	for i, field := range rows[0] {
+		column := names.of(field.text)
+		if field.coded || column == "" || names[column] != column || slices.Contains(h.columns, column) {
+			name := field.text
+			if separated(c.format) == FormatTSV {
+				line, _, _ := strings.Cut(strings.TrimLeft(string(head), "\n"), "\n")
+				name = strings.Split(line, "\t")[i]
+			}
+			return nil, cmp.Or(name, `""`)
+		}
+		h.columns = append(h.columns, column)
+		size += len(`"",`) + len(field.text)
+	}
+	if c.format == FormatCSV || c.format == FormatTSV {
+		types := t.typesRow(c.format, h.columns)
+		if size += len(types); len(rows) == 1 {
+			head = slices.Concat(head, types, head[len(bytes.TrimRight(head, "\r\n")):])
+		}
+	}
+	if len(head) <= size+maxPadding {
+		h.again = head
+	}
+	return h, ""
+}
+
+// typesRow is a line of the types of columns, without its end.
+func (t *Table) typesRow(format Format, columns []string) []byte {
+	types := make(map[string]string, len(t.c.desc))
+	for _, col := range t.c.desc {
+		types[col.Name] = col.Type
+	}
+	fields, separator := make([]string, len(columns)), ","
+	for i, name := range columns {
+		fields[i] = `"` + strings.ReplaceAll(types[name], `"`, `""`) + `"`
+		if format == FormatTSV {
+			fields[i], separator = tsvField.Replace(types[name]), "\t"
+		}
+	}
+	return []byte(strings.Join(fields, separator))
+}
+
+// misplaced reports whether the first record that res read in a CSV or TSV body is not the
+// one right after lead, the bytes that we put before the records: one before it is a line
+// of those bytes, read as a record, and one further on leaves a record out, read as a line
+// of a header.
+func misplaced(lead int, res chtypes.BatchResult) bool {
+	if len(res.Rows) == 0 {
+		return res.Outcome == chtypes.Accepted
+	}
 	first := res.Rows[0].InputSpan
-	if format == FormatJSONEachRow || first == nil {
-		return nil
-	}
-	head := shortHeader(format, win[:min(offset(first.Off), len(win))])
-	if format == FormatCSV || format == FormatTSV {
-		return detectedHeader(format, head, desc)
-	}
-	return head
-}
-
-// headerRows splits a detected header into its non-empty rows of names, or of types, and
-// returns the line end its last row had.
-func headerRows(format Format, b []byte) (rows [][]string, eol string) {
-	lines, eol := fieldRows(format, b)
-	for _, line := range lines {
-		row := make([]string, len(line))
-		for i, field := range line {
-			row[i] = field.text
-		}
-		rows = append(rows, row)
-	}
-	return rows, eol
+	return first == nil || offset(first.Off) != lead
 }
 
 // textField is a field of a CSV or TSV line, without its quotes and escapes.
 type textField struct {
 	text   string
 	quoted bool // in CSV
+	coded  bool // it has an escape in it, or a quote that is not one of the two around it
 }
 
 // fieldRows splits the lines of a CSV or TSV text that are not empty into fields, as
 // the reader reads them (CSV: `"` quoting with `""`, unquoted fields trimmed
 // of spaces and tabs, as is what follows a closing quote, a line ending at LF,
-// CRLF or CR; TSV: backslash escapes, a line ending at LF), and the line end
-// its last row had.
-func fieldRows(format Format, b []byte) (rows [][]textField, eol string) {
+// CRLF or CR; TSV: backslash escapes, a line ending at LF).
+func fieldRows(format Format, b []byte) (rows [][]textField) {
 	var row []textField
 	var field []byte
-	quoted, inQuote := false, false
-	end := func(term string) {
+	quoted, inQuote, coded := false, false, false
+	end := func(last bool) {
 		f := string(field)
 		if format == FormatCSV && !quoted {
 			f = strings.Trim(f, " \t")
 		}
-		row = append(row, textField{f, quoted})
-		if term != "" {
+		row = append(row, textField{f, quoted, coded || inQuote})
+		if last {
 			if len(row) > 1 || f != "" || quoted {
-				rows, eol = append(rows, row), term
+				rows = append(rows, row)
 			}
 			row = nil
 		}
-		field, quoted = field[:0], false
+		field, quoted, coded = field[:0], false, false
 	}
 	for i := 0; i < len(b); i++ {
 		x := b[i]
@@ -603,7 +628,7 @@ func fieldRows(format Format, b []byte) (rows [][]textField, eol string) {
 		case inQuote:
 			switch {
 			case x == '"' && i+1 < len(b) && b[i+1] == '"':
-				field = append(field, '"')
+				field, coded = append(field, '"'), true
 				i++
 			case x == '"':
 				inQuote = false
@@ -614,23 +639,23 @@ func fieldRows(format Format, b []byte) (rows [][]textField, eol string) {
 			field, inQuote, quoted = field[:0], true, true
 		case format == FormatTSV && x == '\\' && i+1 < len(b):
 			i++
-			field = append(field, tsvUnescape(b[i])...)
+			field, coded = append(field, tsvUnescape(b[i])...), true
 		case x == ',' && format == FormatCSV, x == '\t' && format == FormatTSV:
-			end("")
+			end(false)
 		case format == FormatCSV && x == '\r' && i+1 < len(b) && b[i+1] == '\n':
 			i++
-			end("\r\n")
+			end(true)
 		case x == '\n', format == FormatCSV && x == '\r':
-			end(string(x))
+			end(true)
 		case quoted && (x == ' ' || x == '\t'):
 		default:
-			field = append(field, x)
+			field, coded = append(field, x), coded || quoted || format == FormatCSV && (x == '"' || x == '\'')
 		}
 	}
 	if len(field) > 0 || len(row) > 0 {
-		end("\n")
+		end(true)
 	}
-	return rows, eol
+	return rows
 }
 
 // tsvUnescape is the byte a TSV `\x` escape stands for.
@@ -678,6 +703,10 @@ func firstOpen(res chtypes.BatchResult) int {
 func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 	if t.c == nil {
 		return Batch{}, t.unavailable()
+	}
+	if c.off > 0 && c.header != nil && c.header.again == nil {
+		c.done = true
+		return Batch{Declined: fmt.Sprintf("the body's header has more than %d bytes beside its names, too many to be read again for a later part of the body", maxPadding)}, nil
 	}
 	c.fit(len(t.cols))
 	if !c.keyed && c.format == FormatJSONEachRow && len(t.c.keyed) > 0 {
@@ -730,7 +759,7 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 				c.done = true
 				return b, nil
 			}
-			c.advance(res, lead, n-1, next, t)
+			c.advance(n-1, next, t)
 			return b, nil
 		case !accepted && j < n && offset(res.Rows[j].InputSpan.Off)+offset(res.Rows[j].InputSpan.Len)+tailMargin <= content:
 			// Refused well before the cut: the cut cannot be why.
@@ -769,7 +798,7 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 // reading it, since its message quotes the bytes that follow.
 func (t *Table) ingestSingle(c *cursor, end, next int, chk *checkState) (Batch, bool, error) {
 	final := next == len(c.body)
-	win, lead := c.window(end, final)
+	win, _ := c.window(end, final)
 	res, err := t.parse(c, win, t.withInference(c.settings(), false), chk)
 	if err != nil {
 		b, err := t.callAnswer(err)
@@ -781,7 +810,7 @@ func (t *Table) ingestSingle(c *cursor, end, next int, chk *checkState) (Batch, 
 	}
 	b := t.batch(c, win, res, chk, len(res.Rows))
 	if c.done = final || b.Refused != nil || b.Declined != ""; !c.done {
-		c.advance(res, lead, 1, next, t)
+		c.advance(1, next, t)
 	}
 	return b, true, nil
 }
@@ -821,7 +850,7 @@ func (t *Table) closeAt(c *cursor, res chtypes.BatchResult, lead, j int, chk *ch
 		return Batch{Declined: fmt.Sprintf("chtypes read %d records up to record %d's start, where it had read %d",
 			len(closed.Rows), c.rows+j+1, j)}, nil
 	}
-	c.advance(closed, lead, j, next, t)
+	c.advance(j, next, t)
 	return b, nil
 }
 

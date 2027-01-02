@@ -38,7 +38,7 @@ type unsentError string
 func (e unsentError) Error() string { return string(e) }
 
 // markUnsent sets Unsent on the rows of out, the first records of the window
-// win, that did not send ask's column. A row without a Line is not asked for. It
+// win, which res read, that did not send ask's column. A row without a Line is not asked for. It
 // reads the window again, under the settings it was read with, with another
 // value for the column's default than the one the row holds, so a record whose
 // cell changes took the default. Not only the records in question: the same
@@ -47,7 +47,7 @@ func (e unsentError) Error() string { return string(e) }
 // already holds the first value, each made again only where readAgain's first
 // table has no answer. It compares the cells of the window's own reading, so it comes
 // before judgeAlone reads some of the records under another setting.
-func (t *Table) markUnsent(c *cursor, win []byte, records int, settings map[string]string, out Batch) error {
+func (t *Table) markUnsent(c *cursor, win []byte, res chtypes.BatchResult, settings map[string]string, out Batch) error {
 	ask := c.opts.Unsent
 	if ask == nil {
 		return nil
@@ -81,7 +81,7 @@ func (t *Table) markUnsent(c *cursor, win []byte, records int, settings map[stri
 		if rows == nil {
 			continue
 		}
-		read, err := t.readAgain(c, ask, n, win, records, settings)
+		read, err := t.readAgain(c, ask, n, win, res, settings)
 		if err != nil {
 			return err
 		}
@@ -102,9 +102,9 @@ func (c *cursor) unsentCause(err error) string {
 	return fmt.Sprintf("chtypes could not say which records sent %q: %s", c.opts.Unsent.Name, callCode(err))
 }
 
-// readAgain is the window win, a number of records, with ask's n-th unlikely
+// readAgain is the window win, in which res read the records, with ask's n-th unlikely
 // value as its column's default.
-func (t *Table) readAgain(c *cursor, ask *UnsentColumn, n int, win []byte, records int, settings map[string]string) (chtypes.BatchResult, error) {
+func (t *Table) readAgain(c *cursor, ask *UnsentColumn, n int, win []byte, res chtypes.BatchResult, settings map[string]string) (chtypes.BatchResult, error) {
 	value, _ := unlikely(ask.Type, spellings[c.format], n)
 	defaults := []chtypes.ColumnDefault{{Name: ask.Name, Value: value}}
 	if t.role != nil {
@@ -136,7 +136,7 @@ func (t *Table) readAgain(c *cursor, ask *UnsentColumn, n int, win []byte, recor
 		}
 		var read chtypes.BatchResult
 		read, err = exportFrom(schema, c.format, win, settings, append(from.insert, chtypes.WithColumnDefaults(defaults)), nil)
-		if err == nil && exportedAll(read, records) {
+		if err == nil && exportedAll(read, len(res.Rows)) && sameStart(read, res) {
 			return read, nil
 		}
 	}
@@ -144,6 +144,16 @@ func (t *Table) readAgain(c *cursor, ask *UnsentColumn, n int, win []byte, recor
 		err = unsentError("the second read gave no verdict")
 	}
 	return chtypes.BatchResult{}, err
+}
+
+// sameStart reports whether a and b, two readings of the same bytes, have their first
+// record at the same place: a header can be one to only one of them.
+func sameStart(a, b chtypes.BatchResult) bool {
+	if len(a.Rows) == 0 || len(b.Rows) == 0 {
+		return len(a.Rows) == len(b.Rows)
+	}
+	one, other := a.Rows[0].InputSpan, b.Rows[0].InputSpan
+	return one == nil && other == nil || one != nil && other != nil && one.Off == other.Off
 }
 
 // exportedAll reports whether read accepted and exported all of its records.

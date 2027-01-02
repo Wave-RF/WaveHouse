@@ -355,8 +355,8 @@ var RecoveryBodies = []BodyCase{
 		Rows:   []string{`["` + u + `", "/rA", 1]`, `["` + u + `", "/rB", 2]`},
 	},
 	{
-		Class: ClassFraming, Name: "csv BOM detected header", Table: "pings", ContentType: "text/csv",
-		Format: typelayer.FormatCSV,
+		Class: ClassFraming, Name: "csv BOM named header", Table: "pings", ContentType: "text/csv; header=present",
+		Format: typelayer.FormatCSVWithNames,
 		Body:   "\ufeffid,page,n\n" + u + ",/rA,1\n" + u + ",/rB,2\n",
 		Rows:   []string{`["` + u + `", "/rA", 1]`, `["` + u + `", "/rB", 2]`},
 	},

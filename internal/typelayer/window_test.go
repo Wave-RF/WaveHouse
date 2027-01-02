@@ -983,51 +983,6 @@ func TestIngest_SpacedHeader(t *testing.T) {
 	}
 }
 
-// TestShortHeader: a header is read again for every record judged by itself, so what
-// a client pads it with must not be.
-func TestShortHeader(t *testing.T) {
-	t.Parallel()
-	pad := strings.Repeat(" ", 1<<12)
-	for _, tt := range []struct {
-		format     Format
-		head, want string
-	}{
-		{FormatCSVWithNames, "id,j\n", "id,j\n"},
-		{FormatCSVWithNames, pad + "id" + pad + "," + pad + `"j ""x"` + "\r\n", `"id","j ""x"` + "\r\n"},
-		{FormatCSV, "\xEF\xBB\xBF" + strings.Repeat("\n", 100) + "id,j\nUInt32,JSON\n", `"id","j"` + "\n" + `"UInt32","JSON"` + "\n"},
-		{FormatCSV, "\"b\" , \"a \"\t,\"\" \r\n", `"b","a ",""` + "\r\n"},
-		{FormatTSVWithNames, strings.Repeat("\n", 100) + `a\tb` + "\tj\n", `a\tb` + "\tj\n"},
-		{FormatCSV, "", ""},
-	} {
-		assert.Equal(t, tt.want, string(shortHeader(tt.format, []byte(tt.head))), "%.40q", tt.head)
-	}
-
-	// Nor is it repeated before every later window.
-	for _, format := range []Format{FormatCSV, FormatCSVWithNames} {
-		head := pad + "id," + pad + "j\n"
-		c := &cursor{format: format, body: []byte(head + "1,2\n3,4\n")}
-		c.advance(chtypes.BatchResult{Rows: []chtypes.RowResult{{InputSpan: &chtypes.Span{Off: uint64(len(head)), Len: 3}}}}, 0, 1, len(head)+4, &Table{c: &compiled{}})
-		assert.Less(t, len(c.prefix), 40, "format %v", format)
-	}
-
-	// Nor before every record judged by itself.
-	spans := chtypes.BatchResult{Rows: []chtypes.RowResult{{InputSpan: &chtypes.Span{Off: uint64(len(pad) + 5), Len: 3}}}}
-	assert.Equal(t, "\"id\",\"j\"\n", string(headOf(FormatCSVWithNames, []byte(pad+"id,j\n1,2\n"), spans, nil)))
-
-	eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: []discovery.Column{
-		{Name: "id", Type: "UInt32", Position: 1}, {Name: "j", Type: "JSON", Position: 2},
-	}})
-	opts := IngestOptions{Window: Limits{Bytes: defaultLimits.Bytes, Records: 60}}
-	records := strings.Repeat(`7,"{""a"":[1,""x"",2.0]}"`+"\n", 20) + strings.Repeat("8,{}\n", 60)
-	plain, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatCSVWithNames, opts, []byte("id,j\n"+records))
-	require.NoError(t, err)
-	padded, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatCSVWithNames, opts, []byte("id"+pad+","+pad+"j\n"+records))
-	require.NoError(t, err)
-	require.Len(t, plain.Rows, 20+60)
-	assert.NotNil(t, plain.Rows[0].Source)
-	assert.Equal(t, plain, padded)
-}
-
 // TestIngest_NoRecords: a body without a record, only a header or nothing at all, has the
 // same answer whatever the columns' types are.
 func TestIngest_NoRecords(t *testing.T) {

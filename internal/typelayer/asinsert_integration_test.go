@@ -360,7 +360,7 @@ func asFirstValues(t *testing.T, tbl *Table, format Format, sent, lines string, 
 			require.NoError(t, dec.Decode(&record))
 			values = append(values, string(record))
 		}
-	} else if records, _ := fieldRows(format, []byte(sent)); format == FormatCSV || format == FormatTSV {
+	} else if records := fieldRows(format, []byte(sent)); format == FormatCSV || format == FormatTSV {
 		for _, record := range records {
 			for _, field := range record {
 				values = append(values, field.text)

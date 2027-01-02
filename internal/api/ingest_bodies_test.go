@@ -139,9 +139,6 @@ func TestIngest_ShortUUIDRefusesTheBody(t *testing.T) {
 		{"a header=present CSV body", "pings", "text/csv; header=present", "id,page,n\nzzz,/a,1\n" + testUUID + ",/b,2\n" + testUUID + ",/c,3\n"},
 		{"a TSV body", "pings", "text/tab-separated-values", "zzz\t/a\t1\n" + testUUID + "\t/b\t2\n" + testUUID + "\t/c\t3\n"},
 		{"a byte-order-marked CSV body", "pings", "text/csv", utf8BOMString + "zzz,/a,1\n" + testUUID + ",/b,2\n" + testUUID + ",/c,3\n"},
-		// A String first column keeps the mark, so ClickHouse reads this
-		// names line as a record whose id is `id`.
-		{"a byte-order-marked header a String-first table reads as a record", "visits", "text/csv", utf8BOMString + "page,id\n/a," + testUUID + "\n/b," + testUUID + "\n"},
 		{"a single object", "visits", "application/json", `{"page":"/a","id":"x"}`},
 		{"a single object with objects after it", "visits", "application/json", `{"page":"/a","id":"x"} {"page":"/b"} {"page":"/c"}`},
 	} {
@@ -181,11 +178,9 @@ func TestIngest_CleanBodiesAnswerEveryRecord(t *testing.T) {
 		{"CRLF line endings", "pings", "text/csv; header=absent", u + ",/a,1\r\n" + u + ",/b,2\r\n", 2},
 		{"LF CR line endings", "pings", "text/csv; header=absent", u + ",/a,1\n\r" + u + ",/b,2\n\r", 2},
 		{"LF CR line endings after a detected header", "pings", "text/csv", "id,page,n\n\r" + u + ",/a,1\n\r" + u + ",/b,2\n\r", 2},
-		// ClickHouse skips a leading byte order mark before a UUID or
-		// DateTime first column, so the names line after it is a header.
-		{"a byte order mark before a detected header", "pings", "text/csv", utf8BOMString + "id,page,n\n" + u + ",/a,1\n" + u + ",/b,2\n", 2},
-		{"a byte order mark before a DateTime-first header", "stamps", "text/csv", utf8BOMString + "ts,page\n2024-01-01 00:00:00,/a\n2024-01-02 00:00:00,/b\n", 2},
-		{"a byte order mark before a detected TSV header", "pings", "text/tab-separated-values", utf8BOMString + "id\tpage\tn\n" + u + "\t/a\t1\n" + u + "\t/b\t2\n", 2},
+		{"a byte order mark before a header", "pings", "text/csv; header=present", utf8BOMString + "id,page,n\n" + u + ",/a,1\n" + u + ",/b,2\n", 2},
+		{"a byte order mark before a DateTime-first header", "stamps", "text/csv; header=present", utf8BOMString + "ts,page\n2024-01-01 00:00:00,/a\n2024-01-02 00:00:00,/b\n", 2},
+		{"a byte order mark before a TSV header", "pings", "text/tab-separated-values; header=present", utf8BOMString + "id\tpage\tn\n" + u + "\t/a\t1\n" + u + "\t/b\t2\n", 2},
 		{"a byte order mark before a quoted newline", "visits", "text/csv; header=present", utf8BOMString + "\"page\",id\n\"/a\nx\"," + u + "\n/b," + u + "\n", 2},
 		{"a byte order mark before a header=absent body", "pings", "text/csv; header=absent", utf8BOMString + u + ",/a,1\n" + u + ",/b,2\n", 2},
 		{"a byte order mark before an NDJSON body", "pings", "application/x-ndjson", utf8BOMString + "{\"page\":\"/a\"}\n{\"page\":\"/b\"}\n", 2},
@@ -202,6 +197,32 @@ func TestIngest_CleanBodiesAnswerEveryRecord(t *testing.T) {
 			assert.Equal(t, tt.total, resp.Total)
 			assert.Equal(t, tt.total, resp.Succeeded)
 			assert.Len(t, pub.Messages, tt.total)
+		})
+	}
+}
+
+// TestIngest_MarkBeforeADetectedHeader: whether ClickHouse takes a byte order mark for the
+// start of the first name depends on the table, so the client has to say that there is a
+// header, and the answer tells it how.
+func TestIngest_MarkBeforeADetectedHeader(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct{ name, table, contentType, body string }{
+		{"CSV", "pings", "text/csv", "id,page,n\n" + testUUID + ",/a,1\n"},
+		{"CSV, names in quotes", "pings", "text/csv", `"id","page"` + "\n" + testUUID + ",/a\n"},
+		{"CSV, a String first", "visits", "text/csv", "page,id\n/a," + testUUID + "\n"},
+		{"TSV", "pings", "text/tab-separated-values", "id\tpage\tn\n" + testUUID + "\t/a\t1\n"},
+		{"the header alone", "pings", "text/csv", "id,page,n\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			pub := &testutil.MockPublisher{}
+			h := newTestIngestHandler(t, uuidRegistry(t), pub)
+			w := httptest.NewRecorder()
+			h.Handle(w, withTenant(rawIngestRequest(t, tt.table, tt.contentType, utf8BOMString+tt.body)))
+
+			assert.Equal(t, http.StatusUnprocessableEntity, w.Code, "body=%s", w.Body.String())
+			assert.Contains(t, w.Body.String(), "send header=present in its Content-Type")
+			assert.Empty(t, pub.Messages)
 		})
 	}
 }

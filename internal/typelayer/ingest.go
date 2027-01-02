@@ -444,6 +444,14 @@ type checkState struct {
 // of res, numbered after the base records earlier windows answered. A refusal
 // or a decline is the whole body's answer, whichever window it came from.
 func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *checkState, keep int) Batch {
+	if c.off > 0 && c.format != FormatJSONEachRow && misplaced(len(c.prefix), res) {
+		return Batch{Declined: fmt.Sprintf("chtypes did not read record %d where the part before it ended", c.rows+1)}
+	}
+	// Before ClickHouse's own message: where it took the header for a record, that says
+	// nothing of the mark.
+	if c.off == 0 && t.markedHeader(c, win, res) {
+		return Batch{Declined: "the body begins with a byte order mark before its header: send header=present in its Content-Type"}
+	}
 	// Only a fully accepted batch exports bytes. Gate on the outcome, never on
 	// RowsPassed or ExportDeclined: older artifact builds (every 26.6 build)
 	// count the admitted rows of a rejected batch and leave ExportDeclined
@@ -486,6 +494,12 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 	if len(res.Rows) > 0 && !slices.Equal(res.ExportColumns, t.WireColumns) {
 		return Batch{Declined: "chtypes exported other columns than the table's wire columns"}
 	}
+	if c.off == 0 {
+		var unclear string
+		if c.header, unclear = t.headerOf(c, win, res); unclear != "" {
+			return Batch{Declined: fmt.Sprintf("the header does not name a column plainly: %.200s", unclear)}
+		}
+	}
 	out := Batch{Rows: make([]RowVerdict, keep), Columns: res.ExportColumns}
 	if keep == 0 {
 		return out
@@ -495,7 +509,7 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 	}
 	c.rereads = 0
 	own := t.ownText(c, win, res, keep)
-	if err := t.markUnsent(c, win, len(res.Rows), t.withInference(c.settings(), false), out); err != nil {
+	if err := t.markUnsent(c, win, res, t.withInference(c.settings(), false), out); err != nil {
 		return Batch{Declined: c.unsentCause(err)}
 	}
 	cmp := t.comparison(c, win, res, own)

@@ -62,7 +62,7 @@ func (t *Table) comparison(c *cursor, win []byte, res chtypes.BatchResult, own [
 	if c.format == FormatJSONEachRow || len(t.c.source.typed)+len(t.c.source.jsons) == 0 {
 		return cmp
 	}
-	cmp.format, cmp.fields = separated(c.format), t.fieldNames(c, win, res)
+	cmp.format, cmp.fields = separated(c.format), t.fieldNames(c)
 	for _, col := range t.c.desc {
 		cmp.defaults[col.Name] = col.DefaultKind != ""
 	}
@@ -522,8 +522,9 @@ func (cmp *typeComparison) read(schema *chtypes.Schema, format Format, body []by
 		settings = cmp.table.apart(cmp.cursor.later, records)
 	}
 	settings["input_format_csv_detect_header"], settings["input_format_tsv_detect_header"] = "0", "0" // sent leaves it out
+	lead := 0
 	if format == FormatTSV {
-		body, settings = cmp.table.underHeader(body, columns, settings)
+		body, settings, lead = cmp.table.underHeader(body, columns, settings)
 	}
 	if cmp.texts {
 		settings["input_format_try_infer_dates"], settings["input_format_try_infer_datetimes"] = "0", "0"
@@ -535,7 +536,7 @@ func (cmp *typeComparison) read(schema *chtypes.Schema, format Format, body []by
 		opts = append(opts, chtypes.WithMemoryLimit(wholeMemory))
 	}
 	res, err := schema.Rows(format, body, opts...)
-	if err != nil || !exportedAll(res, records) {
+	if err != nil || !exportedAll(res, records) || lead > 0 && misplaced(lead, res) {
 		return chtypes.BatchResult{}
 	}
 	return res

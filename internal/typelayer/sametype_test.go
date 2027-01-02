@@ -437,7 +437,7 @@ func TestTakeOwn_UnknownFields(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, tbl.takeOwn(c, nil, &insertRow{judged: []byte(`[{"a":1}]`)}, nil), "cannot be told apart", "%v", format)
 	}
-	for _, record := range [][]textField{{{}, {"x", false}}, {{}, {"", true}}, {{}, {}, {}}} {
+	for _, record := range [][]textField{{{}, {text: "x"}}, {{}, {quoted: true}}, {{}, {}, {}}} {
 		assert.Nil(t, tbl.c.source.columnsOf(FormatCSV, []string{"j"}, record), "%v", record)
 	}
 	assert.Nil(t, tbl.c.source.columnsOf(FormatTSV, []string{"j"}, make([]textField, 2)))

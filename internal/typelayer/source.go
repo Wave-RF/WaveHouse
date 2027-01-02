@@ -648,17 +648,23 @@ func parts[T any](some []T, size func(T) int) iter.Seq[[]T] {
 // judgeApart is judgeAlone for the records some names, in one call. Where it is false,
 // one of them was not accepted there, and out is as it was.
 func (t *Table) judgeApart(c *cursor, win []byte, res chtypes.BatchResult, some []int, cmp *typeComparison, chk *checkState, out Batch) bool {
-	body, base := slices.Clone(headOf(c.format, win, res, t.c.desc)), c.settings()
-	headed := len(body) > 0
+	var body []byte
+	base := c.settings()
+	if c.header != nil {
+		if body = slices.Clone(c.header.again); body == nil {
+			return false
+		}
+	}
+	lead := len(body)
 	for _, i := range some {
 		if body = append(body, inputOf(win, res.Rows[i])...); body[len(body)-1] != '\n' {
 			body = append(body, '\n')
 		}
 	}
-	if !headed {
+	if c.header == nil {
 		base = c.later // which takes no record for a header
 		if c.format == FormatTSV {
-			body, base = t.underHeader(body, t.listedColumns(c.format), base)
+			body, base, lead = t.underHeader(body, t.listedColumns(c.format), base)
 		}
 	}
 	settings := t.apart(base, len(some))
@@ -669,6 +675,9 @@ func (t *Table) judgeApart(c *cursor, win []byte, res chtypes.BatchResult, some 
 			return false
 		}
 		hashes = nil
+	}
+	if c.format != FormatJSONEachRow && misplaced(lead, read) {
+		return false
 	}
 	for n, row := range hashes {
 		cmp.judged[some[n]] = row
@@ -683,7 +692,7 @@ func (t *Table) judgeApart(c *cursor, win []byte, res chtypes.BatchResult, some 
 			ask.Rows[n] = out.Rows[i]
 		}
 	}
-	err := t.markUnsent(c, body, len(some), settings, ask)
+	err := t.markUnsent(c, body, read, settings, ask)
 	for n, i := range some {
 		switch {
 		case ask.Rows[n].Line == nil:
@@ -1051,10 +1060,10 @@ func (t *Table) ownText(c *cursor, win []byte, res chtypes.BatchResult, keep int
 		}
 		return own
 	}
-	format, names := separated(c.format), t.fieldNames(c, win, res)
+	format, names := separated(c.format), t.fieldNames(c)
 	for i := range own {
 		record := inputOf(win, res.Rows[i])
-		lines, _ := fieldRows(format, record)
+		lines := fieldRows(format, record)
 		if len(names) == 1 && len(lines) == 0 && record != nil {
 			lines = [][]textField{{{}}}
 		}
@@ -1117,18 +1126,11 @@ func (m *sourceColumns) columnsOf(format Format, names []string, record []textFi
 	return columns
 }
 
-// fieldNames is the columns that the fields of a CSV or TSV record are for, as the
-// header before the records of win names them or else in the table's order.
-func (t *Table) fieldNames(c *cursor, win []byte, res chtypes.BatchResult) []string {
-	if first := res.Rows[0].InputSpan; first != nil {
-		head := bytes.TrimPrefix(win[:min(offset(first.Off), len(win))], []byte("\xEF\xBB\xBF"))
-		if header, _ := headerRows(separated(c.format), head); len(header) > 0 {
-			names := t.names(c.format)
-			for i, name := range header[0] {
-				header[0][i] = names.of(name)
-			}
-			return header[0]
-		}
+// fieldNames is the columns that the fields of a CSV or TSV record are for, as the body's
+// header names them or else in the table's order.
+func (t *Table) fieldNames(c *cursor) []string {
+	if c.header != nil {
+		return c.header.columns
 	}
 	return t.listedColumns(c.format)
 }
