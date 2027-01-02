@@ -1001,7 +1001,7 @@ func (t *Table) unreadColumn(c *cursor, cells []json.RawMessage) string {
 		}
 		c.naming++
 		only := []chtypes.RowsOption{chtypes.WithColumns([]string{name})}
-		res, err := exportFrom(t.c.schema, chtypes.JSONCompactEachRow, slices.Concat([]byte("["), cells[i], []byte("]")), t.withInference(c.later, true), only, nil)
+		res, err := exportFrom(t.c, chtypes.JSONCompactEachRow, slices.Concat([]byte("["), cells[i], []byte("]")), t.withInference(c.later, true), only, nil)
 		if err == nil && res.Outcome == chtypes.Rejected {
 			return t.columnName(name)
 		}
@@ -1056,7 +1056,7 @@ func (t *Table) readBlock(rows []*insertRow, some []int, settings map[string]str
 		}
 		cmp = nil // the next call is not tried twice either
 		// No column list: it is the wire columns, and naming them costs more than the parse.
-		return exportFrom(t.c.schema, chtypes.JSONCompactEachRow, body, settings, nil, filter)
+		return exportFrom(t.c, chtypes.JSONCompactEachRow, body, settings, nil, filter)
 	}, func(i int, res chtypes.BatchResult, n int) {
 		if hashes != nil {
 			cmp.stores[rows[some[i]].at] = hashes[n]

@@ -701,7 +701,7 @@ func TestIngest_UnsentIDOfARecordThatPassesAlone(t *testing.T) {
 			require.NoError(t, err)
 			defer tbl.Release()
 			for want, settings := range map[string]map[string]string{"string": tbl.withInference(InsertSettings(), false), "time": tbl.withInference(InsertSettings(), true)} {
-				res, err := exportFrom(tbl.c.schema, FormatJSONEachRow, []byte(`{`+at+"}\n"), settings, nil, nil)
+				res, err := exportFrom(tbl.c, FormatJSONEachRow, []byte(`{`+at+"}\n"), settings, nil, nil)
 				require.NoError(t, err, name)
 				require.Contains(t, string(span(res, 0)), `"`+want+`"`, "%s: the record no longer shows what this test is about", name)
 			}

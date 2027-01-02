@@ -396,7 +396,7 @@ func TestIngest_DefaultIsKeptOrRefused(t *testing.T) {
 				continue
 			}
 			tbl := tableOf(t, eng, who, table.Name)
-			res, err := exportFrom(tbl.c.schema, chtypes.JSONCompactEachRow, b.Rows[0].Line, tbl.withInference(InsertSettings(), true), nil, nil)
+			res, err := exportFrom(tbl.c, chtypes.JSONCompactEachRow, b.Rows[0].Line, tbl.withInference(InsertSettings(), true), nil, nil)
 			require.NoError(t, err, what)
 			require.Equal(t, chtypes.Accepted, res.Outcome, what)
 			assert.JSONEq(t, string(b.Rows[0].Line), string(span(res, 0)), "%s: stored as shown", what)

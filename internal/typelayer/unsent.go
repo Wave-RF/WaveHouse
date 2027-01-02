@@ -123,12 +123,12 @@ func (t *Table) readAgain(c *cursor, ask *UnsentColumn, n int, win []byte, res c
 	listed := slices.Concat(limits, []chtypes.RowsOption{chtypes.WithColumns(t.listedColumns(c.format))})
 	var err error
 	for _, from := range []struct {
-		schema func() *chtypes.Schema
+		schema func() *compiled
 		insert []chtypes.RowsOption
 	}{
-		{func() *chtypes.Schema { return t.c.alone.schema("") }, listed},
-		{func() *chtypes.Schema { return t.c.schema }, append(t.insertOptions(c.format), limits...)},
-		{func() *chtypes.Schema { return t.c.alone.schema(ask.Name) }, listed},
+		{func() *compiled { return t.c.alone.schema("") }, listed},
+		{func() *compiled { return t.c }, append(t.insertOptions(c.format), limits...)},
+		{func() *compiled { return t.c.alone.schema(ask.Name) }, listed},
 	} {
 		schema := from.schema()
 		if schema == nil {
@@ -186,7 +186,7 @@ type lazyTable struct {
 // of the insertable ones' types only for ""; nil when it does not compile. It is
 // compiled when first asked for, on the server handle the table itself compiled
 // on, which outlives it. The caller holds the table's lock.
-func (a *alone) schema(unread string) *chtypes.Schema {
+func (a *alone) schema(unread string) *compiled {
 	v, _ := a.tables.LoadOrStore(unread, &lazyTable{})
 	return a.lazy(v.(*lazyTable), func() []colDecl {
 		if unread == "" {
@@ -202,12 +202,9 @@ func (a *alone) schema(unread string) *chtypes.Schema {
 }
 
 // lazy is l's table, of the columns that cols returns.
-func (a *alone) lazy(l *lazyTable, cols func() []colDecl) *chtypes.Schema {
+func (a *alone) lazy(l *lazyTable, cols func() []colDecl) *compiled {
 	l.once.Do(func() { l.c, _ = a.compile(cols()) })
-	if l.c == nil {
-		return nil
-	}
-	return l.c.schema
+	return l.c
 }
 
 func (a *alone) close() {
@@ -249,7 +246,7 @@ func (t *Table) unlikelyStored(ask *UnsentColumn) (stored [2]string, err error) 
 	settings = t.withInference(settings, true)
 	for n := range stored {
 		value, _ := unlikely(ask.Type, asJSON, n)
-		read, err := exportFrom(column.schema, FormatJSONEachRow, []byte(`{}`), settings,
+		read, err := exportFrom(column, FormatJSONEachRow, []byte(`{}`), settings,
 			[]chtypes.RowsOption{chtypes.WithColumnDefaults([]chtypes.ColumnDefault{{Name: ask.Name, Value: value}})}, nil)
 		if err != nil {
 			return stored, err
@@ -417,7 +414,7 @@ func quoteIn(value string, as spelling, text bool) string {
 	case as == asJSON && text:
 		return jsonString(value)
 	case as == asQuoted && text:
-		return `'` + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(value) + `'`
+		return stringLiteral(value)
 	}
 	return value
 }

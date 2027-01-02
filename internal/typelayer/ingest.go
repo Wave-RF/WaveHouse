@@ -27,6 +27,7 @@ import (
 func InsertSettings() map[string]string {
 	settings := tableSettings()
 	maps.Copy(settings, inferenceSettings)
+	maps.Copy(settings, exportSettings)
 	return settings
 }
 
@@ -361,7 +362,7 @@ func (b *Batch) merge(w Batch) bool {
 // options and the check filter, if there is one.
 func (t *Table) parse(c *cursor, win []byte, settings map[string]string, chk *checkState) (chtypes.BatchResult, error) {
 	insert := t.parseOptions(c)
-	res, err := exportFrom(t.c.schema, c.format, win, settings, insert, chk.filter)
+	res, err := exportFrom(t.c, c.format, win, settings, insert, chk.filter)
 	if _, misuse := errors.AsType[*chtypes.UsageError](err); misuse && chk.filter != nil {
 		// The cached filter was evicted and closed between lookup and use,
 		// which chtypes refuses before reading the body. Fail the checks
@@ -369,7 +370,7 @@ func (t *Table) parse(c *cursor, win []byte, settings map[string]string, chk *ch
 		// error would come back the same from a second parse of the body. The
 		// window can have rows by now (judgeAlone), which stored still holds for.
 		*chk = checkState{uniform: ReasonDecline, cause: "the check's filter was closed before the parse", stored: chk.stored}
-		res, err = exportFrom(t.c.schema, c.format, win, settings, insert, nil)
+		res, err = exportFrom(t.c, c.format, win, settings, insert, nil)
 	}
 	if err != nil && callRefused(err) && t.role != nil && len(t.role.defaults) > 0 {
 		// A view's other options were checked when it was built, so a call
@@ -478,7 +479,7 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 	// Accepted but withheld (the full-arity guard, a serialization failure):
 	// nothing can be forwarded, whatever the per-row detail says.
 	if res.ExportDeclined != "" {
-		return Batch{Declined: "the export was withheld, " + declineID(res.Outcome, res.ExportDeclinedReason, 0)}
+		return Batch{Declined: "the export was withheld, " + declineID(res.Outcome, res.ExportDeclinedReason, res.ErrCode)}
 	}
 	// A setting the call asked for that the library declined, named at the
 	// batch level, declines the body even when no row carries it.
@@ -680,20 +681,6 @@ func (t *Table) checkFilter(checks []Predicate) *checkState {
 
 // leanDocs asks a batch for its verdicts and exported bytes only.
 const leanDocs = chtypes.DocFlags(0)
-
-// exportFrom is the one parse, with insert as its column list and insert options
-// (insertOptions).
-func exportFrom(schema *chtypes.Schema, format Format, body []byte, settings map[string]string, insert []chtypes.RowsOption, f *chtypes.Filter) (chtypes.BatchResult, error) {
-	opts := append([]chtypes.RowsOption{
-		chtypes.WithSettings(settings),
-		chtypes.WithExport(chtypes.JSONCompactEachRow),
-		chtypes.WithDocFlags(leanDocs),
-	}, insert...)
-	if f != nil {
-		opts = append(opts, chtypes.WithRowFilter(f))
-	}
-	return schema.Rows(format, body, opts...)
-}
 
 // rowVerdict maps one chtypes RowResult: the outcome first, then the filter's
 // verdict. A setting the library does not support declines the row through its

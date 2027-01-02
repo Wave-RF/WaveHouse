@@ -73,7 +73,7 @@ func TestIngest_StoredAsTheBodyWouldBe(t *testing.T) {
 	onEachLine(t, columns, func(t *testing.T, eng *Engine, _ string) {
 		tbl := tableOf(t, eng, tenant.Default, "src")
 		shown, _ := parseSettings(FormatJSONEachRow, IngestOptions{})
-		maps.Copy(shown, InsertSettings())
+		maps.Copy(shown, inferenceSettings)
 		// stored is what one INSERT of body stores in column, types and all.
 		stored := func(format Format, column, body string) string {
 			res, err := tbl.c.schema.Insert(format, []byte(body), chtypes.Native, chtypes.WithSettings(InsertSettings()), chtypes.WithColumns([]string{column}))
@@ -100,7 +100,7 @@ func TestIngest_StoredAsTheBodyWouldBe(t *testing.T) {
 					require.Equal(t, names, b.Columns)
 					line := fmt.Sprintf("[%s]", tbl.cells(storedLine(t, names, b.Rows[0]))[i])
 					assert.Equal(t, own, stored(chtypes.JSONCompactEachRow, column, line), "%s goes as %s", record, line)
-					res, err := exportFrom(tbl.c.schema, FormatJSONEachRow, []byte(record), shown, nil, nil)
+					res, err := exportFrom(tbl.c, FormatJSONEachRow, []byte(record), shown, nil, nil)
 					require.NoError(t, err)
 					assert.Equal(t, string(tbl.cells(span(res, 0))[i]), string(tbl.cells(b.Rows[0].Line)[i]), "the event of %s", record)
 					rows = append(rows, row{record, line})
@@ -440,7 +440,7 @@ func (as *asInserted) native(format Format, body string) string {
 // they have no text of the client's.
 func (as *asInserted) exported(format Format, body string) string {
 	shown, _ := parseSettings(format, IngestOptions{})
-	res, err := exportFrom(as.tbl.c.schema, format, []byte(body), as.tbl.withInference(shown, true), nil, nil)
+	res, err := exportFrom(as.tbl.c, format, []byte(body), as.tbl.withInference(shown, true), nil, nil)
 	require.NoError(as.t, err)
 	return string(res.Payload)
 }

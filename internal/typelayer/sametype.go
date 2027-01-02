@@ -17,12 +17,12 @@ import (
 type typeComparison struct {
 	table   *Table
 	cursor  *cursor
-	schema  *chtypes.Schema // the table's columns, without their expressions
-	format  Format          // of what the client sent
-	fields  []string        // the columns that are in it
-	apart   bool            // the rows were judged by themselves, and are read so
-	texts   bool            // they are read without looking for dates in a text
-	columns []string        // the ones to compare
+	schema  *compiled // the table's columns, without their expressions
+	format  Format    // of what the client sent
+	fields  []string  // the columns that are in it
+	apart   bool      // the rows were judged by themselves, and are read so
+	texts   bool      // they are read without looking for dates in a text
+	columns []string  // the ones to compare
 
 	win      []byte // the records, and their answer
 	res      chtypes.BatchResult
@@ -94,7 +94,7 @@ func (cmp *typeComparison) withHashes(format Format, body []byte, settings map[s
 	if format != FormatCSVWithNames && format != FormatTSVWithNames && (format == chtypes.JSONCompactEachRow || t.columnList(format) == nil) {
 		insert = append(insert, chtypes.WithColumns(t.WireColumns)) // not the hashes
 	}
-	res, err := exportFrom(on.schema, format, body, settings, insert, nil)
+	res, err := exportFrom(on, format, body, settings, insert, nil)
 	n := len(t.WireColumns)
 	if err != nil || !exportedAll(res, len(res.Rows)) || len(res.ExportColumns) < n || !slices.Equal(res.ExportColumns[:n], t.WireColumns) {
 		return chtypes.BatchResult{}, nil
@@ -308,7 +308,7 @@ func (cmp *typeComparison) hashed(rows []typedRow) []told {
 
 // withHash is the cells of rows with their hashes: from known, the calls that have read all
 // of them before, or from a call of read. It is nil when ClickHouse does not read one.
-func (cmp *typeComparison) withHash(rows []typedRow, known map[int]hashedRow, read func(*chtypes.Schema, []typedRow, Format) chtypes.BatchResult) []map[string]json.RawMessage {
+func (cmp *typeComparison) withHash(rows []typedRow, known map[int]hashedRow, read func(*compiled, []typedRow, Format) chtypes.BatchResult) []map[string]json.RawMessage {
 	out := make([]map[string]json.RawMessage, len(rows))
 	if !slices.ContainsFunc(rows, func(row typedRow) bool { return known[row.at].line == nil }) {
 		for i, row := range rows {
@@ -481,7 +481,7 @@ func otherType(what string) RowVerdict {
 }
 
 // sent reads what the client sent of rows, a record as the window was read.
-func (cmp *typeComparison) sent(schema *chtypes.Schema, rows []typedRow, export Format) chtypes.BatchResult {
+func (cmp *typeComparison) sent(schema *compiled, rows []typedRow, export Format) chtypes.BatchResult {
 	var body []byte
 	starts := make([]int, len(rows))
 	for i, row := range rows {
@@ -491,7 +491,7 @@ func (cmp *typeComparison) sent(schema *chtypes.Schema, rows []typedRow, export 
 }
 
 // stored reads the cells of rows as the INSERT will.
-func (cmp *typeComparison) stored(schema *chtypes.Schema, rows []typedRow, export Format) chtypes.BatchResult {
+func (cmp *typeComparison) stored(schema *compiled, rows []typedRow, export Format) chtypes.BatchResult {
 	lines := make([][]json.RawMessage, len(rows))
 	for i, row := range rows {
 		lines[i] = row.stored
@@ -513,7 +513,7 @@ func encodeRows(rows [][]json.RawMessage) (body []byte) {
 
 // read is an empty result when ClickHouse did not take every record of body, each where starts
 // has it.
-func (cmp *typeComparison) read(schema *chtypes.Schema, format Format, body []byte, records int, columns []string, export Format, starts ...int) chtypes.BatchResult {
+func (cmp *typeComparison) read(schema *compiled, format Format, body []byte, records int, columns []string, export Format, starts ...int) chtypes.BatchResult {
 	if schema == nil {
 		return chtypes.BatchResult{}
 	}
@@ -528,13 +528,20 @@ func (cmp *typeComparison) read(schema *chtypes.Schema, format Format, body []by
 	if cmp.texts {
 		settings["input_format_try_infer_dates"], settings["input_format_try_infer_datetimes"] = "0", "0"
 	}
-	opts := []chtypes.RowsOption{
-		chtypes.WithSettings(settings), chtypes.WithColumns(columns), chtypes.WithExport(export), chtypes.WithDocFlags(leanDocs),
-	}
+	insert := []chtypes.RowsOption{chtypes.WithColumns(columns)}
 	if cmp.cursor.whole {
-		opts = append(opts, chtypes.WithMemoryLimit(wholeMemory))
+		insert = append(insert, chtypes.WithMemoryLimit(wholeMemory))
 	}
-	res, err := schema.Rows(format, body, opts...)
+	var res chtypes.BatchResult
+	var err error
+	if export == chtypes.Native {
+		if cmp.table.c.written != nil { // as the rows were judged
+			maps.Copy(settings, exportSettings)
+		}
+		res, err = previewRows(schema.schema, format, body, settings, export, insert)
+	} else {
+		res, err = exportFrom(schema, format, body, settings, insert, nil)
+	}
 	if err != nil || !exportedAll(res, records) || misplaced(res, starts...) {
 		return chtypes.BatchResult{}
 	}
@@ -561,7 +568,7 @@ func cellsByName(line []byte, columns []string) map[string]json.RawMessage {
 
 // typedOnly is the table with the types of the typed columns, and with the others as
 // ones that are read and not kept; nil when it does not compile. See schema.
-func (a *alone) typedOnly(typed map[string]bool) *chtypes.Schema {
+func (a *alone) typedOnly(typed map[string]bool) *compiled {
 	return a.lazy(&a.typed, func() []colDecl {
 		cols := typesOnly(a.cols)
 		for i, c := range cols {
@@ -576,7 +583,7 @@ func (a *alone) typedOnly(typed map[string]bool) *chtypes.Schema {
 // hashes is typedOnly with a column after each typed one, and each JSON, that has the hash
 // of its value, in which the types of all that it holds count, but for those of one value
 // whose bytes are the same: an Int64 and a UInt64, or a type and its Nullable.
-func (a *alone) hashes(src *sourceColumns) *chtypes.Schema {
+func (a *alone) hashes(src *sourceColumns) *compiled {
 	return a.lazy(&a.hashed, func() (cols []colDecl) {
 		for _, c := range typesOnly(a.cols) {
 			if !src.typed[c.Name] && !src.jsons[c.Name] {

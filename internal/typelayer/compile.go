@@ -85,6 +85,7 @@ var probeSettings = func() map[string]string {
 // about as well as a handle per goroutine (Wave-RF/chtypes#480).
 type compiled struct {
 	schema  *chtypes.Schema
+	written *chtypes.Schema // the wire columns' types where rows are judged and written in two calls (exportFrom), else nil
 	filters *filterCache
 	desc    []chtypes.Column
 	alone   alone
@@ -108,11 +109,23 @@ func compileStatement(lib *chtypes.Library, srv *chtypes.Server, stmt string) (*
 		_ = s.Close()
 		return nil, fmt.Errorf("cannot describe the compiled table: %w", err)
 	}
-	return &compiled{
+	c := &compiled{
 		schema: s, filters: newFilterCache(filterCacheSize), desc: d.Columns,
 		source: newSourceColumns(lib.BuildInfo().ClickHouseVersion, d.Columns),
-		stmt:   stmt, compile: func(stmt string) (*compiled, error) { return compileStatement(lib, srv, stmt) },
-	}, nil
+		stmt:   stmt,
+	}
+	c.compile = func(stmt string) (*compiled, error) {
+		made, err := compileStatement(lib, srv, stmt)
+		if err != nil {
+			return nil, err
+		}
+		made, cause := made.writtenAs(c, lib, srv)
+		if made == nil {
+			return nil, errors.New(cause)
+		}
+		return made, nil
+	}
+	return c, nil
 }
 
 // withHashes is the table with a column after its own for each typed one, the hash of its
@@ -181,14 +194,18 @@ func compileSchema(id tenant.ID, lib *chtypes.Library, srv *chtypes.Server, ts *
 		} else if !masked {
 			c, err := compileStatement(lib, srv, ts.DDL)
 			if err == nil {
-				return c, ""
+				return c.withWritten(lib, srv)
 			}
 			cause = definitionCause(err)
 		}
 		slog.Warn("chtypes could not compile the table's own definition; compiling its columns on a neutral engine, without its engine, keys, partition, indices, CHECKs or TTL",
 			"tenant", id, "table", ts.Name, "cause", cause)
 	}
-	return compileColumns(lib, srv, cols)
+	c, cause := compileColumns(lib, srv, cols)
+	if c == nil {
+		return nil, cause
+	}
+	return c.withWritten(lib, srv)
 }
 
 // maskedValue is how the server spells a secret in the definitions it
@@ -272,4 +289,7 @@ func (c *compiled) close() {
 	c.hashed.c.close()
 	c.filters.closeAll()
 	_ = c.schema.Close()
+	if c.written != nil {
+		_ = c.written.Close()
+	}
 }

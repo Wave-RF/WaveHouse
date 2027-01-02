@@ -44,7 +44,7 @@ const objectsSetting = "input_format_json_try_infer_named_tuples_from_objects"
 func contrarySettings() map[string]string {
 	settings := typelayer.InsertSettings()
 	for name, value := range settings {
-		settings[name] = map[string]string{"0": "1", "best_effort": "basic", "ignore": "throw"}[value]
+		settings[name] = map[string]string{"0": "1", "best_effort": "basic", "ignore": "throw", "simple": "iso"}[value]
 		if settings[name] == "" {
 			settings[name] = "0"
 		}
@@ -158,7 +158,7 @@ func TestIngest_ProfileChangesNoStoredValue(t *testing.T) {
 	t.Parallel()
 	stored := map[string]string{}
 	for _, user := range []string{testCHUser, contraryUser, fixedUser} {
-		table := createTable(t, "id UInt32, "+inferredColumns, "ORDER BY id")
+		table := createTable(t, "id UInt32, "+inferredColumns+", x String MATERIALIZED toJSONString((toDateTime(id), 'a/b', f / 0))", "ORDER BY id")
 		w := startIsolationWorkerAs(t, user)
 		msgs := inferredMessages(t, table)
 		for _, m := range msgs {
@@ -167,7 +167,7 @@ func TestIngest_ProfileChangesNoStoredValue(t *testing.T) {
 		requireSettled(t, msgs)
 		require.Empty(t, w.queue.Published(), "%s: no row is parked", user)
 		stored[user] = string(rowFilterCH(t, http.MethodPost, url.Values{},
-			strings.NewReader("SELECT id, "+inferredShown+" FROM "+table+" ORDER BY id FORMAT TSV")))
+			strings.NewReader("SELECT id, "+inferredShown+", x FROM "+table+" ORDER BY id FORMAT TSV")))
 	}
 	require.Equal(t, len(inferredRows), strings.Count(stored[testCHUser], "\n"))
 	assert.Equal(t, stored[testCHUser], stored[contraryUser])

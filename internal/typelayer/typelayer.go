@@ -594,7 +594,14 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 		}
 		if p.cause == "" {
 			p.c.alone.cols, p.c.alone.probing = decl, readsProbing
-			p.c.alone.compile = func(cols []colDecl) (*compiled, string) { return compileColumns(lib, srv, cols) }
+			table := p.c
+			table.alone.compile = func(cols []colDecl) (*compiled, string) {
+				c, cause := compileColumns(lib, srv, cols)
+				if c == nil {
+					return nil, cause
+				}
+				return c.writtenAs(table, lib, srv)
+			}
 			p.c.alone.reads = func(cols []colDecl, name string) bool {
 				return readBy(lib, srv, cols, name, "DEFAULT", "MATERIALIZED", "ALIAS")
 			}
