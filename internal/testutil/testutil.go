@@ -29,7 +29,8 @@ import (
 // The registry holds schemas rebuilt from those rows (Name, Type, HasDefault,
 // DefaultKind, DefaultExpression, Position, DDL, ReadsFrom; IsNullable derived from the
 // type string), not the caller's structs. A DDL that begins with CREATE VIEW or CREATE
-// MATERIALIZED VIEW makes the table a view, and one with ENGINE = Merge( a Merge table.
+// MATERIALIZED VIEW makes the table a view, one that begins with CREATE DICTIONARY a
+// dictionary, and one with ENGINE = Merge(, Dictionary( or GenerateRandom( a table of it.
 func NewTestSchemaRegistry(t testing.TB, tables []*discovery.TableSchema) *discovery.SchemaRegistry {
 	t.Helper()
 	conn := &schemaConn{tables: tables}

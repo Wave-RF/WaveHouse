@@ -62,7 +62,7 @@ if err := sub.Err(); err != nil {
   </TabItem>
 </Tabs>
 
-**An unknown or misspelled table is not an error.** The server accepts the stream and matches no events, so the stream stays live and silent in both SDKs. Check the table first, with its [schema](/sdk/admin#schema) or a one-row query, if a typo is possible. An empty table name is refused: by the server with a terminal `400` in TypeScript, and by `Subscribe` before anything is sent in Go.
+**An unknown or misspelled table is not an error.** The server accepts the stream and matches no events, so the stream stays live and silent in both SDKs. Check the table first, with its [schema](/sdk/admin#schema) or a one-row query, if a typo is possible. A view or a `Merge` table passes both checks and still streams nothing: subscribe to the table that the records are written to. An empty table name is refused: by the server with a terminal `400` in TypeScript, and by `Subscribe` before anything is sent in Go.
 
 ## Consuming events
 
