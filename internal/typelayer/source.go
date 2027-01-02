@@ -1492,7 +1492,7 @@ func (d *declared) mark(cell []byte, leaves []jsonLeaf) {
 // column declares as ClickHouse exported it, the instant it read. The INSERT can read
 // another one from the client's text: a day without its year is this year's, whichever
 // that is by then, a number is a time under a setting of the INSERT's user, and one
-// without its zone is, in a JSON type, in the zone of the session that made the table.
+// without its zone is, in a JSON type, in the zone that the server holds the table in.
 // Where none is declared ClickHouse reads only a whole date as a time, and beside a text
 // it stores that as the client wrote it. An array or object that it read as a text goes
 // as that text when there is space in it, which EncodeCells would leave out, or when it

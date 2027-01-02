@@ -49,9 +49,13 @@ func tableSettings() map[string]string {
 // ClickHouse takes one type for a JSON path from all the rows it reads at once, so
 // "1.5" beside a date and time would be judged a date. That setting moves a table's
 // paths into its shared data, so the INSERT does not set it. To any other table they
-// all mean nothing, and take a third of a small body's parse.
+// all mean nothing, and take a third of a small body's parse. Every table gets the zone
+// of the tenant's user where its tables are in another (compiled.userTZ).
 func (t *Table) withInference(settings map[string]string, alone bool) map[string]string {
 	all := maps.Clone(settings)
+	if t.c.userTZ != "" {
+		all[zoneSetting] = t.c.userTZ
+	}
 	if len(t.c.source.texts) == 0 {
 		return all
 	}
@@ -65,6 +69,10 @@ func (t *Table) withInference(settings map[string]string, alone bool) map[string
 	}
 	return all
 }
+
+// zoneSetting is the zone that ClickHouse reads a time that names none in. The INSERT
+// does not set it: the profile of the tenant's user does.
+const zoneSetting = "session_timezone"
 
 const togetherSetting = "max_dynamic_subcolumns_in_json_type_parsing"
 
@@ -660,9 +668,7 @@ func (t *Table) checkFilter(checks []Predicate) *checkState {
 const leanDocs = chtypes.DocFlags(0)
 
 // exportFrom is the one parse, with insert as its column list and insert options
-// (insertOptions). It names no zone, so the body parses in the zone of the server
-// the schema compiled on: a session_timezone that changed timezone()'s answer would
-// be declined per row.
+// (insertOptions).
 func exportFrom(schema *chtypes.Schema, format Format, body []byte, settings map[string]string, insert []chtypes.RowsOption, f *chtypes.Filter) (chtypes.BatchResult, error) {
 	opts := append([]chtypes.RowsOption{
 		chtypes.WithSettings(settings),

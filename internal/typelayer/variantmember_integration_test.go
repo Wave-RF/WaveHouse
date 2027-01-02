@@ -62,19 +62,18 @@ func TestIntegration_TypeAVariantPicks(t *testing.T) {
 				for _, name := range []string{"direct", "stored"} {
 					ch.do(fmt.Sprintf("CREATE OR REPLACE TABLE %s%d (id UInt32, v %s) ENGINE = Memory", name, i, tt.typ), nil, nil)
 				}
-				schemas = append(schemas, ch.schema(fmt.Sprintf("stored%d", i)))
+				schema := ch.schema(fmt.Sprintf("stored%d", i))
+				schema.Timezone = strings.TrimSpace(ch.do("SELECT timezone()", settings, nil))
+				schemas = append(schemas, schema)
 			}
 			eng := testEngine(t)
-			eng.Bind(tenant.Default, strings.TrimSpace(ch.do("SELECT version()", nil, nil)), strings.TrimSpace(ch.do("SELECT timezone()", settings, nil)), schemas)
+			eng.Bind(tenant.Default, strings.TrimSpace(ch.do("SELECT version()", nil, nil)), strings.TrimSpace(ch.do("SELECT timezone()", nil, nil)), schemas)
 			for i, tt := range tests {
 				tbl := tableOf(t, eng, tenant.Default, fmt.Sprintf("stored%d", i))
 				sent := map[int]string{}
 				for id, text := range texts {
 					if strings.Contains(tt.in, "%s:") && text[0] != '"' {
 						continue // no key
-					}
-					if zone != "" && strings.HasPrefix(tt.typ, "JSON(") && strings.HasPrefix(text, `"20`) && !strings.Contains(text, "Z") && !strings.Contains(text, `\u005a`) {
-						continue // the INSERT reads it in the server's zone there, whatever the session's is
 					}
 					name := tt.typ + ": " + text
 					body := fmt.Sprintf(`{"id": %d, "v": `+tt.in+"}\n", id, text)

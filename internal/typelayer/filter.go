@@ -366,13 +366,17 @@ func (t *Table) filterFor(expr string, params map[string]string) (*chtypes.Filte
 }
 
 // compileFilter compiles one filter, a stream's row filter or an insert check:
-// nil and the error's code (callCode) when it will not compile. It names no
-// zone, so its WHERE runs in the zone of the server the schema compiled on. A
+// nil and the error's code (callCode) when it will not compile. Its WHERE reads a
+// time that names no zone as the tenant's user does, like a query of that user's. A
 // failure is a WARN, at most one a minute per table: a token's claim can cause
 // one (an empty string against a DateTime64), once for each value it takes.
 // Its message quotes that value, so neither the line nor the cause has it.
 func (t *Table) compileFilter(expr string, params map[string]string) (*chtypes.Filter, string) {
-	f, err := t.c.schema.CompileFilter(expr, chtypes.WithFilterParams(params))
+	opts := []chtypes.FilterOption{chtypes.WithFilterParams(params)}
+	if t.c.userTZ != "" {
+		opts = append(opts, chtypes.WithSessionTimezone(t.c.userTZ))
+	}
+	f, err := t.c.schema.CompileFilter(expr, opts...)
 	if err != nil {
 		base := t
 		if t.role != nil {

@@ -201,6 +201,26 @@ func TestIngest_UnsentColumnWithAnyDefault(t *testing.T) {
 	}
 }
 
+// TestIngest_UnsentTimeInTheUsersZone: a DEFAULT may store the very value the second read
+// gives a record without the column, whichever zone the user reads that value in.
+func TestIngest_UnsentTimeInTheUsersZone(t *testing.T) {
+	t.Parallel()
+	const typ = "DateTime"
+	first, _ := unlikely(typ, asQuoted, 0)
+	for _, zones := range [][2]string{{"UTC", "UTC"}, {"UTC", "Asia/Tokyo"}, {"Asia/Tokyo", "UTC"}} {
+		eng := testEngine(t)
+		eng.Bind("acme", testServerVersion, zones[0], []*discovery.TableSchema{{Name: "ids", Timezone: zones[1], Columns: []discovery.Column{
+			{Name: "id", Type: typ, Position: 1, HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: first},
+			{Name: "n", Type: "UInt32", Position: 2},
+		}}})
+		body := `{"n":1}` + "\n" + `{"n":2,"id":"2026-06-21 04:00:00"}` + "\n" + `{"n":3}` + "\n"
+		b, err := eng.IngestRole(t.Context(), "acme", "ids", RoleShape{}, FormatJSONEachRow, IngestOptions{Unsent: askUnsent("id", typ)}, []byte(body))
+		require.NoError(t, err)
+		require.Nil(t, b.Refused, "%+v", b.Refused)
+		assert.Equal(t, []bool{true, false, true}, unsentRows(b), "%v", zones)
+	}
+}
+
 // TestIngest_UnsentColumnLineEndings: whatever ends a line, the second read has
 // the first one's records: "\n\r", a blank record after it, and "\r\n" in a TSV
 // body, which may have it after any line but its first.

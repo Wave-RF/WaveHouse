@@ -86,8 +86,9 @@ type TableSchema struct {
 	// system.tables by the time the second query ran — the two scans are not one
 	// snapshot, so a consumer must not treat an empty DDL as "no such table".
 	DDL string `json:"-"`
-	// Timezone is the server's default zone (SchemaRegistry.ServerTimezone), in
-	// which ClickHouse reads a DateTime column that names none.
+	// Timezone is the zone of the tenant's ClickHouse user: the session_timezone of its
+	// profile, else the server's. ClickHouse reads a time that names none in it, while
+	// the columns keep the zone the server loaded them in (ServerTimezone).
 	Timezone string `json:"-"`
 	// ObjectsAsText is set where the tenant's ClickHouse user has
 	// input_format_json_try_infer_named_tuples_from_objects off. The server's own setting
@@ -181,10 +182,10 @@ type SchemaRegistry struct {
 	// serverVersion is the ClickHouse version string from the last successful
 	// Refresh, guarded by mu alongside tables.
 	serverVersion string
-	// serverTZ is the server's default time zone name from the same Refresh,
-	// guarded by mu. ClickHouse reads zone-less timestamps in it, so the type
-	// layer has to parse in the same zone or it answers about another instant.
-	serverTZ string
+	// serverTZ is the zone of the server's tables and userTZ that of the tenant's user
+	// (TableSchema.Timezone), from the same Refresh, guarded by mu. ClickHouse computes
+	// with a zone-less column in the one and reads a zone-less time in the other.
+	serverTZ, userTZ string
 	// objectsAsText is TableSchema.ObjectsAsText from the same Refresh, guarded by mu.
 	objectsAsText bool
 	// onRefresh are the hooks a successful Refresh runs with what it
@@ -206,7 +207,7 @@ type SchemaRegistry struct {
 }
 
 // RefreshHook is told what a successful Refresh published: the server's
-// version and default time zone name (verbatim from ClickHouse) and every
+// version and its tables' time zone (ServerTimezone) and every
 // discovered table, in no particular order. The schemas are the registry's
 // own and must not be modified.
 type RefreshHook func(serverVersion, serverTZ string, tables []*TableSchema)
@@ -306,10 +307,16 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 	// Every query of the refresh carries the refresh span's trace context.
 	ctx = chconn.WithTraceContext(ctx)
 
-	// The server's default zone, kept with the schemas so the type layer reads
-	// the tenant's rows and filters in it.
+	// As this user, so the session_timezone of its settings profile, if that sets one.
+	var userTZ string
+	if err := conn.QueryRow(ctx, "SELECT timezone()").Scan(&userTZ); err != nil {
+		return fmt.Errorf("query the user's timezone: %w", err)
+	}
+	// A zone-less DateTime column keeps the zone that the server started with: its own, or
+	// the session_timezone of its default profile, which serverTimezone() doesn't name. A
+	// system table's column shows which, in a subquery that has an answer without a row.
 	var tzName string
-	if err := conn.QueryRow(ctx, "SELECT timezone()").Scan(&tzName); err != nil {
+	if err := conn.QueryRow(ctx, "SELECT timezoneOf((SELECT metadata_modification_time FROM system.tables WHERE 0))").Scan(&tzName); err != nil {
 		return fmt.Errorf("query server timezone: %w", err)
 	}
 	// The server version is metadata about the schema source, probed on the same
@@ -351,7 +358,7 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 		}
 		ts, ok := tables[tableName]
 		if !ok {
-			ts = &TableSchema{Name: tableName, Timezone: tzName, ObjectsAsText: !objectsAsTuples}
+			ts = &TableSchema{Name: tableName, Timezone: userTZ, ObjectsAsText: !objectsAsTuples}
 			tables[tableName] = ts
 		}
 		col := Column{
@@ -393,10 +400,10 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 	}
 	sr.publishedGen = gen
 	sr.mu.Lock()
-	prev, prevVersion, prevTZ, prevAsText := sr.tables, sr.serverVersion, sr.serverTZ, sr.objectsAsText
+	prev, prevVersion, prevTZ, prevUserTZ, prevAsText := sr.tables, sr.serverVersion, sr.serverTZ, sr.userTZ, sr.objectsAsText
 	sr.tables = tables
 	sr.serverVersion = serverVersion
-	sr.serverTZ = tzName
+	sr.serverTZ, sr.userTZ = tzName, userTZ
 	sr.objectsAsText = !objectsAsTuples
 	hooks := sr.onRefresh
 	sr.mu.Unlock()
@@ -409,13 +416,13 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 	// for a change, naming what changed (#888).
 	attrs := []slog.Attr{
 		slog.Any("tenant", sr.tenant), slog.Int("tables", len(tables)),
-		slog.String("server_tz", tzName), slog.String("server_version", serverVersion),
+		slog.String("server_tz", tzName), slog.String("user_tz", userTZ), slog.String("server_version", serverVersion),
 		slog.Bool("objects_as_text", !objectsAsTuples),
 	}
 	level := slog.LevelDebug
 	if first {
 		level = slog.LevelInfo
-	} else if added, removed, changed := schemaChanges(prev, tables); len(added)+len(removed)+len(changed) > 0 || serverVersion != prevVersion || tzName != prevTZ || prevAsText == objectsAsTuples {
+	} else if added, removed, changed := schemaChanges(prev, tables); len(added)+len(removed)+len(changed) > 0 || serverVersion != prevVersion || tzName != prevTZ || userTZ != prevUserTZ || prevAsText == objectsAsTuples {
 		level = slog.LevelInfo
 		for _, a := range []struct {
 			key   string
@@ -430,6 +437,9 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 		}
 		if tzName != prevTZ {
 			attrs = append(attrs, slog.String("previous_server_tz", prevTZ))
+		}
+		if userTZ != prevUserTZ {
+			attrs = append(attrs, slog.String("previous_user_tz", prevUserTZ))
 		}
 	}
 	slog.LogAttrs(ctx, level, "schema registry refreshed", attrs...)
@@ -525,7 +535,7 @@ func (sr *SchemaRegistry) ServerVersion() string {
 	return sr.serverVersion
 }
 
-// ServerTimezone returns the server's default time zone name captured by the
+// ServerTimezone returns the time zone that the server's tables are in, captured by the
 // last successful Refresh, or "" before the first one. It is the name
 // ClickHouse reported, not a resolved location: the type layer hands it
 // straight to the parser that reads the rows.

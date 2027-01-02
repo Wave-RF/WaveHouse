@@ -143,9 +143,9 @@ type tenantSet struct {
 
 	// srv is the server handle the current tables compiled on, built from lib
 	// and zone; written under bindMu, and closed once no table can compile on
-	// it any more (see bind and retire).
-	srv  *chtypes.Server
-	zone string
+	// it any more (see bind and retire). userZone is the tenant's user's.
+	srv            *chtypes.Server
+	zone, userZone string
 	// logged is the server version the bind line was last logged for;
 	// written under bindMu. A patch upgrade in place keeps the line's library,
 	// so the library alone would not show the server drifting off its patch.
@@ -381,8 +381,9 @@ func (e *Engine) Schema(id tenant.ID, name string) (*discovery.TableSchema, erro
 // autofetch on, the first Bind for a line no layout holds downloads it
 // (roughly 45–60 MB) before returning.
 //
-// serverTZ is the server's default zone name as ClickHouse reports it; ""
-// means UTC, chtypes' own default, never the host's zone.
+// serverTZ is the zone of the server's tables as ClickHouse reports it; ""
+// means UTC, chtypes' own default, never the host's zone. Each table's Timezone
+// is the one of the tenant's user, "" for the same.
 func (e *Engine) Bind(id tenant.ID, serverVersion, serverTZ string, tables []*discovery.TableSchema) {
 	for {
 		set := e.tenantForBind(id)
@@ -495,16 +496,16 @@ func (s *tenantSet) retire(cause string) {
 	for _, t := range tables {
 		t.close(cause)
 	}
-	s.replaceServer(nil, "")
+	s.replaceServer(nil, "", "")
 }
 
 // replaceServer makes srv, in zone, the set's server, then closes the one
 // before it. In that order, since a panic in a manual refresh is recovered: a
 // close that panicked first would leave the next bind compiling on a closed
 // server.
-func (s *tenantSet) replaceServer(srv *chtypes.Server, zone string) {
+func (s *tenantSet) replaceServer(srv *chtypes.Server, zone, userZone string) {
 	old := s.srv
-	s.srv, s.zone = srv, zone
+	s.srv, s.zone, s.userZone = srv, zone, userZone
 	_ = s.eng.closeServer(old) // nil-safe
 }
 
@@ -513,6 +514,10 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 	tz := serverTZ
 	if tz == "" {
 		tz = "UTC"
+	}
+	userTZ := tz
+	if len(tables) > 0 {
+		userTZ = cmp.Or(tables[0].Timezone, tz) // every table's
 	}
 	s.mu.RLock()
 	current := make(map[string]*Table, len(s.tables))
@@ -524,8 +529,8 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 
 	lib, cause, standing := s.eng.openLine(serverVersion)
 	srv := s.srv
-	if cause == "" && (srv == nil || prev != lib || s.zone != tz) {
-		srv, cause = newServer(lib, tz)
+	if cause == "" && (srv == nil || prev != lib || s.zone != tz || s.userZone != userTZ) {
+		srv, cause = newServer(lib, tz, userTZ)
 		standing = true
 	}
 	if cause != "" {
@@ -536,7 +541,7 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 		s.cause, s.standing = cause, standing
 		s.mu.Unlock()
 		slog.Error("chtypes cannot serve this tenant; its ingest and row filters are unavailable",
-			"tenant", s.id, "server_version", serverVersion, "server_tz", tz, "cause", cause)
+			"tenant", s.id, "server_version", serverVersion, "server_tz", tz, "user_tz", userTZ, "cause", cause)
 		return
 	}
 	if prev != lib || s.logged != serverVersion {
@@ -562,7 +567,7 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 	keep := make(map[string]struct{}, len(tables))
 	for _, ts := range tables {
 		keep[ts.Name] = struct{}{}
-		sig := signature(ts, tz)
+		sig := signature(ts, tz, userTZ)
 		if !rebuild {
 			if old, exists := current[ts.Name]; exists && old.answers(sig) {
 				continue // same columns, definition, zone and library: the handle still answers
@@ -578,9 +583,12 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 				return readBy(lib, srv, cols, name, "DEFAULT", "MATERIALIZED", "ALIAS")
 			}
 			p.c.keyed = keyedColumns(p.c.desc, ts.ObjectsAsText)
+			if userTZ != tz {
+				p.c.userTZ = userTZ
+			}
 			p.wire = wireColumns(p.c.desc)
 			p.inputs = inputColumns(lib, srv, decl, p.wire)
-			if p.cols, p.cause = declaredColumns(lib, p.c.desc, tz); p.cause != "" {
+			if p.cols, p.cause = declaredColumns(lib, p.c.desc, userTZ); p.cause != "" {
 				p.c.close()
 				p.c = nil
 			}
@@ -634,7 +642,7 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 	if srv != s.srv {
 		// Every table that compiled on the old server is swapped or closed by
 		// now, each after its readers let go, so nothing can compile on it.
-		s.replaceServer(srv, tz)
+		s.replaceServer(srv, tz, userTZ)
 	}
 }
 
@@ -761,13 +769,13 @@ func (t *Table) close(cause string) {
 // discovers nothing new costs no compiles and invalidates no cached filter; a
 // zone change is a new server and a new generation, so no filter built under
 // the old zone survives it.
-func signature(ts *discovery.TableSchema, tz string) string {
+func signature(ts *discovery.TableSchema, tz, userTZ string) string {
 	var b strings.Builder
 	for _, c := range ts.Columns {
 		fmt.Fprintf(&b, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
 			c.Position, c.Name, c.Type, c.DefaultKind, c.DefaultExpression)
 	}
-	fmt.Fprintf(&b, "%s\x1e%t\x1e%s", tz, ts.ObjectsAsText, ts.DDL)
+	fmt.Fprintf(&b, "%s\x1e%s\x1e%t\x1e%s", tz, userTZ, ts.ObjectsAsText, ts.DDL)
 	return b.String()
 }
 

@@ -188,8 +188,9 @@ func TestSignatureDistinguishesEveryField(t *testing.T) {
 	base := &discovery.TableSchema{Columns: []discovery.Column{
 		{Name: "a", Type: "UInt8", DefaultKind: "DEFAULT", DefaultExpression: "1", Position: 1},
 	}}
-	sig := signature(base, "UTC")
-	assert.NotEqual(t, sig, signature(base, "Asia/Tokyo"), "the zone is part of the signature")
+	sig := signature(base, "UTC", "UTC")
+	assert.NotEqual(t, sig, signature(base, "Asia/Tokyo", "UTC"), "the zone is part of the signature")
+	assert.NotEqual(t, sig, signature(base, "UTC", "Asia/Tokyo"), "and so is the user's")
 	for _, mutate := range []func(c *discovery.Column){
 		func(c *discovery.Column) { c.Name = "b" },
 		func(c *discovery.Column) { c.Type = "UInt16" },
@@ -199,7 +200,7 @@ func TestSignatureDistinguishesEveryField(t *testing.T) {
 	} {
 		other := &discovery.TableSchema{Columns: []discovery.Column{base.Columns[0]}}
 		mutate(&other.Columns[0])
-		assert.NotEqual(t, sig, signature(other, "UTC"))
+		assert.NotEqual(t, sig, signature(other, "UTC", "UTC"))
 	}
 }
 

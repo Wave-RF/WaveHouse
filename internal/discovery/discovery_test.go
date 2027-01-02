@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -289,7 +290,8 @@ type fakeConn struct {
 	driver.Conn
 	errsThenSuccess []error
 	calls           atomic.Int32
-	tz              string                // SELECT timezone() answer; "" ⇒ "UTC"
+	tz              string                // the zone of the server's tables; "" ⇒ "UTC"
+	userTZ          string                // SELECT timezone() answer; "" ⇒ tz
 	version         string                // SELECT version() answer; "" ⇒ "24.1.1.1"
 	versionErr      error                 // non-nil ⇒ the version() probe fails
 	objectsAsText   bool                  // the server's setting that types objects is off
@@ -331,7 +333,7 @@ func (c *fakeConn) Query(ctx context.Context, q string, args ...any) (driver.Row
 	return &emptyRows{}, nil
 }
 
-// QueryRow answers the SELECT timezone() (#372), version() and getSetting() probes
+// QueryRow answers the two timezone (#372), version() and getSetting() probes
 // Refresh issues before the system.columns query; errsThenSuccess sequencing
 // stays keyed on Query.
 func (c *fakeConn) QueryRow(ctx context.Context, q string, _ ...any) driver.Row {
@@ -353,10 +355,10 @@ func (c *fakeConn) QueryRow(ctx context.Context, q string, _ ...any) driver.Row 
 		}
 		return scalarRow{val: strconv.FormatBool(!c.objectsAsText)}
 	}
-	if c.tz != "" {
-		return scalarRow{val: c.tz}
+	if c.userTZ != "" && strings.Contains(q, "timezone()") {
+		return scalarRow{val: c.userTZ}
 	}
-	return scalarRow{val: "UTC"}
+	return scalarRow{val: cmp.Or(c.tz, "UTC")}
 }
 
 // scalarRow answers a one-column probe (timezone(), version(), getSetting()) with a
@@ -509,6 +511,7 @@ func TestOnRefresh_FiresAfterSwapWithPublishedSchemas(t *testing.T) {
 	t.Parallel()
 	conn := &fakeConn{
 		tz:      "Europe/Berlin",
+		userTZ:  "Asia/Tokyo",
 		version: "26.6.3.62",
 		columns: []fakeColumn{{table: "events", name: "id", chType: "UInt64", position: 1}},
 	}
@@ -530,7 +533,7 @@ func TestOnRefresh_FiresAfterSwapWithPublishedSchemas(t *testing.T) {
 	assert.Equal(t, "Europe/Berlin", gotTZ)
 	require.Len(t, gotTables, 1)
 	assert.Equal(t, "events", gotTables[0].Name)
-	assert.Equal(t, "Europe/Berlin", gotTables[0].Timezone)
+	assert.Equal(t, "Asia/Tokyo", gotTables[0].Timezone, "the user's")
 	assert.Equal(t, []string{"id"}, gotTables[0].ColumnNames(), "hook sees the published schema")
 }
 
@@ -1228,9 +1231,11 @@ func TestRefresh_LogsAtInfoOnlyOnLoadOrChange(t *testing.T) {
 	require.NoError(t, sr.Refresh(ctx))
 	conn.objectsAsText = true
 	require.NoError(t, sr.Refresh(ctx))
+	conn.userTZ = "Asia/Tokyo"
+	require.NoError(t, sr.Refresh(ctx))
 
 	lines := refreshLines(t, buf)
-	require.Len(t, lines, 6)
+	require.Len(t, lines, 7)
 	assert.Equal(t, "INFO", lines[0]["level"], "first load")
 	assert.NotContains(t, lines[0], "tables_added", "a first load lists no tables")
 	assert.Equal(t, "DEBUG", lines[1]["level"], "nothing changed")
@@ -1253,6 +1258,11 @@ func TestRefresh_LogsAtInfoOnlyOnLoadOrChange(t *testing.T) {
 	assert.Equal(t, false, lines[4]["objects_as_text"])
 	assert.Equal(t, true, lines[5]["objects_as_text"])
 	assert.True(t, sr.Get("clicks").ObjectsAsText)
+
+	assert.Equal(t, "INFO", lines[6]["level"], "the user's time zone changed")
+	assert.Equal(t, "Europe/Berlin", lines[6]["previous_user_tz"])
+	assert.Equal(t, "Asia/Tokyo", lines[6]["user_tz"])
+	assert.NotContains(t, lines[6], "previous_server_tz")
 }
 
 func TestSchemaChanges(t *testing.T) {
@@ -1370,7 +1380,7 @@ func TestRefresh_SendsTraceContext(t *testing.T) {
 
 	spans := rec.Ended()
 	require.Len(t, spans, 1)
-	require.Len(t, sent, 5, "timezone, version, getSetting, system.columns, system.tables")
+	require.Len(t, sent, 6, "both timezones, version, getSetting, system.columns, system.tables")
 	for _, sc := range sent {
 		assert.Equal(t, spans[0].SpanContext(), sc)
 	}

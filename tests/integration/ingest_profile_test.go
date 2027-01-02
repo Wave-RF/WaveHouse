@@ -84,7 +84,7 @@ func testUsers() string {
 	all := map[string]string{
 		contraryUser: profile(contrarySettings(), false),
 		fixedUser:    profile(typelayer.InsertSettings(), true),
-		tokyoUser:    profile(map[string]string{"session_timezone": "Asia/Tokyo"}, false),
+		tokyoUser:    profile(map[string]string{"session_timezone": "Asia/Tokyo", "empty_result_for_aggregation_by_empty_set": "1"}, false),
 		textUser:     profile(map[string]string{objectsSetting: "0"}, false),
 		onlyTextUser: profile(map[string]string{objectsSetting: "0"}, true),
 		blocksUser:   profile(map[string]string{"max_insert_block_size": "1", "min_insert_block_size_rows": "1", "min_insert_block_size_bytes": "1"}, false),
@@ -225,27 +225,30 @@ func TestIngest_ProfileBlocks(t *testing.T) {
 
 // TestIngest_ProfileZone: with a user whose profile sets another zone than the server's,
 // a time sent without one is stored as the instant its event shows, wherever the row
-// holds it. A time that a JSON column declares is the one that ClickHouse itself reads
-// in the zone of the session that created the table.
+// holds it, read in the user's zone. At a path that a JSON column declares it is read in
+// the zone of the server's tables, in which an expression computes with a column too.
 func TestIngest_ProfileZone(t *testing.T) {
 	t.Parallel()
-	baseURL := bootAs(t, tokyoUser, "it_profile_zone", `times (id UInt32, d DateTime, l Array(DateTime64(3)), m Map(String, DateTime), tu Tuple(DateTime64(3), Dynamic),
+	baseURL := bootAs(t, tokyoUser, "it_profile_zone", `times (id UInt32, d DateTime, h UInt8 DEFAULT toHour(d), l Array(DateTime64(3)), m Map(String, DateTime), tu Tuple(DateTime64(3), Dynamic),
 		v Variant(DateTime64(3), String), y Dynamic, j JSON, dj JSON(t DateTime64(3), l Array(DateTime)))`)
 
-	const sent, instant = `"2026-12-25 08:00:00"`, `"2026-12-24T23:00:00`
+	// T is read in the user's zone, D in the server's.
+	const sent, instant, declared = `"2026-12-25 08:00:00"`, `"2026-12-24T23:00:00`, `"2026-12-25T08:00:00`
 	records := []string{
 		`"d":T,"l":[T],"m":{"k":T}`, `"tu":[T,2.0]`, `"v":T`, `"y":T`, `"y":[T,2.0]`, `"j":{"a":T}`, `"j":{"a":T,"n":2.0}`, `"j":{"a":[T],"n":[1,"x",2.0]}`,
-		`"dj":{"t":T}`, `"dj":{"t":T,"n":2.0}`, `"dj":{"l":[T,T],"a":T,"n":2.0}`,
+		`"dj":{"t":D}`, `"dj":{"t":D,"n":2.0}`, `"dj":{"l":[D,D],"a":T,"n":2.0}`,
 	}
 	bodies := make([]string, len(records))
 	for i, r := range records {
-		bodies[i] = strings.ReplaceAll(r, "T", sent)
+		bodies[i] = strings.NewReplacer("T", sent, "D", sent).Replace(r)
 	}
 	events, stored := streamedAndStored(t, baseURL, "it_profile_zone.times", bodies)
 	for i, r := range records {
 		assert.JSONEq(t, events[i], stored[i], r)
 		assert.Equal(t, strings.Count(r, "T"), strings.Count(stored[i], instant), "%s is stored as %s", r, stored[i])
+		assert.Equal(t, strings.Count(r, "D"), strings.Count(stored[i], declared), "%s is stored as %s", r, stored[i])
 	}
+	assert.Contains(t, stored[0], instant+`Z", 23,`, "h is the hour in the server's zone")
 }
 
 // TestIngest_ProfileObjects: the server's own setting decides how an object without a

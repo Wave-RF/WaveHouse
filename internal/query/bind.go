@@ -79,10 +79,10 @@ const (
 	asString conversionKind = iota
 	// parseTime parses with parseDateTime64BestEffort: an offset or Z gives
 	// the exact instant, and a zone-less value reads in the column's declared
-	// zone, else the server's — as it does compared to the column directly.
+	// zone, else the session's — as it does compared to the column directly.
 	parseTime
 	// parseDate takes the calendar date of parseTime's instant, in the
-	// server's zone. It is a Date32 for a Date column too: toDate wraps a day
+	// session's zone. It is a Date32 for a Date column too: toDate wraps a day
 	// Date cannot hold, so 1950-01-01 became 2129-06-07 and `>=` it matched
 	// nothing (measured on 26.3.60.2, 26.8.34.13 and 26.10.2.103).
 	parseDate
@@ -103,7 +103,7 @@ const (
 type conversion struct {
 	kind  conversionKind
 	scale int    // parseTime, parseDecimal: the parse's scale
-	zone  string // parseTime: the column's declared zone, "" for the server's
+	zone  string // parseTime: the column's declared zone, "" for the session's
 	typ   string // castTo: the column's type without Nullable/LowCardinality
 }
 

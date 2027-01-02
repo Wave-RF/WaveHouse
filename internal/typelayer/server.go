@@ -15,10 +15,11 @@ import (
 // Every schema of a tenant compiles on a chtypes server handle built from the
 // tenant's discovered server zone (newServer). A schema on a server binds that
 // zone, as a table on the server does: its zone-less DateTime and DateTime64
-// columns, every DEFAULT, MATERIALIZED, ALIAS and EPHEMERAL expression,
-// timezone(), and every parse and filter that names no session_timezone. So
-// no call here names one, and tenants in different zones are served side by
-// side from one process.
+// columns, and what an expression computes with them (toHour(ts)). What a session
+// reads, a time without a zone, a literal, timezone(), is in that zone too, or in
+// the one that the profile of the tenant's user sets: then every parse and filter
+// names it (compiled.userTZ). Tenants in different zones are served side by side
+// from one process.
 //
 // No chtypes.Setup is made: the image zone is the library's default, UTC, and
 // nothing compiled here reads it, since every schema is on a server.
@@ -54,12 +55,20 @@ func (e *Engine) openLine(serverVersion string) (lib *chtypes.Library, cause str
 
 // newServer describes the tenant's server to lib: its zone, and nothing else.
 // The library validates the zone, so a name it cannot load (ClickHouse code
-// 36) is the tenant's cause. Settings stay unset, and Macros nil (unknown):
+// 36) is the tenant's cause, and so is the user's zone, userTZ, if that is
+// another. Settings stay unset, and Macros nil (unknown):
 // every table compiles on neutralEngine, so no Replicated engine reads one.
-func newServer(lib *chtypes.Library, tz string) (*chtypes.Server, string) {
+func newServer(lib *chtypes.Library, tz, userTZ string) (*chtypes.Server, string) {
+	if userTZ != tz {
+		user, cause := newServer(lib, userTZ, userTZ)
+		if cause != "" {
+			return nil, cause
+		}
+		_ = user.Close()
+	}
 	srv, err := lib.NewServer(chtypes.ServerProfile{Timezone: tz})
 	if err != nil {
-		return nil, fmt.Sprintf("ClickHouse reports server timezone %q, which chtypes cannot serve: %s", tz, err)
+		return nil, fmt.Sprintf("ClickHouse reports time zone %q, which chtypes cannot serve: %s", tz, err)
 	}
 	return srv, ""
 }

@@ -235,6 +235,7 @@ func (t *Table) unlikelyStored(ask *UnsentColumn) (stored [2]string, err error) 
 	}
 	defer column.close()
 	settings, _ := parseSettings(FormatJSONEachRow, IngestOptions{})
+	settings = t.withInference(settings, true)
 	for n := range stored {
 		value, _ := unlikely(ask.Type, asJSON, n)
 		read, err := exportFrom(column.schema, FormatJSONEachRow, []byte(`{}`), settings,

@@ -452,9 +452,10 @@ func TestBind_ZoneChangeBumpsGenerationAndFlushesFilters(t *testing.T) {
 	assert.Equal(t, "Asia/Tokyo", describedZone(t, roleTableOf(t, eng, "moving", "zoned", RoleShape{Columns: []string{"id"}})))
 }
 
-// TestParseSettings_NeverCarriesSessionTimezone: no call names a zone; the
-// server a schema compiled on gives it one. InsertSettings is pinned on the
-// real INSERT too, where a zone would move every DateTime the server stores.
+// TestParseSettings_NeverCarriesSessionTimezone: a call names a zone only for a tenant
+// whose user has one of its own (withInference); otherwise the server a schema compiled
+// on gives it one. InsertSettings is pinned on the real INSERT too, where a zone would
+// move every DateTime the server stores.
 func TestParseSettings_NeverCarriesSessionTimezone(t *testing.T) {
 	t.Parallel()
 	assert.NotContains(t, InsertSettings(), "session_timezone")
@@ -466,6 +467,50 @@ func TestParseSettings_NeverCarriesSessionTimezone(t *testing.T) {
 			assert.NotContains(t, s, "session_timezone", "format %d", f)
 		}
 	}
+}
+
+// TestBind_UserInAnotherZone: a time without a zone is read in the zone of the tenant's
+// user, and an expression computes with the column in that of the server's tables.
+func TestBind_UserInAnotherZone(t *testing.T) {
+	t.Parallel()
+	const moment = `{"id":1,"ts":"2024-01-01 20:00:00"}` + "\n"
+	predicates := []Predicate{{Column: "ts", Op: "=", Values: []string{"2024-01-01 20:00:00"}}, {Column: "hour", Op: "=", Values: []string{"5"}}}
+	eng := testEngine(t)
+	bind := func(userZone string) {
+		table := computedTable()
+		table.Timezone = userZone
+		eng.Bind("acme", testServerVersion, "Asia/Tokyo", []*discovery.TableSchema{table})
+	}
+	// bound is the table once the tenant is bound with a user in userZone, for f alone:
+	// the next bind waits for it.
+	bound := func(userZone string, f func(tbl *Table)) {
+		bind(userZone)
+		tbl, err := eng.Table("acme", "computed")
+		require.NoError(t, err)
+		defer tbl.Release()
+		f(tbl)
+	}
+
+	var generation uint64
+	inUTC := []string{`[1, "2024-01-01T20:00:00Z", "2024-01-02", 5, "UTC"]`}
+	bound("UTC", func(tbl *Table) {
+		generation = tbl.Generation
+		assert.Equal(t, inUTC, exported(t, tbl, moment))
+		b, err := tbl.Ingest(FormatJSONEachRow, []byte(moment), predicates...)
+		require.NoError(t, err)
+		assert.Equal(t, []string{""}, checkReasons(t, b))
+		row, err := tbl.ParseRow(tbl.WireColumns, []byte(inUTC[0]))
+		require.NoError(t, err)
+		defer row.Close()
+		assert.True(t, row.Visible(predicates))
+	})
+	bind("Mars/Phobos")
+	assert.Contains(t, eng.TenantCause("acme"), "Mars/Phobos")
+	bound("Asia/Tokyo", func(tbl *Table) {
+		assert.Greater(t, tbl.Generation, generation, "a change of the user's zone is a new generation")
+		assert.Equal(t, []string{`[1, "2024-01-01T11:00:00Z", "2024-01-01", 20, "Asia/Tokyo"]`}, exported(t, tbl, moment))
+		assert.NotContains(t, tbl.withInference(tableSettings(), true), zoneSetting)
+	})
 }
 
 // TestRoleTable_ReadsInTheTenantsZone: a role's view parses on its tenant's
@@ -503,7 +548,7 @@ func TestBind_UnknownZoneIsThatTenantsUnavailable(t *testing.T) {
 		eng.Bind("nowhere", testServerVersion, zone, []*discovery.TableSchema{eventsTable()})
 		u := unavailable(t, eng, "nowhere")
 		assert.Empty(t, u.Table, "the cause covers every table of the tenant")
-		assert.Contains(t, u.Cause, `ClickHouse reports server timezone "`+zone+`", which chtypes cannot serve`)
+		assert.Contains(t, u.Cause, `ClickHouse reports time zone "`+zone+`", which chtypes cannot serve`)
 		// ClickHouse's wording changed in 26.10 ("Time zone X is not supported").
 		assert.Regexp(t, "(Cannot load time zone|Time zone) "+regexp.QuoteMeta(zone), u.Cause, "chtypes' own refusal")
 		answers(t, eng, tenant.Default)
@@ -620,7 +665,7 @@ func TestClose_ClosesEveryServer(t *testing.T) {
 func TestServer_SchemaOutlivesItsServerHandle(t *testing.T) {
 	eng := testEngine(t)
 	lib := boundLib(eng, tenant.Default)
-	srv, cause := newServer(lib, "Asia/Tokyo")
+	srv, cause := newServer(lib, "Asia/Tokyo", "Asia/Tokyo")
 	require.Empty(t, cause)
 	c, cause := compileColumns(lib, srv, declsOf(computedTable().Columns))
 	require.Empty(t, cause)

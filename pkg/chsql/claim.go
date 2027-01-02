@@ -89,7 +89,8 @@ func ClaimTypeOf(colType string) ClaimType {
 }
 
 // WithZone is colType with zone spelled out where it is a DateTime or
-// DateTime64 that names none, which ClickHouse reads in the server's zone.
+// DateTime64 that names none: text compared with one is read in the zone of the
+// session that reads it, so zone is that session's.
 func WithZone(colType, zone string) string {
 	base := BaseType(colType)
 	i := strings.LastIndex(colType, base)
