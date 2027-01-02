@@ -159,7 +159,7 @@ func (r replaySource) written(ctx context.Context, cfg jetstream.ConsumerConfig,
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		batch, err := cons.Fetch(int(min(remaining, replayBatch)), jetstream.FetchMaxWait(replayPullWait)) //nolint:gosec // capped
+		batch, err := cons.Fetch(int(min(remaining, replayBatch)), jetstream.FetchMaxWait(replayPullWait))
 		if err != nil {
 			return false, fmt.Errorf("replay fetch: %w", err)
 		}

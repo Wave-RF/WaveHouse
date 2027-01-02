@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -69,14 +70,18 @@ func sseMetrics(t *testing.T) (*stream.Metrics, func() map[string]int64) {
 // logLines decodes the captured JSON records whose msg is msg.
 func logLines(t *testing.T, buf *logtest.Buffer, msg string) []map[string]any {
 	t.Helper()
+	return slices.DeleteFunc(allLogLines(t, buf), func(rec map[string]any) bool { return rec["msg"] != msg })
+}
+
+// allLogLines decodes every captured JSON record.
+func allLogLines(t *testing.T, buf *logtest.Buffer) []map[string]any {
+	t.Helper()
 	var out []map[string]any
 	sc := bufio.NewScanner(bytes.NewReader(buf.Bytes()))
 	for sc.Scan() {
 		var rec map[string]any
 		require.NoError(t, json.Unmarshal(sc.Bytes(), &rec))
-		if rec["msg"] == msg {
-			out = append(out, rec)
-		}
+		out = append(out, rec)
 	}
 	return out
 }
@@ -348,6 +353,7 @@ func TestSSE_CloseStreamCountsQueuedFramesByEnd(t *testing.T) {
 // A stream its token's expiry ended says so on its close line, and one whose
 // client left first says client_gone, though its token had an expiry too.
 func TestSSE_CloseLineNamesTokenExpiry(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		end    string
 		leaves bool
@@ -356,8 +362,9 @@ func TestSSE_CloseLineNamesTokenExpiry(t *testing.T) {
 		{endClientGone, true},
 	} {
 		t.Run(tt.end, func(t *testing.T) {
-			logs := logtest.Capture(t, slog.LevelInfo)
-			ctx, cancel := context.WithCancel(context.Background())
+			t.Parallel()
+			ctx, logs := logtest.With(context.Background(), slog.LevelInfo)
+			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			if tt.leaves {
 				cancel()

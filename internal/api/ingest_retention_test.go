@@ -55,7 +55,7 @@ func TestIngest_Dedup_StagesWithTheAdoptedRetention(t *testing.T) {
 	})
 	pub := &testutil.MockPublisher{}
 	stage := &testutil.MockPublisher{}
-	h := NewIngestHandler(fixedRegistry(reg), pub)
+	h := newTestIngestHandler(t, reg, pub)
 	h.Dedupe = stage
 	h.DedupeSettings = (*settings.Store).DedupeFor
 	// staged ingests one record and returns the headers it was staged with.
@@ -88,30 +88,28 @@ func TestIngest_Dedup_StagesWithTheAdoptedRetention(t *testing.T) {
 	assert.Empty(t, pub.Published(), "a keyed record goes to the stage only")
 }
 
-// A reload that lands mid-window does not change a record already prepared:
-// every record is staged with the retention of the snapshot it was read
-// under.
-func TestIngest_Dedup_ReloadMidWindowKeepsEachRetention(t *testing.T) {
+// A reload that lands during a request changes none of its records: the column
+// they are keyed on is the one their parse was asked about, and each is staged
+// with the retention of that snapshot.
+func TestIngest_Dedup_ReloadMidRequestChangesNothing(t *testing.T) {
 	t.Parallel()
 	stage := &testutil.MockPublisher{}
-	h := NewIngestHandler(fixedRegistry(testRegistry(t)), &testutil.MockPublisher{})
+	h := newTestIngestHandler(t, testRegistry(t), &testutil.MockPublisher{})
 	h.Dedupe = stage
 	var calls atomic.Int32
 	h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
-		if calls.Add(1) <= 2 {
+		if calls.Add(1) == 1 {
 			return settings.Dedupe{Enabled: true, IDField: "event_id", Retention: time.Hour}
 		}
-		return settings.Dedupe{Enabled: true, IDField: "event_id", Retention: 2 * time.Hour}
+		return settings.Dedupe{Enabled: true, IDField: "page", Retention: 2 * time.Hour}
 	}
 
 	w := httptest.NewRecorder()
-	h.Handle(w, withTenant(ndjsonRequest(t, "clicks",
-		`{"page": "/", "event_id": "a"}`, `{"page": "/", "event_id": "b"}`, `{"page": "/", "event_id": "c"}`)))
+	h.Handle(w, withTenant(ndjsonRequest(t, "clicks", `{"page": "/", "event_id": "a"}`, `{"page": "/", "event_id": "b"}`)))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.Equal(t, []string{"a", "b", "c"}, stagedIDs(stage))
-	var retentions []string
+	assert.Equal(t, []string{"a", "b"}, stagedIDs(stage))
 	for _, msg := range stage.Published() {
-		retentions = append(retentions, msg.Headers.Get(ingest.DedupeRetentionHeader))
+		assert.Equal(t, "1h0m0s", msg.Headers.Get(ingest.DedupeRetentionHeader))
 	}
-	assert.Equal(t, []string{"1h0m0s", "1h0m0s", "2h0m0s"}, retentions)
+	assert.Equal(t, int32(1), calls.Load())
 }

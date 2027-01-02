@@ -844,20 +844,20 @@ func (e *EmbeddedNATS) publishTo(ctx context.Context, prefix, kind string, topic
 		}
 	}
 	attempts++
-	err = e.publish(spanCtx, subj, data, opts)
+	err = e.publish(spanCtx, kind, subj, data, opts)
 	if errors.Is(err, jetstream.ErrNoStreamResponse) {
 		if openErr := e.reopenPaced(spanCtx, topic.Tenant); openErr != nil {
 			return fmt.Errorf("%w: %w", ErrQueueFull, openErr)
 		}
 		attempts++
-		err = e.publish(spanCtx, subj, data, opts)
+		err = e.publish(spanCtx, kind, subj, data, opts)
 	}
 	if err != nil && strings.Contains(err.Error(), "maximum bytes exceeded") {
 		// The server reports a full store as a generic store failure whose
 		// text is the only thing that names the cause.
 		return fmt.Errorf("%w: %w", ErrQueueFull, err)
 	}
-	return err
+	return tooLarge(err)
 }
 
 // reopenPaced opens tenant id's queue for a publish or park that found it not
@@ -896,19 +896,19 @@ func (e *EmbeddedNATS) DeadLetter(ctx context.Context, msg *Message, opts ...Pub
 	attempts := 1
 	defer func() { end(attempts, err) }()
 	subj := dlqPrefix + msg.topicKey
-	err = e.publish(spanCtx, subj, msg.Data, opts)
+	err = e.publish(spanCtx, publishKindDLQ, subj, msg.Data, opts)
 	if errors.Is(err, jetstream.ErrNoStreamResponse) {
 		if id, ok := keyTenant(msg.topicKey); ok {
 			if err = e.reopenPaced(spanCtx, id); err == nil {
 				attempts++
-				err = e.publish(spanCtx, subj, msg.Data, opts)
+				err = e.publish(spanCtx, publishKindDLQ, subj, msg.Data, opts)
 			}
 		}
 	}
 	return err
 }
 
-func (e *EmbeddedNATS) publish(ctx context.Context, subj string, data []byte, opts []PublishOpt) error {
+func (e *EmbeddedNATS) publish(ctx context.Context, kind, subj string, data []byte, opts []PublishOpt) error {
 	msg := nats.NewMsg(subj)
 	msg.Data = data
 
@@ -920,6 +920,9 @@ func (e *EmbeddedNATS) publish(ctx context.Context, subj string, data []byte, op
 
 	observability.InjectHeaders(ctx, headers)
 	msg.Header = nats.Header(headers)
+	if err := fitsIngest(kind, msg, e.js.Conn().MaxPayload()); err != nil {
+		return err
+	}
 	// No retry on "no responders": in-process, that only ever means no
 	// stream holds the subject — a tenant with no queue, which the callers
 	// open rather than wait out.
@@ -1372,4 +1375,43 @@ func (d embeddedDedupe) Publish(ctx context.Context, topic Topic, data []byte, o
 
 func (d embeddedDedupe) CreateConsumer(ctx context.Context, cfg ConsumerConfig) (Consumer, error) {
 	return d.e.createConsumer(ctx, dedupePrefix, cfg)
+}
+
+const (
+	// headerRoom is what of the ingest queue's limit is kept for a record's headers: a
+	// dedupe id (under 1,400 bytes, dedupe.Key.WireID), its retention, a trace and a
+	// message id.
+	headerRoom = 2 << 10
+	// ingestHeaders is room for the headers of the dedupe worker's publish that the
+	// record had none of on the stage: an idempotency key and a trace.
+	ingestHeaders = 256
+)
+
+// fitsIngest is ErrTooLarge for a client's record that is too large for the ingest
+// queue, which takes limit bytes: on the dedupe stage too, since by the dedupe worker's
+// publish the client has its answer, and at the same size with a dedupe id and without.
+// That publish, the one with an idempotency key, is left to the queue: a record on the
+// stage goes on if it can.
+func fitsIngest(kind string, msg *nats.Msg, limit int64) error {
+	size := int64(len(msg.Data)) + headerRoom
+	switch {
+	case kind == publishKindDedupe:
+		size = max(size, int64(msg.Size()+ingestHeaders))
+	case kind != publishKindIngest || msg.Header.Get(idempotencyHeader) != "":
+		return nil
+	}
+	if size > limit {
+		return fmt.Errorf("%w: %d bytes with its headers, and the ingest queue takes %d", ErrTooLarge, size, limit)
+	}
+	return nil
+}
+
+// tooLarge marks a publish refused for its size: by the client, which knows
+// the server's max_payload, or by a stream's max_msg_size.
+func tooLarge(err error) error {
+	var apiErr *jetstream.APIError
+	if errors.Is(err, nats.ErrMaxPayload) || errors.As(err, &apiErr) && apiErr.ErrorCode == jsErrMessageTooLarge {
+		return fmt.Errorf("%w: %w", ErrTooLarge, err)
+	}
+	return err
 }

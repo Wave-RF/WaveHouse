@@ -1,10 +1,13 @@
 package discovery
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -233,6 +236,19 @@ func TestRefresh_ServerVersionQueryFails(t *testing.T) {
 	assert.NotNil(t, sr.Get("clicks"), "a failed refresh must not clear the prior schemas")
 }
 
+// TestRefresh_ObjectsQueryFails: with no word on how the server types objects, nothing
+// is published, since the type layer could then answer otherwise than the server.
+func TestRefresh_ObjectsQueryFails(t *testing.T) {
+	t.Parallel()
+	conn := &fakeConn{
+		columns:    []fakeColumn{{table: "clicks", name: "id", chType: "String", position: 1}},
+		objectsErr: errors.New("code: 115, unknown setting"),
+	}
+	sr := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
+	require.ErrorContains(t, sr.Refresh(context.Background()), "query how the server types objects")
+	assert.Nil(t, sr.Get("clicks"))
+}
+
 // TestRefresh_TablesQueryFails: system.tables is part of the same refresh, so a
 // failure there keeps the prior cache instead of publishing DDL-less schemas.
 func TestRefresh_TablesQueryFails(t *testing.T) {
@@ -274,15 +290,21 @@ type fakeConn struct {
 	driver.Conn
 	errsThenSuccess []error
 	calls           atomic.Int32
-	tz              string                // SELECT timezone() answer; "" ⇒ "UTC"
+	tz              string                // the zone of the server's tables; "" ⇒ "UTC"
+	userTZ          string                // SELECT timezone() answer; "" ⇒ tz
 	version         string                // SELECT version() answer; "" ⇒ "24.1.1.1"
 	versionErr      error                 // non-nil ⇒ the version() probe fails
+	objectsAsText   bool                  // the server's setting that types objects is off
+	objectsErr      error                 // non-nil ⇒ reading that setting fails
 	columns         []fakeColumn          // system.columns rows served on success; nil ⇒ none
 	iterErr         error                 // rows.Err() after the served rows; nil ⇒ clean iteration
 	tables          [][2]string           // system.tables rows: {name, create_table_query}
+	readBy          map[string][]string   // by table, the materialized views that read from it
 	tablesErr       error                 // non-nil ⇒ the system.tables query fails
 	onQueryArgs     func([]any)           // non-nil ⇒ observe each query's bound args
 	onCtx           func(context.Context) // non-nil ⇒ observe each statement's context
+	zonesOf         map[string]any        // by table, the answer on its columns' zones, a []string or an error
+	asked           []string              // the tables whose columns' zones were asked for
 }
 
 // Query serves both of Refresh's result sets. Only the system.columns call
@@ -302,7 +324,7 @@ func (c *fakeConn) Query(ctx context.Context, q string, args ...any) (driver.Row
 		if c.tables == nil {
 			return &emptyRows{}, nil
 		}
-		return &fakeTableRows{rows: c.tables}, nil
+		return &fakeTableRows{rows: c.tables, readBy: c.readBy}, nil
 	}
 	n := c.calls.Add(1)
 	if int(n) <= len(c.errsThenSuccess) {
@@ -314,7 +336,7 @@ func (c *fakeConn) Query(ctx context.Context, q string, args ...any) (driver.Row
 	return &emptyRows{}, nil
 }
 
-// QueryRow answers the SELECT timezone() (#372) and SELECT version() probes
+// QueryRow answers the two timezone (#372), version() and getSetting() probes
 // Refresh issues before the system.columns query; errsThenSuccess sequencing
 // stays keyed on Query.
 func (c *fakeConn) QueryRow(ctx context.Context, q string, _ ...any) driver.Row {
@@ -330,18 +352,33 @@ func (c *fakeConn) QueryRow(ctx context.Context, q string, _ ...any) driver.Row 
 		}
 		return scalarRow{val: "24.1.1.1"}
 	}
-	if c.tz != "" {
-		return scalarRow{val: c.tz}
+	if strings.Contains(q, "getSetting(") {
+		if c.objectsErr != nil {
+			return scalarRow{err: c.objectsErr}
+		}
+		return scalarRow{val: strconv.FormatBool(!c.objectsAsText)}
 	}
-	return scalarRow{val: "UTC"}
+	if strings.HasPrefix(q, "SELECT [timezoneOf(") {
+		table, _, _ := strings.Cut(q[strings.LastIndex(q, ".")+1:], " WHERE 0")
+		table = strings.Trim(table, "`")
+		c.asked = append(c.asked, table)
+		err, _ := c.zonesOf[table].(error)
+		zones, _ := c.zonesOf[table].([]string)
+		return scalarRow{zones: zones, err: err}
+	}
+	if c.userTZ != "" && strings.Contains(q, "timezone()") {
+		return scalarRow{val: c.userTZ}
+	}
+	return scalarRow{val: cmp.Or(c.tz, "UTC")}
 }
 
-// scalarRow answers a one-column probe (timezone(), version()) with a string,
-// or with a canned error.
+// scalarRow answers a one-column probe (timezone(), version(), getSetting()) with a
+// string or the bool it spells, or with a canned error.
 type scalarRow struct {
 	driver.Row
-	val string
-	err error
+	val   string
+	zones []string
+	err   error
 }
 
 func (r scalarRow) Scan(dest ...any) error {
@@ -349,9 +386,17 @@ func (r scalarRow) Scan(dest ...any) error {
 		return r.err
 	}
 	if len(dest) == 1 {
-		if s, ok := dest[0].(*string); ok {
-			*s = r.val
+		switch d := dest[0].(type) {
+		case *string:
+			*d = r.val
 			return nil
+		case *[]string:
+			*d = slices.Clone(r.zones)
+			return nil
+		case *bool:
+			var err error
+			*d, err = strconv.ParseBool(r.val)
+			return err
 		}
 	}
 	return errors.New("unexpected scalar probe scan")
@@ -417,11 +462,13 @@ func (*fakeRows) Close() error { return nil }
 func (r *fakeRows) Err() error { return r.err }
 
 // fakeTableRows plays a system.tables result set: one {name,
-// create_table_query} pair per table.
+// create_table_query} pair per table, the engine read off the latter, and the views
+// that read from it.
 type fakeTableRows struct {
 	driver.Rows
-	rows [][2]string
-	next int
+	rows   [][2]string
+	readBy map[string][]string
+	next   int
 }
 
 func (r *fakeTableRows) Next() bool {
@@ -430,17 +477,29 @@ func (r *fakeTableRows) Next() bool {
 }
 
 func (r *fakeTableRows) Scan(dest ...any) error {
-	row := r.rows[r.next-1]
-	if len(dest) != len(row) {
+	row := append(r.rows[r.next-1][:], "View")
+	if engine := engineOf.FindStringSubmatch(row[1]); strings.HasPrefix(row[1], "CREATE MATERIALIZED") {
+		row[2] = "MaterializedView"
+	} else if strings.HasPrefix(row[1], "CREATE DICTIONARY") {
+		row[2] = "Dictionary"
+	} else if engine != nil {
+		row[2] = engine[1]
+	}
+	if len(dest) != len(row)+1 {
 		return errors.New("unexpected system.tables scan shape")
 	}
-	for i, d := range dest {
-		s, ok := d.(*string)
+	for i, want := range row {
+		s, ok := dest[i].(*string)
 		if !ok {
 			return errors.New("system.tables scan dest must be *string")
 		}
-		*s = row[i]
+		*s = want
 	}
+	views, ok := dest[len(row)].(*[]string)
+	if !ok {
+		return errors.New("system.tables scan dest of the views must be *[]string")
+	}
+	*views = r.readBy[row[0]]
 	return nil
 }
 
@@ -454,12 +513,237 @@ func newFakeRegistry(t *testing.T, errs []error) (*SchemaRegistry, *fakeConn) {
 }
 
 // TestRefresh_UnresolvableServerTimezone_NotFatal: an unresolvable server zone
-// degrades to pass-through canonicalization (#372), never a failed refresh.
+// is never a failed refresh, and the registry still publishes the name
+// verbatim: whoever consumes it decides what an unusable zone means.
 func TestRefresh_UnresolvableServerTimezone_NotFatal(t *testing.T) {
 	t.Parallel()
 	conn := &fakeConn{tz: "Not/AZone"}
 	sr := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
 	require.NoError(t, sr.Refresh(context.Background()))
+	assert.Equal(t, "Not/AZone", sr.ServerTimezone())
+}
+
+// TestServerTimezone_EmptyBeforeRefresh: nothing is published until a refresh
+// succeeds, so a consumer cannot mistake "not probed yet" for UTC.
+func TestServerTimezone_EmptyBeforeRefresh(t *testing.T) {
+	t.Parallel()
+	sr, _ := newFakeRegistry(t, nil)
+	assert.Empty(t, sr.ServerTimezone())
+	require.NoError(t, sr.Refresh(context.Background()))
+	assert.Equal(t, "UTC", sr.ServerTimezone())
+}
+
+// TestOnRefresh_FiresAfterSwapWithPublishedSchemas: the hook is what binds the
+// type layer, so it must see the version, the zone and the same schemas Get()
+// now returns — not the ones from before the swap.
+func TestOnRefresh_FiresAfterSwapWithPublishedSchemas(t *testing.T) {
+	t.Parallel()
+	conn := &fakeConn{
+		tz:      "Europe/Berlin",
+		userTZ:  "Asia/Tokyo",
+		version: "26.6.3.62",
+		columns: []fakeColumn{{table: "events", name: "id", chType: "UInt64", position: 1}},
+	}
+	sr := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
+
+	var gotVersion, gotTZ string
+	var gotTables []*TableSchema
+	calls := 0
+	sr.OnRefresh(func(version, tz string, tables []*TableSchema) {
+		calls++
+		gotVersion, gotTZ, gotTables = version, tz, tables
+		assert.NotNil(t, sr.Get("events"), "hook must run after the swap")
+		assert.Equal(t, "Europe/Berlin", sr.ServerTimezone(), "the zone is published with the schemas")
+	})
+
+	require.NoError(t, sr.Refresh(context.Background()))
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, "26.6.3.62", gotVersion)
+	assert.Equal(t, "Europe/Berlin", gotTZ)
+	require.Len(t, gotTables, 1)
+	assert.Equal(t, "events", gotTables[0].Name)
+	assert.Equal(t, "Asia/Tokyo", gotTables[0].Timezone, "the user's")
+	assert.Equal(t, []string{"id"}, gotTables[0].ColumnNames(), "hook sees the published schema")
+}
+
+// TestOnRefresh_RunsBeforeLoaded: "loaded" must imply "bound", so on the first
+// refresh a Lookup racing the hook still answers ErrNotLoaded (a 503 with
+// Retry-After) rather than handing out a schema the type layer has not
+// compiled yet.
+func TestOnRefresh_RunsBeforeLoaded(t *testing.T) {
+	t.Parallel()
+	conn := &fakeConn{columns: []fakeColumn{{table: "events", name: "id", chType: "UInt64", position: 1}}}
+	sr := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
+
+	var loadedDuringHook []bool
+	sr.OnRefresh(func(string, string, []*TableSchema) {
+		loadedDuringHook = append(loadedDuringHook, sr.Loaded())
+		_, err := sr.Lookup("events")
+		if !sr.Loaded() {
+			assert.ErrorIs(t, err, ErrNotLoaded)
+		}
+	})
+
+	require.NoError(t, sr.Refresh(context.Background()))
+	assert.True(t, sr.Loaded())
+	require.NoError(t, sr.Refresh(context.Background()))
+	assert.Equal(t, []bool{false, true}, loadedDuringHook,
+		"first refresh: not loaded until the hook returns; later refreshes stay loaded")
+}
+
+// TestOnRefresh_NotFiredOnFailure: a failed refresh keeps the previous cache,
+// so rebinding off a half-read registry would compile the wrong thing.
+func TestOnRefresh_NotFiredOnFailure(t *testing.T) {
+	t.Parallel()
+	conn := &fakeConn{versionErr: errors.New("server gone")}
+	sr := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
+	fired := false
+	sr.OnRefresh(func(string, string, []*TableSchema) { fired = true })
+	require.Error(t, sr.Refresh(context.Background()))
+	assert.False(t, fired)
+	assert.False(t, sr.Loaded())
+}
+
+// TestOnRefresh_HooksRunInRegistrationOrder: more than one consumer may hang
+// off a registry, and each sees the same publish.
+func TestOnRefresh_HooksRunInRegistrationOrder(t *testing.T) {
+	t.Parallel()
+	sr, _ := newFakeRegistry(t, nil)
+	var order []int
+	sr.OnRefresh(func(string, string, []*TableSchema) { order = append(order, 1) })
+	sr.OnRefresh(func(string, string, []*TableSchema) { order = append(order, 2) })
+	require.NoError(t, sr.Refresh(context.Background()))
+	assert.Equal(t, []int{1, 2}, order)
+}
+
+// TestOnRefresh_OverlappingRefreshesDoNotInterleaveHooks: the manual refresh
+// can overlap the auto-refresh loop. Each refresh's publish and hooks run as
+// one step, so a hook never runs concurrently with another refresh's hook. A
+// refresh that finishes after a later-started one published runs none.
+func TestOnRefresh_OverlappingRefreshesDoNotInterleaveHooks(t *testing.T) {
+	t.Parallel()
+	conn := &fakeConn{columns: []fakeColumn{{table: "events", name: "id", chType: "UInt64", position: 1}}}
+	sr := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
+	var inHook, maxInHook, calls atomic.Int32
+	sr.OnRefresh(func(string, string, []*TableSchema) {
+		n := inHook.Add(1)
+		for {
+			m := maxInHook.Load()
+			if n <= m || maxInHook.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(time.Millisecond)
+		calls.Add(1)
+		inHook.Add(-1)
+	})
+
+	const refreshes = 8
+	errs := make(chan error, refreshes)
+	for range refreshes {
+		go func() { errs <- sr.Refresh(context.Background()) }()
+	}
+	for range refreshes {
+		require.NoError(t, <-errs)
+	}
+	assert.GreaterOrEqual(t, calls.Load(), int32(1))
+	assert.LessOrEqual(t, calls.Load(), int32(refreshes))
+	assert.Equal(t, int32(1), maxInHook.Load(), "hooks of overlapping refreshes must not interleave")
+}
+
+// gatedConn is a fakeConn whose system.columns query announces that it has
+// started, then waits for release.
+type gatedConn struct {
+	*fakeConn
+	reading chan<- struct{}
+	release <-chan struct{}
+}
+
+func (c gatedConn) Query(ctx context.Context, q string, args ...any) (driver.Rows, error) {
+	if strings.Contains(q, "system.columns") {
+		c.reading <- struct{}{}
+		<-c.release
+	}
+	return c.fakeConn.Query(ctx, q, args...)
+}
+
+// TestRefresh_OlderSnapshotFinishingLastIsNotPublished: a refresh that read
+// the database before a table was created (the loop) finishes after one that
+// started later and saw the table (a manual refresh). The newer snapshot
+// stays published, and the hook is never handed the older one, so the table
+// does not drop out of the registry or the type layer until the next refresh.
+func TestRefresh_OlderSnapshotFinishingLastIsNotPublished(t *testing.T) {
+	t.Parallel()
+	events := fakeColumn{table: "events", name: "id", chType: "UInt64", position: 1}
+	created := fakeColumn{table: "created", name: "id", chType: "UInt64", position: 1}
+	reading, release := make(chan struct{}), make(chan struct{})
+	older := gatedConn{fakeConn: &fakeConn{columns: []fakeColumn{events}}, reading: reading, release: release}
+	newer := &fakeConn{columns: []fakeColumn{created, events}}
+
+	sources := []driver.Conn{older, newer}
+	var sourced atomic.Int32
+	sr := NewSchemaRegistry(func() (driver.Conn, string) { return sources[sourced.Add(1)-1], "test" },
+		tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
+	var hooked [][]string
+	sr.OnRefresh(func(_, _ string, tables []*TableSchema) {
+		names := make([]string, 0, len(tables))
+		for _, ts := range tables {
+			names = append(names, ts.Name)
+		}
+		slices.Sort(names)
+		hooked = append(hooked, names)
+	})
+
+	olderDone := make(chan error, 1)
+	go func() { olderDone <- sr.Refresh(context.Background()) }()
+	<-reading // the older refresh has started and is reading system.columns
+
+	require.NoError(t, sr.Refresh(context.Background()))
+	require.NotNil(t, sr.Get("created"))
+
+	close(release)
+	require.NoError(t, <-olderDone, "a superseded refresh is not a failure")
+
+	assert.NotNil(t, sr.Get("created"), "the older snapshot must not replace the newer one")
+	assert.Equal(t, [][]string{{"created", "events"}}, hooked, "the hook only ever sees the newer snapshot")
+	assert.True(t, sr.Loaded())
+}
+
+// TestRefresh_WarnsOnceForTablesWithoutDDL: the two scans are not one
+// snapshot, so a table can be discovered without its CREATE statement. That
+// is one warning per refresh naming every such table, not one per table.
+func TestRefresh_WarnsOnceForTablesWithoutDDL(t *testing.T) {
+	conn := &fakeConn{
+		columns: []fakeColumn{
+			{table: "a", name: "id", chType: "UInt64", position: 1},
+			{table: "b", name: "id", chType: "UInt64", position: 1},
+			{table: "c", name: "id", chType: "UInt64", position: 1},
+		},
+		tables: [][2]string{{"a", "CREATE TABLE test.a (id UInt64) ENGINE = Memory"}},
+	}
+	buf := logtest.Capture(t, slog.LevelWarn)
+	sr := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
+	require.NoError(t, sr.Refresh(context.Background()))
+
+	out := buf.String()
+	assert.Equal(t, 1, strings.Count(out, "tables discovered without DDL"), out)
+	assert.Contains(t, out, `"b"`)
+	assert.Contains(t, out, `"c"`)
+	assert.NotContains(t, out, `"a"`)
+	assert.Equal(t, "CREATE TABLE test.a (id UInt64) ENGINE = Memory", sr.Get("a").DDL)
+}
+
+// TestRefresh_NoWarningWhenEveryTableHasDDL: the warning is for the race, not
+// for every refresh.
+func TestRefresh_NoWarningWhenEveryTableHasDDL(t *testing.T) {
+	conn := &fakeConn{
+		columns: []fakeColumn{{table: "a", name: "id", chType: "UInt64", position: 1}},
+		tables:  [][2]string{{"a", "CREATE TABLE test.a (id UInt64) ENGINE = Memory"}},
+	}
+	buf := logtest.Capture(t, slog.LevelWarn)
+	sr := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
+	require.NoError(t, sr.Refresh(context.Background()))
+	assert.NotContains(t, buf.String(), "without DDL")
 }
 
 // TestRefresh_RowsIterationError_Fails: rows.Next() returns false on a
@@ -905,36 +1189,6 @@ func TestColumn_IsInsertable(t *testing.T) {
 	}
 }
 
-// TestTableSchema_InsertableColumns: computed columns are dropped from the
-// ingest contract but stay in Columns — the schema endpoint and the query path
-// still see the whole table.
-func TestTableSchema_InsertableColumns(t *testing.T) {
-	t.Parallel()
-	ts := &TableSchema{Name: "t", Columns: []Column{
-		{Name: "id", Position: 1},
-		{Name: "mat", DefaultKind: "MATERIALIZED", Position: 2},
-		{Name: "page", DefaultKind: "DEFAULT", Position: 3},
-		{Name: "ali", DefaultKind: "ALIAS", Position: 4},
-	}}
-	assert.Equal(t, []string{"id", "page"}, ts.InsertableColumnNames())
-	assert.Equal(t, []string{"id", "mat", "page", "ali"}, ts.ColumnNames(),
-		"the full column list is untouched")
-
-	got := ts.InsertableColumns()
-	require.Len(t, got, 2)
-	assert.Equal(t, uint64(3), got[1].Position, "declaration order and ordinals survive the filter")
-}
-
-// TestTableSchema_InsertableColumnNames_NoneQualify: a table of nothing but
-// computed columns yields an empty, non-nil list rather than nil.
-func TestTableSchema_InsertableColumnNames_NoneQualify(t *testing.T) {
-	t.Parallel()
-	ts := &TableSchema{Name: "t", Columns: []Column{{Name: "ali", DefaultKind: "ALIAS"}}}
-	got := ts.InsertableColumnNames()
-	assert.Empty(t, got)
-	assert.NotNil(t, got)
-}
-
 // TestRefresh_CapturesDefaultKind: the kind is what decides insertability, so
 // it must survive the scan verbatim rather than being flattened to HasDefault.
 func TestRefresh_CapturesDefaultKind(t *testing.T) {
@@ -953,40 +1207,8 @@ func TestRefresh_CapturesDefaultKind(t *testing.T) {
 	assert.Equal(t, "MATERIALIZED", ts.Columns[1].DefaultKind)
 	assert.True(t, ts.Columns[1].HasDefault, "a computed column still reads as having a default")
 	assert.Equal(t, "DEFAULT", ts.Columns[2].DefaultKind)
-	assert.Equal(t, []string{"id", "page"}, ts.InsertableColumnNames())
-}
-
-func TestInsertableColumns_CachedAndUncachedAgree(t *testing.T) {
-	t.Parallel()
-	// A literal-built TableSchema (what tests construct) leaves the memo nil and
-	// takes the compute path; cacheInsertable is what the registry calls after a
-	// refresh. Both must answer identically, or a discovered table and a
-	// hand-built one disagree about what may be inserted.
-	ts := &TableSchema{Name: "clicks", Columns: []Column{
-		{Name: "id", Type: "UInt64"},
-		{Name: "day", Type: "Date", DefaultKind: "MATERIALIZED"},
-		{Name: "page", Type: "String"},
-		{Name: "alias", Type: "String", DefaultKind: "ALIAS"},
-		{Name: "note", Type: "String", DefaultKind: "DEFAULT"},
-	}}
-
-	uncached := ts.InsertableColumns()
-	uncachedNames := ts.InsertableColumnNames()
-	require.Nil(t, ts.insertable, "reading must not populate the memo")
-
-	ts.cacheInsertable()
-	assert.Equal(t, uncached, ts.InsertableColumns())
-	assert.Equal(t, uncachedNames, ts.InsertableColumnNames())
-	assert.Equal(t, []string{"id", "page", "note"}, ts.InsertableColumnNames(),
-		"MATERIALIZED and ALIAS are excluded; DEFAULT and plain are not")
-
-	// The memo is returned by reference, so every caller shares one slice. That
-	// is safe only while no caller writes to it — pin the contract here, since a
-	// caller that appended would corrupt every later request for this table.
-	first := ts.InsertableColumns()
-	second := ts.InsertableColumns()
-	require.NotEmpty(t, first)
-	assert.Same(t, &first[0], &second[0], "callers share the memoized backing array")
+	assert.False(t, ts.Columns[1].IsInsertable())
+	assert.True(t, ts.Columns[2].IsInsertable())
 }
 
 // refreshLines decodes the "schema registry refreshed" records in buf.
@@ -1036,9 +1258,13 @@ func TestRefresh_LogsAtInfoOnlyOnLoadOrChange(t *testing.T) {
 	require.NoError(t, sr.Refresh(ctx))
 	conn.tz = "Europe/Berlin"
 	require.NoError(t, sr.Refresh(ctx))
+	conn.objectsAsText = true
+	require.NoError(t, sr.Refresh(ctx))
+	conn.userTZ = "Asia/Tokyo"
+	require.NoError(t, sr.Refresh(ctx))
 
 	lines := refreshLines(t, buf)
-	require.Len(t, lines, 5)
+	require.Len(t, lines, 7)
 	assert.Equal(t, "INFO", lines[0]["level"], "first load")
 	assert.NotContains(t, lines[0], "tables_added", "a first load lists no tables")
 	assert.Equal(t, "DEBUG", lines[1]["level"], "nothing changed")
@@ -1056,6 +1282,16 @@ func TestRefresh_LogsAtInfoOnlyOnLoadOrChange(t *testing.T) {
 	assert.Equal(t, "INFO", lines[4]["level"], "server time zone changed")
 	assert.Equal(t, "UTC", lines[4]["previous_server_tz"])
 	assert.Equal(t, "Europe/Berlin", lines[4]["server_tz"])
+
+	assert.Equal(t, "INFO", lines[5]["level"], "another typing of objects")
+	assert.Equal(t, false, lines[4]["objects_as_text"])
+	assert.Equal(t, true, lines[5]["objects_as_text"])
+	assert.True(t, sr.Get("clicks").ObjectsAsText)
+
+	assert.Equal(t, "INFO", lines[6]["level"], "the user's time zone changed")
+	assert.Equal(t, "Europe/Berlin", lines[6]["previous_user_tz"])
+	assert.Equal(t, "Asia/Tokyo", lines[6]["user_tz"])
+	assert.NotContains(t, lines[6], "previous_server_tz")
 }
 
 func TestSchemaChanges(t *testing.T) {
@@ -1173,7 +1409,7 @@ func TestRefresh_SendsTraceContext(t *testing.T) {
 
 	spans := rec.Ended()
 	require.Len(t, spans, 1)
-	require.Len(t, sent, 4, "timezone, version, system.columns, system.tables")
+	require.Len(t, sent, 6, "both timezones, version, getSetting, system.columns, system.tables")
 	for _, sc := range sent {
 		assert.Equal(t, spans[0].SpanContext(), sc)
 	}
@@ -1293,5 +1529,53 @@ func TestStartAutoRefresh_CanceledRefreshIsNotAFailure(t *testing.T) {
 	require.Len(t, spans, 2)
 	for _, span := range spans {
 		assert.Equal(t, codes.Unset, span.Status().Code)
+	}
+}
+
+// TestRefresh_Views: a table is a view by the name of its engine, and a materialized one names
+// the table it reads from where there is exactly one, of an engine known to take records, which was
+// discovered. So is a table into which ClickHouse takes no INSERT.
+func TestRefresh_Views(t *testing.T) {
+	t.Parallel()
+	conn := &fakeConn{
+		tables: [][2]string{
+			{"events", "CREATE TABLE d.events (`id` UInt64) ENGINE = MergeTree ORDER BY id COMMENT 'ENGINE = View'"},
+			{"clicks", "CREATE TABLE d.clicks (`id` UInt64) ENGINE = Memory"},
+			{"all", "CREATE TABLE d.all (`id` UInt64) ENGINE = Merge('d', 's$')"},
+			{"random", "CREATE TABLE d.random (`id` UInt64) ENGINE = GenerateRandom(1, 5, 3)"},
+			{"codes", "CREATE DICTIONARY d.codes (`id` UInt64) PRIMARY KEY id SOURCE(NULL()) LIFETIME(0) LAYOUT(HASHED())"},
+			{"lookup", "CREATE TABLE d.lookup (`id` UInt64) ENGINE = Dictionary('d.codes')"},
+			{"plain", "CREATE VIEW d.plain (`id` UInt64) AS SELECT id FROM d.events"},
+			{"own", "CREATE MATERIALIZED VIEW d.own (`id` UInt64) ENGINE = Memory AS SELECT id FROM d.events"},
+			{"to", "CREATE MATERIALIZED VIEW d.to TO d.clicks (`id` UInt64) AS SELECT id FROM d.events"},
+			{"both", "CREATE MATERIALIZED VIEW d.both TO d.clicks (`id` UInt64) AS SELECT id FROM d.events"},
+			{"second", "CREATE MATERIALIZED VIEW d.second TO d.clicks (`id` UInt64) AS SELECT id FROM d.own"},
+			{"merged", "CREATE MATERIALIZED VIEW d.merged TO d.clicks (`id` UInt64) AS SELECT id FROM d.all"},
+			{"buffer", "CREATE TABLE d.buffer (`id` UInt64) ENGINE = Buffer('d', 'clicks', 1, 10, 100, 10, 100, 1, 1)"},
+			{"buffered", "CREATE MATERIALIZED VIEW d.buffered TO d.clicks (`id` UInt64) AS SELECT id FROM d.buffer"},
+			{"stray", "CREATE MATERIALIZED VIEW d.stray TO d.clicks (`id` UInt64) AS SELECT id FROM d.new"},
+			{"new", "CREATE TABLE d.new (`id` UInt64) ENGINE = Memory"}, // no columns were read of it
+		},
+		readBy: map[string][]string{"events": {"own", "to", "both", "gone"}, "clicks": {"both"}, "own": {"second"}, "all": {"merged"}, "buffer": {"buffered"}, "new": {"stray"}},
+	}
+	for _, table := range conn.tables[:len(conn.tables)-1] {
+		conn.columns = append(conn.columns, fakeColumn{table: table[0], name: "id", chType: "UInt64", position: 1})
+	}
+	reg := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
+	require.NoError(t, reg.Refresh(context.Background()))
+
+	for name, want := range map[string]struct {
+		view          bool
+		from, refuses string
+	}{
+		"events": {}, "clicks": {}, "plain": {view: true}, "own": {view: true, from: "events"}, "to": {view: true, from: "events"},
+		"all": {refuses: "Merge"}, "random": {refuses: "GenerateRandom"}, "codes": {refuses: "Dictionary"}, "lookup": {refuses: "Dictionary"},
+		"both": {view: true}, "second": {view: true}, "merged": {view: true}, "buffer": {}, "buffered": {view: true}, "stray": {view: true},
+	} {
+		ts, err := reg.Lookup(name)
+		require.NoError(t, err)
+		assert.Equal(t, want.view, ts.IsView(), name)
+		assert.Equal(t, want.refuses, ts.RefusesInserts(), name)
+		assert.Equal(t, want.from, ts.ReadsFrom, name)
 	}
 }

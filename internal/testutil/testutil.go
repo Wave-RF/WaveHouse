@@ -16,18 +16,21 @@ import (
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/mq"
 	"github.com/Wave-RF/WaveHouse/internal/testutil/storedir"
+	"github.com/Wave-RF/WaveHouse/pkg/chsql"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
 
 // NewTestSchemaRegistry creates a SchemaRegistry pre-loaded with the given
 // table schemas, without a real ClickHouse: a mock connection serves the
 // schemas as system.columns rows (UTC as the server zone) and the registry is
-// built by the real discovery path — NewSchemaRegistry + Refresh — so
-// timestamp column specs are precomputed exactly as in production.
+// built by the real discovery path — NewSchemaRegistry + Refresh — so the
+// derived fields are computed exactly as in production.
 //
 // The registry holds schemas rebuilt from those rows (Name, Type, HasDefault,
-// DefaultKind, DefaultExpression, Position, DDL; IsNullable derived from the
-// type string), not the caller's structs.
+// DefaultKind, DefaultExpression, Position, DDL, ReadsFrom; IsNullable derived from the
+// type string), not the caller's structs. A DDL that begins with CREATE VIEW or CREATE
+// MATERIALIZED VIEW makes the table a view, one that begins with CREATE DICTIONARY a
+// dictionary, and one with ENGINE = Merge(, Dictionary( or GenerateRandom( a table of it.
 func NewTestSchemaRegistry(t testing.TB, tables []*discovery.TableSchema) *discovery.SchemaRegistry {
 	t.Helper()
 	conn := &schemaConn{tables: tables}
@@ -90,9 +93,29 @@ func (c *schemaConn) Query(_ context.Context, q string, _ ...any) (driver.Rows, 
 		for _, t := range c.tables {
 			ddl := t.DDL
 			if ddl == "" {
-				ddl = "CREATE TABLE test." + t.Name + " (…) ENGINE = MergeTree"
+				ddl = mockDDL(t)
 			}
-			r.rows = append(r.rows, [2]string{t.Name, ddl})
+			row := tableRow{name: t.Name, ddl: ddl, engine: "MergeTree"}
+			switch {
+			case strings.HasPrefix(ddl, "CREATE VIEW "):
+				row.engine = "View"
+			case strings.HasPrefix(ddl, "CREATE MATERIALIZED VIEW "):
+				row.engine = "MaterializedView"
+			case strings.HasPrefix(ddl, "CREATE DICTIONARY "):
+				row.engine = "Dictionary"
+			default:
+				for _, engine := range []string{"Dictionary", "GenerateRandom", "Merge"} {
+					if strings.Contains(ddl, " ENGINE = "+engine+"(") {
+						row.engine = engine
+					}
+				}
+			}
+			for _, view := range c.tables {
+				if view.ReadsFrom == t.Name {
+					row.views = append(row.views, view.Name)
+				}
+			}
+			r.rows = append(r.rows, row)
 		}
 		return r, nil
 	}
@@ -118,15 +141,48 @@ func (c *schemaConn) Query(_ context.Context, q string, _ ...any) (driver.Rows, 
 	return r, nil
 }
 
-// UTCRow is a driver.Row stub answering Refresh's single-string probes with
-// "UTC" — for any mock driver.Conn that must satisfy the schema-refresh path
+// mockDDL renders a table the way system.tables.create_table_query would for
+// its columns on a keyless MergeTree, so the type layer compiles a fixture
+// from its own definition as it does a real table.
+func mockDDL(t *discovery.TableSchema) string {
+	var b strings.Builder
+	b.WriteString("CREATE TABLE test." + chsql.QuoteIdent(t.Name) + " (")
+	for i, col := range t.Columns {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(chsql.QuoteIdent(col.Name) + " " + col.Type)
+		kind := col.DefaultKind
+		if kind == "" && col.HasDefault {
+			kind = "DEFAULT"
+		}
+		switch {
+		case kind == "EPHEMERAL":
+			b.WriteString(" EPHEMERAL")
+			if col.DefaultExpression != "" {
+				b.WriteString(" " + col.DefaultExpression)
+			}
+		case kind != "" && col.DefaultExpression != "":
+			b.WriteString(" " + kind + " " + col.DefaultExpression)
+		}
+	}
+	b.WriteString(") ENGINE = MergeTree ORDER BY tuple()")
+	return b.String()
+}
+
+// UTCRow is a driver.Row stub answering Refresh's one-value probes with "UTC", or with
+// true — for any mock driver.Conn that must satisfy the schema-refresh path
 // without caring which probe it is answering.
 type UTCRow struct{ driver.Row }
 
 func (UTCRow) Scan(dest ...any) error {
 	if len(dest) == 1 {
-		if s, ok := dest[0].(*string); ok {
-			*s = "UTC"
+		switch d := dest[0].(type) {
+		case *string:
+			*d = "UTC"
+			return nil
+		case *bool:
+			*d = true
 			return nil
 		}
 	}
@@ -191,11 +247,17 @@ func (r *columnRows) Scan(dest ...any) error {
 func (*columnRows) Close() error { return nil }
 func (*columnRows) Err() error   { return nil }
 
-// tableRows plays a system.tables result set: one {name, create_table_query}
-// pair per table.
+// tableRow is one system.tables row, in the order Refresh selects: the last is the
+// materialized views that read from the table.
+type tableRow struct {
+	name, ddl, engine string
+	views             []string
+}
+
+// tableRows plays a system.tables result set.
 type tableRows struct {
 	driver.Rows
-	rows [][2]string
+	rows []tableRow
 	next int
 }
 
@@ -206,16 +268,21 @@ func (r *tableRows) Next() bool {
 
 func (r *tableRows) Scan(dest ...any) error {
 	row := r.rows[r.next-1]
-	if len(dest) != len(row) {
-		return fmt.Errorf("expected %d scan dests, got %d", len(row), len(dest))
+	if len(dest) != 4 {
+		return fmt.Errorf("expected 4 scan dests, got %d", len(dest))
 	}
-	for i, d := range dest {
-		s, ok := d.(*string)
+	for i, want := range []string{row.name, row.ddl, row.engine} {
+		s, ok := dest[i].(*string)
 		if !ok {
-			return fmt.Errorf("dest %d: expected *string, got %T", i, d)
+			return fmt.Errorf("dest %d: expected *string, got %T", i, dest[i])
 		}
-		*s = row[i]
+		*s = want
 	}
+	views, ok := dest[3].(*[]string)
+	if !ok {
+		return fmt.Errorf("dest 3: expected *[]string, got %T", dest[3])
+	}
+	*views = row.views
 	return nil
 }
 

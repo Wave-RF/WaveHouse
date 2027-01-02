@@ -108,6 +108,7 @@ func Run(t *testing.T, h Harness) {
 		{"MaxBytesReportsTheBudget", true, maxBytesReportsTheBudget},
 		{"Stats", true, stats},
 		{"QueueFull", h.Fill != nil, queueFull},
+		{"TooLarge", true, tooLarge},
 		{"AnUnackedEventHoldsBackOnlyItself", true, anUnackedEventHoldsBackOnlyItself},
 	}
 	// Not parallel: it swaps the publish histogram, and runs before the

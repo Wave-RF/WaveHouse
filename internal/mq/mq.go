@@ -214,13 +214,18 @@ var ErrQueueFull = errors.New("ingest queue is full")
 // publish failures are plain errors.
 var ErrUnavailable = errors.New("message queue unavailable")
 
+// ErrTooLarge is returned by Publisher.Publish for an event larger than the
+// broker or its queue takes. Nothing was stored, and the same event will never
+// be.
+var ErrTooLarge = errors.New("event is larger than the queue takes")
+
 // Publisher appends events to the ingest queue.
 type Publisher interface {
 	// Publish stores data as one event on topic, in the ingest queue that
 	// holds the topic's tenant. A topic without a valid tenant is refused
 	// before anything is sent. ErrQueueFull when that queue refuses the event
 	// at a byte limit (or, per tenant, cannot be opened yet), ErrUnavailable
-	// when the broker cannot take it now.
+	// when the broker cannot take it now, ErrTooLarge when it never will.
 	Publish(ctx context.Context, topic Topic, data []byte, opts ...PublishOpt) error
 	Close() error
 }
@@ -238,7 +243,7 @@ type Publisher interface {
 // implementation's.
 type Stage interface {
 	// Publish stores data as one record on topic's dedupe shard. Its errors
-	// are Publisher.Publish's.
+	// are Publisher.Publish's, ErrTooLarge for the records that it refuses.
 	Publish(ctx context.Context, topic Topic, data []byte, opts ...PublishOpt) error
 	// CreateConsumer is ConsumerManager's, over the stage.
 	ConsumerManager

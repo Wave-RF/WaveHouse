@@ -179,7 +179,7 @@ func (w *IngestWorker) insert(ctx context.Context, tableName string, columns []s
 		err = fmt.Errorf("%w: %w", errFlushDeadline, err)
 		result = retryDeadline
 	default:
-		result = chconn.Classify(err).String()
+		result = insertClass(err).String()
 	}
 	workerMetrics.insertSeconds.Record(ctx, time.Since(start).Seconds(), observability.MetricAttrs(ctx,
 		attribute.String("mode", mode),
