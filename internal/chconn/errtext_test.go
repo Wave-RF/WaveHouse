@@ -2,10 +2,13 @@ package chconn
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestWithoutDefinitionText: a CHECK violation keeps the sentence naming the
@@ -61,6 +64,37 @@ func TestWithoutDefinitionText(t *testing.T) {
 	} {
 		assert.Equal(t, tt.want, WithoutDefinitionText(tt.code, tt.in), "%q", tt.in)
 	}
+}
+
+// TestWithoutDefinitionText_Long: a message over maxText keeps its head and its
+// tail, whole characters only, and what withholds one is looked for in all of it.
+func TestWithoutDefinitionText_Long(t *testing.T) {
+	t.Parallel()
+	const head, tail = "Cannot read floating point value here: ", ": (while reading the value of key f): (at row 7)"
+	for _, char := range []string{"x", "é", "€", "😀"} {
+		for shift := range len(char) {
+			quoted := strings.Repeat("y", shift) + strings.Repeat(char, 100_000/len(char))
+			got := WithoutDefinitionText(72, head+quoted+tail)
+			assert.LessOrEqual(t, len(got), maxText)
+			assert.Greater(t, len(got), maxText-100)
+			assert.True(t, utf8.ValidString(got), "%q", got)
+			assert.True(t, strings.HasPrefix(got, head+strings.Repeat("y", shift)+char), "%q", got)
+			assert.True(t, strings.HasSuffix(got, char+tail), "%q", got)
+			start, rest, _ := strings.Cut(got, " … [")
+			left, end, ok := strings.Cut(rest, " bytes not shown] … ")
+			require.True(t, ok, "%q", got)
+			assert.Equal(t, strconv.Itoa(len(head+quoted+tail)-len(start)-len(end)), left)
+		}
+	}
+	whole := head + strings.Repeat("x", maxText-len(head+tail)) + tail
+	assert.Equal(t, whole, WithoutDefinitionText(72, whole))
+	assert.NotEqual(t, "x"+whole, WithoutDefinitionText(72, "x"+whole))
+	for _, marker := range []string{": in scope _CAST('constvalue')", " value of type Enum8", " Enum8('constvalue' = 1)"} {
+		quoted := strings.Repeat("x", 50_000)
+		assert.Equal(t, DefinitionWithheld, WithoutDefinitionText(72, head+quoted+marker+quoted+tail))
+	}
+	// Bytes that are no characters: what is kept ends where they begin.
+	assert.Equal(t, head[:len(head)-1]+" … [5001 bytes not shown] … "+tail, WithoutDefinitionText(72, head+strings.Repeat("\x80", 5000)+tail))
 }
 
 // ownDefinition is a constant of the table.

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -510,6 +511,40 @@ func TestRefusal_KeepsTheReaderMessage(t *testing.T) {
 	for code := range chconn.ReaderCodes {
 		assert.True(t, covered[code], "reader code %d has no case", code)
 	}
+}
+
+// TestRefusal_LongMessage: a refusal says what was wrong and, where ClickHouse
+// does, in which column, however long the value or what follows the record is.
+func TestRefusal_LongMessage(t *testing.T) {
+	t.Parallel()
+	onEachLine(t, []discovery.Column{{Name: "s", Type: "String"}, {Name: "f", Type: "Float64"}}, func(t *testing.T, eng *Engine, _ string) {
+		tbl, err := eng.Table(tenant.Default, "src")
+		require.NoError(t, err)
+		defer tbl.Release()
+		const csv, tsv, ndjson = "é,1.5\n", "é\t1.5\n", "{\"s\":\"é\",\"f\":1.5}\n"
+		for _, value := range []string{"zz", strings.Repeat("é", 50_000)} {
+			for _, tt := range []struct {
+				format      Format
+				body, where string
+			}{
+				{FormatCSV, csv + "b," + value + "\n" + strings.Repeat(csv, 6_000), ""},
+				{FormatTSV, tsv + "b\t" + value + "\n" + strings.Repeat(tsv, 6_000), ""},
+				{FormatJSONEachRow, ndjson + `{"s":"b","f":"` + value + "\"}\n" + strings.Repeat(ndjson, 2_000), ": (while reading the value of key f)"},
+				{FormatJSONEachRow, ndjson + `{"s":"b","` + value + "\":1}\n" + strings.Repeat(ndjson, 2_000), ""},
+			} {
+				b, err := tbl.IngestWith(tt.format, IngestOptions{}, []byte(tt.body))
+				require.NoError(t, err)
+				require.NotNil(t, b.Refused, "%.40q", tt.body)
+				assert.Contains(t, []int{27, 72, 117}, b.Refused.Code)
+				assert.Equal(t, 2, b.Refused.Record)
+				msg := b.Refused.Message
+				assert.Regexp(t, "^(Cannot (parse|read) |Unknown field found |Expected end of line)", msg)
+				assert.LessOrEqual(t, len(msg), 1<<10)
+				assert.True(t, utf8.ValidString(msg), "%q", msg)
+				assert.True(t, strings.HasSuffix(msg, tt.where), "%q", msg)
+			}
+		}
+	})
 }
 
 // TestRefusal_KeepsNoDeclaredString: a record's bad value for a column whose

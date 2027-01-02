@@ -464,7 +464,7 @@ func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *check
 		if res.Outcome == chtypes.Rejected && res.ErrCode != 0 &&
 			(len(res.Rows) > 0 || res.Framing != nil || c.format == FormatCSVWithNames || c.format == FormatTSVWithNames) {
 			r := refusal(res)
-			r.Message = t.ownNested(r)
+			r.Message = t.ownNested(r, res.ErrMsg)
 			if r.Record > 0 {
 				r.Record += c.rows
 			}
@@ -758,9 +758,10 @@ func refusal(res chtypes.BatchResult) *Refusal {
 
 // ownNested is a refusal's message, withheld when it is a Nested group's
 // sizes naming a column a record of t may not write: one of the two can be a
-// sibling the record did not write (a DEFAULT or MATERIALIZED one).
-func (t *Table) ownNested(r *Refusal) string {
-	a, b, ok := chconn.NestedSizes(r.Code, r.Message)
+// sibling the record did not write (a DEFAULT or MATERIALIZED one). msg is
+// ClickHouse's whole message.
+func (t *Table) ownNested(r *Refusal, msg string) string {
+	a, b, ok := chconn.NestedSizes(r.Code, msg)
 	if !ok {
 		return r.Message
 	}

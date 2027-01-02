@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // The text of a refusal that leaves the process, for the API and the ingest
@@ -110,7 +111,7 @@ const incorrectDataCode = 117
 // table's definition: a reader's message is kept, a CHECK's is cut to the
 // sentence naming it, an engine's insert check loses the value it read, which
 // can be a DEFAULT's, and any other is withheld. msg is the bare message, with
-// none of what the HTTP interface puts around it.
+// none of what the HTTP interface puts around it. A long one is shortened.
 func WithoutDefinitionText(code int, msg string) string {
 	switch {
 	case definitionMarker.MatchString(msg):
@@ -123,8 +124,32 @@ func WithoutDefinitionText(code int, msg string) string {
 	case !ReaderCodes[code], typeText.MatchString(msg), readerShapes[code] != nil && !readerShapes[code].MatchString(msg):
 		return DefinitionWithheld
 	default:
-		return engineCheck.ReplaceAllString(enumHint.ReplaceAllString(msg, ""), "$1 $2.")
+		return shorten(engineCheck.ReplaceAllString(enumHint.ReplaceAllString(msg, ""), "$1 $2."))
 	}
+}
+
+// A message over maxText bytes is cut: some quote the record's bytes, and the
+// ones after it, to the end of ClickHouse's buffer. What is kept is its head, and
+// its tail, which is where ClickHouse names the column.
+const (
+	maxText  = 1 << 10
+	textHead = 600
+	textTail = 384
+)
+
+// shorten cuts the middle out of a message over maxText, between characters.
+func shorten(msg string) string {
+	if len(msg) <= maxText {
+		return msg
+	}
+	head, tail := textHead, len(msg)-textTail
+	for head > 0 && !utf8.RuneStart(msg[head]) {
+		head--
+	}
+	for tail < len(msg) && !utf8.RuneStart(msg[tail]) {
+		tail++
+	}
+	return fmt.Sprintf("%s … [%d bytes not shown] … %s", msg[:head], tail-head, msg[tail:])
 }
 
 // maxInsertErrorBody is past maxErrorBody because ClickHouse lists the columns

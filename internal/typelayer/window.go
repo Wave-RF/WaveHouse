@@ -50,8 +50,8 @@ const wholeMemory = 256 << 20
 
 // tailMargin is how far before a window's end a refusal must sit to be taken
 // as the body's: a failure nearer the cut may be the cut's own, so the window
-// is closed or grown instead. It also keeps the bytes ClickHouse quotes after
-// the failure (up to 160) inside the window, so the message is the body's.
+// is closed or grown instead. It also keeps the bytes that most messages quote
+// after the failure (up to 160) inside the window, so the message is the body's.
 const tailMargin = 4 << 10
 
 // atRow is a record number ClickHouse puts in its message, counted from the
