@@ -240,16 +240,16 @@ func TestIngest_KeyThatPicksAMap(t *testing.T) {
 	}
 	eng := testEngine(t,
 		&discovery.TableSchema{Name: "src", Columns: columns},
-		// Only a Map among the Variant's types counts.
-		&discovery.TableSchema{Name: "beside", Columns: []discovery.Column{{Name: "v", Type: "Tuple(v Variant(UInt64, String), days Map(Date, UInt64), tags Map(String, String))"}}},
+		// Only a Map among the Variant's types counts, and none whose keys can be any text.
+		&discovery.TableSchema{Name: "beside", Columns: []discovery.Column{{Name: "v", Type: "Tuple(v Variant(UInt64, Map(FixedString(1), UInt8)), days Map(Date, UInt64), tags Map(String, String))"}}},
 	)
 	beside, err := eng.Table(tenant.Default, "beside")
 	require.NoError(t, err)
 	t.Cleanup(beside.Release)
-	b, err := beside.Ingest(FormatJSONEachRow, []byte(`{"v":{"v":1,"days":{"2020-01-0\u0031":1},"tags":{"c\u002B\u002B":"x"}}}`))
+	b, err := beside.Ingest(FormatJSONEachRow, []byte(`{"v":{"v":{"\u0031":1},"days":{"2020-01-0\u0031":1},"tags":{"c\u002B\u002B":"x"}}}`))
 	require.NoError(t, err)
 	require.Len(t, b.Rows, 1, "%+v", b.Refused)
-	assert.Equal(t, `[{"v":1,"days":{"2020-01-01":1},"tags":{"c++":"x"}}]`, string(b.Rows[0].Line), b.Rows[0].Message)
+	assert.Equal(t, `[{"v":{"1":1},"days":{"2020-01-01":1},"tags":{"c++":"x"}}]`, string(b.Rows[0].Line), b.Rows[0].Message)
 
 	const picks = "a \\u escape, which decides the type that the object is stored as"
 	for _, tt := range []struct{ record, want, refused string }{
