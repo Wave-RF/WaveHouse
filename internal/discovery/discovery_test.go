@@ -475,7 +475,7 @@ func (r *fakeTableRows) Next() bool {
 
 func (r *fakeTableRows) Scan(dest ...any) error {
 	row := append(r.rows[r.next-1][:], "View")
-	if engine := innerEngine.FindStringSubmatch(row[1]); strings.HasPrefix(row[1], "CREATE MATERIALIZED") {
+	if engine := engineOf.FindStringSubmatch(row[1]); strings.HasPrefix(row[1], "CREATE MATERIALIZED") {
 		row[2] = "MaterializedView"
 	} else if engine != nil {
 		row[2] = engine[1]

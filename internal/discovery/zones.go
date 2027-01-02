@@ -14,10 +14,27 @@ import (
 
 var (
 	// asked matches the engines whose tables are asked for their columns' zone, a closed list.
-	asked = regexp.MustCompile(`^(\w*MergeTree|(Stripe|Tiny)?Log|Memory|Null)$`)
-	// innerEngine finds the engine of a materialized view's own table in its DDL.
-	innerEngine = regexp.MustCompile("\\bENGINE = `?(\\w+)")
+	asked    = regexp.MustCompile(`^(\w*MergeTree|(Stripe|Tiny)?Log|Memory|Null)$`)
+	engineOf = regexp.MustCompile("\\bENGINE = `?(\\w+)")
 )
+
+// innerEngine is the engine of a materialized view's own table, from the view's DDL, and ""
+// for a view that writes to another table.
+func innerEngine(ddl string) string {
+	var b strings.Builder
+	from := 0
+	for _, text := range chsql.Opaque(ddl) { // a name or a comment can hold anything
+		b.WriteString(ddl[from:text.Start])
+		if from = text.End; strings.HasSuffix(b.String(), "ENGINE = ") { // `Null`
+			b.WriteString(ddl[text.Start:text.End])
+		}
+	}
+	view, _, _ := strings.Cut(b.String()+ddl[from:], " AS ")
+	if engine := engineOf.FindStringSubmatch(view); engine != nil {
+		return engine[1]
+	}
+	return ""
+}
 
 // attachZones fills each table's ColumnsTimezone. A column whose type names no zone keeps the
 // session_timezone of whoever created it until ClickHouse restarts, and nothing but the column
@@ -38,8 +55,8 @@ func attachZones(ctx context.Context, conn driver.Conn, database, serverTZ strin
 			}
 		}
 		engine := ts.engine
-		if inner := innerEngine.FindStringSubmatch(ts.DDL); engine == "MaterializedView" && inner != nil {
-			engine = inner[1]
+		if inner := innerEngine(ts.DDL); engine == "MaterializedView" && inner != "" {
+			engine = inner
 		}
 		switch {
 		case len(times) == 0 && len(states) == 0:

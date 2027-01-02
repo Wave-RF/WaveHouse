@@ -78,12 +78,16 @@ func TestRefresh_ColumnsTimezone(t *testing.T) {
 		{"states_and_others", "MergeTree", []string{"DateTime", "AggregateFunction(max, DateTime)"}, []string{serverZone}, "", ""},
 	}
 	var asked []string
-	conn.columns = append(conn.columns, fakeColumn{table: "view", name: "c0", chType: "DateTime", position: 1}, fakeColumn{table: "inner", name: "c0", chType: "DateTime", position: 1})
+	for _, name := range []string{"view", "inner", "null", "to"} {
+		conn.columns = append(conn.columns, fakeColumn{table: name, name: "c0", chType: "DateTime", position: 1})
+	}
 	conn.tables = [][2]string{
 		{"view", "CREATE VIEW d.view (`c0` DateTime) AS SELECT now() AS c0"},
 		{"inner", "CREATE MATERIALIZED VIEW d.inner (`c0` DateTime) ENGINE = MergeTree ORDER BY c0 AS SELECT c0 FROM d.own"},
+		{"null", "CREATE MATERIALIZED VIEW d.null (`c0` DateTime) ENGINE = `Null` AS SELECT c0 FROM d.own"},
+		{"to", "CREATE MATERIALIZED VIEW d.to TO d.queue (`c0` DateTime COMMENT 'an ENGINE = Log') AS SELECT c0, ENGINE = Memory FROM d.own"},
 	}
-	conn.zonesOf["inner"] = []string{userZone}
+	conn.zonesOf["inner"], conn.zonesOf["null"] = []string{userZone}, []string{userZone}
 	for _, tt := range tables {
 		for i, typ := range tt.types {
 			conn.columns = append(conn.columns, fakeColumn{table: tt.name, name: fmt.Sprintf("c%d", i), chType: typ, position: uint64(i + 1)})
@@ -97,9 +101,10 @@ func TestRefresh_ColumnsTimezone(t *testing.T) {
 	sr := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
 
 	require.NoError(t, sr.Refresh(ctx))
-	assert.ElementsMatch(t, append(asked, "inner"), conn.asked)
-	assert.Equal(t, userZone, sr.Get("inner").ColumnsTimezone)
+	assert.ElementsMatch(t, append(asked, "inner", "null"), conn.asked)
+	assert.Equal(t, []string{userZone, userZone}, []string{sr.Get("inner").ColumnsTimezone, sr.Get("null").ColumnsTimezone})
 	assert.Contains(t, sr.Get("view").ZoneCause, `the engine "View"`)
+	assert.Contains(t, sr.Get("to").ZoneCause, `the engine "MaterializedView"`)
 	for _, tt := range tables {
 		assert.Equal(t, tt.zone, sr.Get(tt.name).ColumnsTimezone, tt.name)
 		assert.Equal(t, tt.cause, sr.Get(tt.name).ZoneCause, tt.name)

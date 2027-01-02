@@ -1,7 +1,9 @@
 package typelayer
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,6 +28,7 @@ var headerColumns = []discovery.Column{
 	{Name: "it's", Type: "String"},
 	{Name: `say "hi"`, Type: "String"},
 	{Name: `back\slash`, Type: "String"},
+	{Name: "B\rC", Type: "Dynamic"},
 	{Name: "two", Type: "String"},
 	{Name: "Two", Type: "String"},
 	{Name: "\uFEFFy", Type: "String"},
@@ -93,6 +96,7 @@ func headerCases() (cases []headerCase) {
 		}
 		add("a comma in a name", format, "A\tone,two", []string{"v#", "w"}, headerCase{})
 		add("quotes in a name", format, "A\tsay \"hi\"\tit's", []string{"v#", "w", "x"}, headerCase{})
+		add("a carriage return in a name", format, "A\tB\rC", []string{"v#", "20.0"}, headerCase{})
 		add("a carriage return", format, "A\tB\r", []string{"v#", "w"}, headerCase{refused: true})
 	}
 	for _, format := range []Format{FormatCSV, FormatCSVWithNames} {
@@ -103,6 +107,8 @@ func headerCases() (cases []headerCase) {
 		add("a comma in quotes", format, `A,"one,two"`, []string{"v#", "w"}, headerCase{})
 		add("a backslash", format, `A,back\slash`, []string{"v#", "w"}, headerCase{})
 		add("spaces around the names", format, ` id , "A" `, []string{"#", "v#"}, headerCase{})
+		add("a carriage return in a bare name", format, "A,B\rC", []string{"v#", "20.0"}, headerCase{declined: notPlain + "B\rC"})
+		add("a carriage return in quotes", format, "A,\"B\rC\"", []string{"v#", "20.0"}, headerCase{})
 		add("carriage returns", format, "id,A\r", []string{"#", "v#"}, headerCase{})
 		add("a Tuple in several fields", format, "id,t,A", []string{"#", "1", "x", "v#"}, headerCase{})
 	}
@@ -204,26 +210,176 @@ func TestIngest_Header(t *testing.T) {
 }
 
 // TestIngest_HeaderPadding: a header is read again for every later window and for every
-// record judged by itself, so one that a client has padded is read only once.
+// record judged by itself, so one that a client has padded is read only once, and what would
+// need it again is declined with a message that says so.
 func TestIngest_HeaderPadding(t *testing.T) {
 	t.Parallel()
 	eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: []discovery.Column{
-		{Name: "id", Type: "UInt32", Position: 1}, {Name: "j", Type: "JSON", Position: 2},
+		{Name: "id", Type: "UInt32", Position: 1}, {Name: "j", Type: "JSON", Position: 2}, {Name: "d", Type: "Dynamic", Position: 3},
 	}})
-	records := strings.Repeat(`7,"{""a"":[1,""x"",2.0]}"`+"\n", 20) + strings.Repeat("8,{}\n", 60)
-	judge := func(pad, records, window int, body string) Batch {
-		b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, FormatCSVWithNames, IngestOptions{Window: Limits{Bytes: defaultLimits.Bytes, Records: window}}, []byte("id"+strings.Repeat(" ", pad)+",j\n"+body))
-		require.NoError(t, err)
-		return b
+	judge := func(pad, window int, rest string) Batch {
+		return judgedIn(t, eng, FormatCSVWithNames, "id"+strings.Repeat(" ", pad)+rest, window)
 	}
-	plain := judge(0, 80, 30, records)
+	records := ",j\n" + strings.Repeat(`7,"{""a"":[1,""x"",2.0]}"`+"\n", 20) + strings.Repeat("8,{}\n", 60)
+	plain := judge(0, 30, records)
 	require.Len(t, plain.Rows, 80)
 	assert.NotNil(t, plain.Rows[0].Source)
-	assert.Equal(t, plain, judge(maxPadding-100, 80, 30, records))
-	assert.Contains(t, judge(maxPadding+100, 80, 30, records).Declined, "too many to be read again")
-	once := judge(maxPadding+100, 60, 100, strings.Repeat("8,{}\n", 60))
+	assert.Equal(t, plain, judge(maxPadding-100, 30, records))
+	assert.Contains(t, judge(maxPadding+100, 30, records).Declined, padded)
+	once := judge(maxPadding+100, 100, ",j\n"+strings.Repeat("8,{}\n", 60))
 	assert.Empty(t, once.Declined)
 	assert.Len(t, once.Rows, 60)
+
+	const alone = ",d\n7,null\n8,9\n"
+	assert.True(t, judge(maxPadding-100, 100, alone).Rows[0].Accepted)
+	once = judge(maxPadding+100, 100, alone)
+	require.Len(t, once.Rows, 2)
+	assert.Equal(t, RowVerdict{Declined: true, Message: padded}, once.Rows[0])
+	assert.True(t, once.Rows[1].Accepted)
+}
+
+// TestIngest_BlankRecords: in a table of one column a blank line is a record, whatever line
+// ends the body has and wherever a window of it starts.
+func TestIngest_BlankRecords(t *testing.T) {
+	t.Parallel()
+	readsBlankRecords(t, "String", "a", `v,,"v",,v,"v"`, 2, 3)
+}
+
+// readsBlankRecords asserts that each of cells, lines with v for a value of typ or blank ones,
+// is a record of its own, and the same one in windows of each of sizes records.
+func readsBlankRecords(t *testing.T, typ, v, cells string, sizes ...int) {
+	onEachLine(t, []discovery.Column{{Name: "s", Type: typ}}, func(t *testing.T, eng *Engine, _ string) {
+		cells := strings.Split(cells, ",")
+		for _, ends := range [][]string{{"\n"}, {"\r\n"}, {"\n\r"}, {"\r\n", "\n"}} {
+			for _, header := range []string{"", "s", `"s"`, "s|" + typ} {
+				var body strings.Builder
+				for i, line := range append(strings.FieldsFunc(header, func(r rune) bool { return r == '|' }), cells...) {
+					body.WriteString(strings.ReplaceAll(line, "v", v) + ends[i%len(ends)])
+				}
+				for _, format := range []Format{FormatCSV, FormatCSVWithNames} {
+					if format == FormatCSVWithNames && (header == "" || strings.Contains(header, "|")) {
+						continue
+					}
+					whole := judgedIn(t, eng, format, body.String(), 100)
+					require.Len(t, whole.Rows, len(cells), "%v %q: %s", format, body.String(), whole.Declined)
+					for i, r := range whole.Rows {
+						require.NotNil(t, r.Line, "%v %q: record %d: %s", format, body.String(), i+1, r.Message)
+					}
+					for _, records := range sizes {
+						require.Equal(t, whole, judgedIn(t, eng, format, body.String(), records), "%v %q, %d records at once", format, body.String(), records)
+					}
+				}
+			}
+		}
+	})
+}
+
+func judgedIn(t *testing.T, eng *Engine, format Format, body string, records int) Batch {
+	b, err := eng.IngestRole(t.Context(), tenant.Default, "src", RoleShape{}, format, IngestOptions{Window: Limits{Bytes: defaultLimits.Bytes, Records: records}}, []byte(body))
+	require.NoError(t, err)
+	return b
+}
+
+// TestIngest_CarriageReturns: a carriage return in a value stays in it, also where the value
+// starts with it and the record before ends in a line feed, and so does one that ClickHouse
+// refuses.
+func TestIngest_CarriageReturns(t *testing.T) {
+	t.Parallel()
+	onEachLine(t, []discovery.Column{{Name: "s", Type: "String"}, {Name: "d", Type: "Dynamic"}}, func(t *testing.T, eng *Engine, _ string) {
+		for body, second := range map[string]string{
+			"v,null\nv,\"7\"\r\n\rx,null\na\rb,20.0\n\r\r,null\n": `["v", "7"]map[]`, "v,null\nv,7\n\r\rx,null\na\rb,20.0\n\r\r,null\n": `["v", 7]map[]`,
+		} {
+			for _, header := range []string{"", "s,d\n", "s,d\r\n", "\"s\",\"d\"\n", "s,\"d\"\r\n"} {
+				for _, format := range []Format{FormatCSV, FormatCSVWithNames} {
+					if format == FormatCSVWithNames && header == "" {
+						continue
+					}
+					for _, records := range []int{100, 1, 2, 3} {
+						var rows []string
+						for _, r := range judgedIn(t, eng, format, header+body, records).Rows {
+							rows = append(rows, fmt.Sprintf("%s%s", r.Line, r.Source))
+						}
+						assert.Equal(t, []string{`["v", "null"]map[]`, second, `["\rx", "null"]map[]`, `["a\rb", 20]map[d:20.0]`, `["\r", "null"]map[]`}, rows, "%v %q, %d records at once", format, header+body, records)
+					}
+				}
+			}
+		}
+	})
+	onEachLine(t, []discovery.Column{{Name: "s", Type: "String"}}, func(t *testing.T, eng *Engine, _ string) {
+		for _, tail := range []string{"\r\n\rx\r\n", "\r\n\r\n\rx\r\n", "\r\n\r"} {
+			for _, header := range []string{"s\r\n", "s\r\nString\r\n"} {
+				format := FormatCSVWithNames
+				if strings.Contains(header, "String") {
+					format = FormatCSV
+				}
+				for _, records := range []int{100, 2, 3, 4, 5} {
+					b := judgedIn(t, eng, format, header+strings.Repeat("\"v\"\r\n", 3)+tail, records)
+					if assert.NotNil(t, b.Refused, "%q, %d records at once", header+tail, records) {
+						assert.EqualValues(t, 117, b.Refused.Code)
+					}
+				}
+			}
+		}
+	})
+}
+
+// TestIngest_BlanksAtTheEndOfABody: ClickHouse keeps the blanks after a CSV field that the
+// body ends with, and drops them where a line end follows. A record that is judged by itself
+// keeps them too.
+func TestIngest_BlanksAtTheEndOfABody(t *testing.T) {
+	t.Parallel()
+	onEachLine(t, []discovery.Column{{Name: "d", Type: "Dynamic"}, {Name: "s", Type: "String"}}, func(t *testing.T, eng *Engine, _ string) {
+		for body, want := range map[string][]string{
+			"null,s ":                 {`["null", "s "]`},
+			"null,s \n":               {`["null", "s"]`},
+			"null,s \r\n":             {`["null", "s"]`},
+			"null,\"s\" ":             {`["null", "s"]`},
+			"7,s \t":                  {`[7, "s \t"]`},
+			"7,a \nnull,b \nnull,s\t": {`[7, "a"]`, `["null", "b"]`, `["null", "s\t"]`},
+			"\"[1,'x']\",s ":          {`["[1,'x']", "s "]`},
+			"s,d\ny,7\nz,null ":       {`[7, "y"]`, `["null ", "z"]`},
+		} {
+			format, header := FormatCSVWithNames, "d,s\n"
+			if strings.HasPrefix(body, "s,d\n") {
+				header = ""
+			}
+			for _, records := range []int{100, 1, 2, 3} {
+				lines := func(format Format, body string) (rows []string) {
+					for _, r := range judgedIn(t, eng, format, body, records).Rows {
+						rows = append(rows, string(r.Line)+r.Message)
+					}
+					return rows
+				}
+				assert.Equal(t, want, lines(format, header+body), "%q, %d records at once", header+body, records)
+				assert.Equal(t, want, lines(FormatCSV, body), "%q, %d records at once", body, records)
+			}
+		}
+	})
+}
+
+// TestAppendRecord_CarriageReturns: a CSV record put behind another keeps the carriage
+// return that it starts with, and the other its value, whatever that one's line end is.
+func TestAppendRecord_CarriageReturns(t *testing.T) {
+	t.Parallel()
+	onEachLine(t, []discovery.Column{{Name: "a", Type: "String"}, {Name: "b", Type: "String"}}, func(t *testing.T, eng *Engine, _ string) {
+		lines := func(body []byte) (rows []string) {
+			for _, r := range judgedIn(t, eng, FormatCSVWithNames, string(body), 100).Rows {
+				rows = append(rows, string(r.Line))
+			}
+			return rows
+		}
+		for _, last := range []string{"7", "7\n", "7\r\n", "7\n\r", "7\r\r\n", "7 \r\n", `"7"`, "\"7\"\n", "\"7\"\r\n", "\"7\" \r\n", "\"7\"\n\r", "\"7\r\"\r\n", "\n", "\r\n", "7,\r\n"} {
+			for first, second := range map[string]string{"v,": "\rx,8\n", "\rv,": "\r\rx,8\r\n"} {
+				before, _ := appendRecord(FormatCSV, []byte("a,b\n"), []byte(first+last))
+				body, start := appendRecord(FormatCSV, slices.Clone(before), []byte(second))
+				assert.True(t, bytes.HasPrefix(body[start:], []byte(second)), "%q", body)
+				one, two := lines(before), lines(append([]byte("a,b\n\r"), second...))
+				if assert.Equal(t, []int{1, 1}, []int{len(one), len(two)}, "%q", body) {
+					assert.Equal(t, append(one, two...), lines(body), "%q", body)
+				}
+			}
+		}
+	})
 }
 
 // TestIngest_LaterWindowsStartAtTheirRecord: a body is declined when ClickHouse does not

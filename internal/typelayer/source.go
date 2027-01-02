@@ -525,6 +525,10 @@ func (t *Table) judgeAlone(c *cursor, win []byte, res chtypes.BatchResult, own [
 			some, alone[i] = append(some, i), true
 		}
 	}
+	unread := "the record could not be read as it would be stored"
+	if c.header != nil && c.header.again == nil {
+		unread = padded
+	}
 	judge := func(some []int) bool { return t.judgeApart(c, win, res, some, cmp, chk, out) }
 	for part := range parts(some, func(i int) int { return len(inputOf(win, res.Rows[i])) }) {
 		if len(part) > 1 && judge(part) {
@@ -536,7 +540,7 @@ func (t *Table) judgeAlone(c *cursor, win []byte, res chtypes.BatchResult, own [
 			}
 			for i := range few {
 				if !judge(few[i : i+1]) {
-					out.Rows[few[i]] = RowVerdict{Declined: true, Message: "the record could not be read as it would be stored"}
+					out.Rows[few[i]] = RowVerdict{Declined: true, Message: unread}
 				}
 			}
 		}
@@ -655,16 +659,14 @@ func (t *Table) judgeApart(c *cursor, win []byte, res chtypes.BatchResult, some 
 			return false
 		}
 	}
-	lead := len(body)
-	for _, i := range some {
-		if body = append(body, inputOf(win, res.Rows[i])...); body[len(body)-1] != '\n' {
-			body = append(body, '\n')
-		}
+	starts := make([]int, len(some))
+	for n, i := range some {
+		body, starts[n] = appendRecord(c.format, body, inputOf(win, res.Rows[i]))
 	}
 	if c.header == nil {
 		base = c.later // which takes no record for a header
 		if c.format == FormatTSV {
-			body, base, lead = t.underHeader(body, t.listedColumns(c.format), base)
+			body, base = t.underHeader(body, t.listedColumns(c.format), base, starts)
 		}
 	}
 	settings := t.apart(base, len(some))
@@ -676,7 +678,7 @@ func (t *Table) judgeApart(c *cursor, win []byte, res chtypes.BatchResult, some 
 		}
 		hashes = nil
 	}
-	if c.format != FormatJSONEachRow && misplaced(lead, read) {
+	if c.format != FormatJSONEachRow && misplaced(read, starts...) {
 		return false
 	}
 	for n, row := range hashes {
@@ -795,6 +797,29 @@ func inputOf(win []byte, row chtypes.RowResult) []byte {
 		return nil
 	}
 	return win[s.Off : s.Off+s.Len]
+}
+
+// appendRecord appends record to body and returns where it starts. What is before it gets
+// the line end that it can lack, and record none: ClickHouse keeps the blanks after a CSV
+// field that the body ends with. In CSV a carriage return after the line feed is a part of
+// the line end, so a blank record is appended without the one before it, and the line before
+// a record that starts with one is given an end that takes no more.
+func appendRecord(format Format, body, record []byte) (joined []byte, start int) {
+	if len(body) > 0 && !bytes.HasSuffix(body, []byte("\n")) && !bytes.HasSuffix(body, []byte("\n\r")) {
+		body = append(body, '\n')
+	}
+	if separated(format) == FormatCSV {
+		leads := bytes.HasPrefix(record, []byte("\r"))
+		switch {
+		case string(record) == "\r\n":
+			record = record[1:]
+		case leads && bytes.HasSuffix(body, []byte("\r\n")) && !bytes.HasSuffix(body, []byte("\r\r\n")):
+			body = append(body[:len(body)-2], '\n', '\r')
+		case leads && bytes.HasSuffix(body, []byte("\n")):
+			body = append(body, '\r')
+		}
+	}
+	return append(body, record...), len(body)
 }
 
 // failCheck refuses v's row for what became of the check when it was read.

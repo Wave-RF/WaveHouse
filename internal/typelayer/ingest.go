@@ -444,7 +444,7 @@ type checkState struct {
 // of res, numbered after the base records earlier windows answered. A refusal
 // or a decline is the whole body's answer, whichever window it came from.
 func (t *Table) batch(c *cursor, win []byte, res chtypes.BatchResult, chk *checkState, keep int) Batch {
-	if c.off > 0 && c.format != FormatJSONEachRow && misplaced(len(c.prefix), res) {
+	if c.off > 0 && c.format != FormatJSONEachRow && misplaced(res, len(c.prefix)) {
 		return Batch{Declined: fmt.Sprintf("chtypes did not read record %d where the part before it ended", c.rows+1)}
 	}
 	// Before ClickHouse's own message: where it took the header for a record, that says

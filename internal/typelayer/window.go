@@ -454,17 +454,20 @@ func (t *Table) tsvHeader(names []string) []byte {
 	return slices.Concat([]byte(strings.Join(fields, "\t")+"\n"), t.typesRow(FormatTSV, names), []byte("\n"))
 }
 
-// underHeader is body, TSV records that are read again, the settings to read it with, and
-// the size of what it puts before them: a header of our own where the first of them may have
-// a carriage return at its end.
-func (t *Table) underHeader(body []byte, names []string, settings map[string]string) ([]byte, map[string]string, int) {
+// underHeader is body, TSV records that are read again, and the settings to read it with:
+// under a header of our own where the first of them may have a carriage return at its end.
+// It moves starts, where they start, by that.
+func (t *Table) underHeader(body []byte, names []string, settings map[string]string, starts []int) ([]byte, map[string]string) {
 	if bytes.IndexByte(body, '\r') < 0 {
-		return body, settings, 0
+		return body, settings
 	}
 	settings = maps.Clone(settings)
 	settings["input_format_tsv_detect_header"] = "1"
 	header := t.tsvHeader(names)
-	return slices.Concat(header, body), settings, len(header)
+	for i := range starts {
+		starts[i] += len(header)
+	}
+	return slices.Concat(header, body), settings
 }
 
 // separated is FormatTSV for a TSV format and FormatCSV for a CSV one.
@@ -485,6 +488,8 @@ type bodyHeader struct {
 // read again, before every later window and every record that is judged by itself: what a
 // client pads it with must not take longer to read than they do.
 const maxPadding = 4 << 10
+
+var padded = fmt.Sprintf("the body's header has more than %d bytes beside its names, too many to be read again", maxPadding)
 
 // byteOrderMark is what some clients, Excel among them, begin a UTF-8 text with.
 var byteOrderMark = []byte("\xEF\xBB\xBF")
@@ -554,11 +559,22 @@ func (t *Table) headerOf(c *cursor, win []byte, res chtypes.BatchResult) (h *bod
 		h.columns = append(h.columns, column)
 		size += len(`"",`) + len(field.text)
 	}
+	last := rows[len(rows)-1]
+	quoted := last[len(last)-1].quoted
 	if c.format == FormatCSV || c.format == FormatTSV {
 		types := t.typesRow(c.format, h.columns)
 		if size += len(types); len(rows) == 1 {
-			head = slices.Concat(head, types, head[len(bytes.TrimRight(head, "\r\n")):])
+			head, quoted = slices.Concat(bytes.TrimRight(head, "\r\n"), []byte("\n"), types, []byte("\n")), true
 		}
+	}
+	if separated(c.format) == FormatCSV {
+		// The reader takes a carriage return after a line feed as a part of the line end, and
+		// it can be the first byte of the record that comes next. These ends take no more.
+		end := "\n\r"
+		if quoted {
+			end = "\r\n"
+		}
+		head = slices.Concat(bytes.TrimRight(head, "\r\n"), []byte(end))
 	}
 	if len(head) <= size+maxPadding {
 		h.again = head
@@ -582,16 +598,20 @@ func (t *Table) typesRow(format Format, columns []string) []byte {
 	return []byte(strings.Join(fields, separator))
 }
 
-// misplaced reports whether the first record that res read in a CSV or TSV body is not the
-// one right after lead, the bytes that we put before the records: one before it is a line
-// of those bytes, read as a record, and one further on leaves a record out, read as a line
-// of a header.
-func misplaced(lead int, res chtypes.BatchResult) bool {
+// misplaced reports whether the first records that res read of a CSV or TSV body do not start
+// at starts, where we put them: one before that is a line of the header that we put there,
+// read as a record, and one further on was read without what stands before it, a record that
+// was read as a line of a header or a byte that went with the line before.
+func misplaced(res chtypes.BatchResult, starts ...int) bool {
 	if len(res.Rows) == 0 {
 		return res.Outcome == chtypes.Accepted
 	}
-	first := res.Rows[0].InputSpan
-	return first == nil || offset(first.Off) != lead
+	for i, at := range starts {
+		if i == len(res.Rows) || res.Rows[i].InputSpan == nil || offset(res.Rows[i].InputSpan.Off) != at {
+			return true
+		}
+	}
+	return false
 }
 
 // textField is a field of a CSV or TSV line, without its quotes and escapes.
@@ -603,8 +623,9 @@ type textField struct {
 
 // fieldRows splits the lines of a CSV or TSV text that are not empty into fields, as
 // the reader reads them (CSV: `"` quoting with `""`, unquoted fields trimmed
-// of spaces and tabs, as is what follows a closing quote, a line ending at LF,
-// CRLF or CR; TSV: backslash escapes, a line ending at LF).
+// of spaces and tabs, as is what follows a closing quote, a line ending at LF or
+// CRLF, with a CR right after the LF, and any other CR a part of the field; TSV:
+// backslash escapes, a line ending at LF).
 func fieldRows(format Format, b []byte) (rows [][]textField) {
 	var row []textField
 	var field []byte
@@ -643,10 +664,17 @@ func fieldRows(format Format, b []byte) (rows [][]textField) {
 			field, coded = append(field, tsvUnescape(b[i])...), true
 		case x == ',' && format == FormatCSV, x == '\t' && format == FormatTSV:
 			end(false)
-		case format == FormatCSV && x == '\r' && i+1 < len(b) && b[i+1] == '\n':
-			i++
+		case format == FormatCSV && x == '\r' && i+1 < len(b) && b[i+1] != '\n':
+			field, coded = append(field, x), true
+		case format == FormatCSV && x == '\r': // the line feed comes next, or nothing
+			if i++; !quoted && i+1 < len(b) && b[i+1] == '\r' {
+				i++
+			}
 			end(true)
-		case x == '\n', format == FormatCSV && x == '\r':
+		case x == '\n':
+			if format == FormatCSV && i+1 < len(b) && b[i+1] == '\r' {
+				i++
+			}
 			end(true)
 		case quoted && (x == ' ' || x == '\t'):
 		default:
@@ -707,7 +735,7 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 	}
 	if c.off > 0 && c.header != nil && c.header.again == nil {
 		c.done = true
-		return Batch{Declined: fmt.Sprintf("the body's header has more than %d bytes beside its names, too many to be read again for a later part of the body", maxPadding)}, nil
+		return Batch{Declined: padded + " for a later part of the body"}, nil
 	}
 	c.fit(len(t.cols))
 	if !c.keyed && c.format == FormatJSONEachRow && len(t.c.keyed) > 0 {

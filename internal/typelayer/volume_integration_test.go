@@ -1233,3 +1233,38 @@ func TestIngest_HashesInTheSameCall(t *testing.T) {
 		}
 	})
 }
+
+// TestIngest_BlankRecordsAnywhere is TestIngest_BlankRecords for cells in every order of three.
+func TestIngest_BlankRecordsAnywhere(t *testing.T) {
+	t.Parallel()
+	for typ, v := range map[string]string{"String": "a", "Nullable(Int64)": "7", "Dynamic": "20.0"} {
+		t.Run(typ, func(t *testing.T) {
+			t.Parallel()
+			readsBlankRecords(t, typ, v, `,,,v,,,"v",,v,v,,v,"v",,"v",v,,"v","v",v,v,v,"v",v,"v","v","v",,`, 2, 3, 4, 5)
+		})
+	}
+}
+
+// TestIngest_CarriageReturnsBesideGoodRecords: a good record is accepted beside many that
+// start with a carriage return, in one window and in several.
+func TestIngest_CarriageReturnsBesideGoodRecords(t *testing.T) {
+	t.Parallel()
+	onEachLine(t, []discovery.Column{{Name: "s", Type: "String"}, {Name: "d", Type: "Dynamic"}}, func(t *testing.T, eng *Engine, _ string) {
+		for _, body := range []string{
+			strings.Repeat(strings.Repeat("v,7\n", 38)+"v,\"null\"\r\n\rx,7\n", 100),
+			strings.Repeat("v,7\n", 2000) + strings.Repeat("v,\"null\"\r\n\rx,7\n", 1000),
+		} {
+			for _, records := range []int{4096, 3000, 1000} {
+				b := judgedIn(t, eng, FormatCSV, body, records)
+				require.Len(t, b.Rows, 4000)
+				left := map[string]int{}
+				for _, r := range b.Rows {
+					if !r.Accepted || r.Declined {
+						left[r.Message]++
+					}
+				}
+				assert.Empty(t, left, "%d records at once", records)
+			}
+		}
+	})
+}

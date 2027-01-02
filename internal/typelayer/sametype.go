@@ -483,12 +483,11 @@ func otherType(what string) RowVerdict {
 // sent reads what the client sent of rows, a record as the window was read.
 func (cmp *typeComparison) sent(schema *chtypes.Schema, rows []typedRow, export Format) chtypes.BatchResult {
 	var body []byte
-	for _, row := range rows {
-		if body = append(body, row.sent...); !bytes.HasSuffix(row.sent, []byte("\n")) {
-			body = append(body, '\n')
-		}
+	starts := make([]int, len(rows))
+	for i, row := range rows {
+		body, starts[i] = appendRecord(cmp.format, body, row.sent)
 	}
-	return cmp.read(schema, cmp.format, body, len(rows), cmp.fields, export)
+	return cmp.read(schema, cmp.format, body, len(rows), cmp.fields, export, starts...)
 }
 
 // stored reads the cells of rows as the INSERT will.
@@ -512,8 +511,9 @@ func encodeRows(rows [][]json.RawMessage) (body []byte) {
 	return body
 }
 
-// read is an empty result when ClickHouse did not take every record of body.
-func (cmp *typeComparison) read(schema *chtypes.Schema, format Format, body []byte, records int, columns []string, export Format) chtypes.BatchResult {
+// read is an empty result when ClickHouse did not take every record of body, each where starts
+// has it.
+func (cmp *typeComparison) read(schema *chtypes.Schema, format Format, body []byte, records int, columns []string, export Format, starts ...int) chtypes.BatchResult {
 	if schema == nil {
 		return chtypes.BatchResult{}
 	}
@@ -522,9 +522,8 @@ func (cmp *typeComparison) read(schema *chtypes.Schema, format Format, body []by
 		settings = cmp.table.apart(cmp.cursor.later, records)
 	}
 	settings["input_format_csv_detect_header"], settings["input_format_tsv_detect_header"] = "0", "0" // sent leaves it out
-	lead := 0
 	if format == FormatTSV {
-		body, settings, lead = cmp.table.underHeader(body, columns, settings)
+		body, settings = cmp.table.underHeader(body, columns, settings, starts)
 	}
 	if cmp.texts {
 		settings["input_format_try_infer_dates"], settings["input_format_try_infer_datetimes"] = "0", "0"
@@ -536,7 +535,7 @@ func (cmp *typeComparison) read(schema *chtypes.Schema, format Format, body []by
 		opts = append(opts, chtypes.WithMemoryLimit(wholeMemory))
 	}
 	res, err := schema.Rows(format, body, opts...)
-	if err != nil || !exportedAll(res, records) || lead > 0 && misplaced(lead, res) {
+	if err != nil || !exportedAll(res, records) || misplaced(res, starts...) {
 		return chtypes.BatchResult{}
 	}
 	return res

@@ -13,9 +13,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Wave-RF/WaveHouse/internal/chversion"
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/pkg/tenant"
 )
+
+// withStates is whether the tests have a table with an AggregateFunction column: where the
+// pinned server is not 26.8, it is not asked there.
+var withStates = chversion.Line(chversion.Test) == "26.8"
 
 // zonedTenant is the default tenant of a server, discovered as a user with a zone of its own.
 type zonedTenant struct {
@@ -127,6 +132,21 @@ func TestIntegration_TablesInTwoZones(t *testing.T) {
 	require.NoError(t, z.sr.Refresh(t.Context()))
 	assert.Empty(t, z.sr.Get("own").ColumnsTimezone)
 	t.Run("own, loaded in the server's zone", func(t *testing.T) { z.agrees(t, "own", body.String()) })
+
+	t.Run("an AggregateFunction beside a time in UTC", func(t *testing.T) {
+		if !withStates {
+			t.Skip("not asked there")
+		}
+		const columns = "id UInt8, ts DateTime, h UInt8 DEFAULT toHour(ts), last AggregateFunction(max, DateTime)"
+		utc := newZonedTenant(t, ch, "UTC", "default")
+		for _, table := range []string{"rollup", "rollup_direct"} {
+			ch.do("CREATE TABLE "+table+" ("+columns+") ENGINE = MergeTree ORDER BY id", map[string]string{"session_timezone": "UTC"}, nil)
+		}
+		ch.do("CREATE TABLE rollup_by_other ("+columns+") ENGINE = MergeTree ORDER BY id", nil, nil)
+		require.NoError(t, utc.sr.Refresh(t.Context()))
+		utc.agrees(t, "rollup", `{"id":1,"ts":"2020-01-01 23:30:00"}`+"\n"+`{"id":2,"ts":"2020-01-01T15:30:00Z"}`)
+		utc.refuses(t, "rollup_by_other", `"last"`, serverZone)
+	})
 }
 
 // TestIntegration_TablesWithoutOneZone: while the tenant's user has another zone than the
@@ -155,14 +175,17 @@ func TestIntegration_TablesWithoutOneZone(t *testing.T) {
 		ch.do("ALTER TABLE added"+suffix+" ADD COLUMN y DateTime", own, nil)
 		ch.do("ALTER TABLE added_by_other"+suffix+" ADD COLUMN y DateTime", nil, nil)
 	}
-	create("rollup", times+states, mergeTree, own)
-	create("rollup_by_other", times+states, mergeTree, nil)
-	create("only_states", "id UInt8"+states, mergeTree, nil)
+	if withStates {
+		create("rollup", times+states, mergeTree, own)
+		create("rollup_by_other", times+states, mergeTree, nil)
+		create("only_states", "id UInt8"+states, mergeTree, nil)
+	}
 	create("revoked", times, mergeTree, own)
 	for _, view := range []string{"view", "view_direct"} {
 		ch.do("CREATE MATERIALIZED VIEW "+view+" ("+times+") ENGINE = "+mergeTree+" AS SELECT id, x FROM memory", own, nil)
 	}
 	ch.do("CREATE TABLE buffered ("+times+") ENGINE = Buffer(default, view, 1, 1, 1, 1, 1, 1, 1)", nil, nil)
+	ch.do("CREATE TABLE unkept (id UInt8, x DateTime EPHEMERAL, h UInt8 DEFAULT toHour(x)) ENGINE = Memory", own, nil)
 	ch.do("CREATE USER wh IDENTIFIED BY 'test'", nil, nil)
 	ch.do("GRANT SHOW, SELECT, INSERT ON default.* TO wh", nil, nil)
 	ch.do("REVOKE SELECT(x) ON default.revoked FROM wh", nil, nil)
@@ -186,15 +209,24 @@ func TestIntegration_TablesWithoutOneZone(t *testing.T) {
 	z.refuses(t, "buffered", `the engine "Buffer"`)
 	z.refuses(t, "added", "different time zones", "`x` UTC, `y` "+userZone)
 	z.refuses(t, "added_by_other", "different time zones", "`x` "+userZone+", `y` UTC")
-	z.refuses(t, "rollup", `"last"`, userZone)
-	z.agrees(t, "rollup_by_other", body.String())
-	z.refuses(t, "only_states", "`last`")
+	if withStates {
+		z.refuses(t, "rollup", `"last"`, userZone)
+		z.agrees(t, "rollup_by_other", body.String())
+		z.refuses(t, "only_states", "`last`")
+	}
+	z.refuses(t, "unkept", "code 16")
 	z.refuses(t, "revoked", "code 497", "grant SELECT")
 
 	ch.do("GRANT SELECT(x) ON default.revoked TO wh", nil, nil)
-	ch.reload("added", "added_direct", "added_by_other", "added_by_other_direct", "rollup", "rollup_direct")
+	reloaded := []string{"added", "added_by_other"}
+	if withStates {
+		reloaded = append(reloaded, "rollup")
+	}
+	for _, name := range reloaded {
+		ch.reload(name, name+"_direct")
+	}
 	require.NoError(t, z.sr.Refresh(t.Context()))
-	for _, name := range []string{"revoked", "added", "added_by_other", "rollup"} {
+	for _, name := range append(reloaded, "revoked") {
 		z.agrees(t, name, body.String())
 	}
 
@@ -203,5 +235,7 @@ func TestIntegration_TablesWithoutOneZone(t *testing.T) {
 	same := newZonedTenant(t, ch, "UTC", "wh")
 	require.NoError(t, same.sr.Refresh(t.Context()))
 	same.agrees(t, "revoked", body.String())
-	tableOf(t, same.eng, tenant.Default, "only_states")
+	if withStates {
+		tableOf(t, same.eng, tenant.Default, "only_states")
+	}
 }
