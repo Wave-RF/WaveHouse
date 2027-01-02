@@ -3655,3 +3655,84 @@ func stageHeaders(id string, retention time.Duration) mq.Headers {
 	}
 	return h
 }
+
+// TestIngest_ViewRefused: a body of any format addressed to a view, or to a table into which
+// ClickHouse takes no INSERT, is a 400 that publishes nothing and says where to write instead,
+// if there is such a table. A view's is named where there is just one, which the role may write
+// to. A role without a grant gets what it gets for a table.
+func TestIngest_ViewRefused(t *testing.T) {
+	t.Parallel()
+	cols := []discovery.Column{{Name: "id", Type: "UInt64"}}
+	const inner, to = "CREATE MATERIALIZED VIEW d.v (`id` UInt64) ENGINE = MergeTree ORDER BY id AS SELECT id FROM d.events", "CREATE MATERIALIZED VIEW d.v TO d.target (`id` UInt64) AS SELECT id FROM d.events"
+	reg := testutil.NewTestSchemaRegistry(t, []*discovery.TableSchema{
+		{Name: "events", Columns: cols},
+		{Name: "target", Columns: cols},
+		{Name: "own_rows", Columns: cols, DDL: inner, ReadsFrom: "events"},
+		{Name: "to_table", Columns: cols, DDL: to, ReadsFrom: "events"},
+		{Name: "second", Columns: cols, DDL: to, ReadsFrom: "to_table"},
+		{Name: "plain", Columns: cols, DDL: "CREATE VIEW d.v (`id` UInt64) AS SELECT id FROM d.events"},
+		{Name: "all", Columns: cols, DDL: "CREATE TABLE d.all (`id` UInt64) ENGINE = Merge('d', '^events')"},
+		{Name: "random", Columns: cols, DDL: "CREATE TABLE d.random (`id` UInt64) ENGINE = GenerateRandom(1, 5, 3)"},
+		{Name: "codes", Columns: cols, DDL: "CREATE DICTIONARY d.codes (`id` UInt64) PRIMARY KEY id SOURCE(NULL()) LIFETIME(0) LAYOUT(HASHED())"},
+		{Name: "lookup", Columns: cols, DDL: "CREATE TABLE d.lookup (`id` UInt64) ENGINE = Dictionary('d.codes')"},
+	})
+	write := policy.RolePermissions{Insert: &policy.InsertPermissions{}}
+	views := policy.TablePolicy{"writer": write, "view_writer": write}
+	p := &policy.Policy{Tables: map[string]policy.TablePolicy{
+		"own_rows": views, "to_table": views, "second": views, "plain": views, "all": views, "random": views, "codes": views, "lookup": views, "events": {"writer": write},
+	}}
+	types := typelayertest.TestEngine(t, reg.List()...)
+	dedupe := false
+	send := func(t *testing.T, role, table, contentType, body string) *httptest.ResponseRecorder {
+		pub, stage := &testutil.MockPublisher{}, &testutil.MockPublisher{}
+		h := NewIngestHandler(fixedRegistry(reg), pub)
+		h.Types, h.Dedupe, h.PolicySource = types, stage, staticPolicy(p)
+		dedupe = !dedupe
+		h.DedupeSettings = func(*settings.Store, string) settings.Dedupe {
+			return settings.Dedupe{Enabled: dedupe, IDField: "id"}
+		}
+		req := rawIngestRequest(t, table, contentType, body)
+		w := httptest.NewRecorder()
+		h.Handle(w, withTenant(req.WithContext(auth.WithRole(req.Context(), role))))
+		assert.Empty(t, append(pub.Published(), stage.Published()...), "%s, %s", table, contentType)
+		return w
+	}
+
+	const general = " is a view, which takes no records: write to the table it reads from"
+	for _, tt := range []struct{ role, table, want string }{
+		{"writer", "own_rows", `"own_rows"` + general + `, "events"`},
+		{"writer", "to_table", `"to_table"` + general + `, "events"`},
+		{"writer", "second", `"second"` + general},
+		{"writer", "plain", `"plain"` + general},
+		{"view_writer", "own_rows", `"own_rows"` + general},
+		{"view_writer", "to_table", `"to_table"` + general},
+		{"writer", "all", `"all" is a table of the engine Merge, into which ClickHouse takes no INSERT: write to the table that holds the rows`},
+		{"writer", "random", `"random" is a table of the engine GenerateRandom, into which ClickHouse takes no INSERT`},
+		{"writer", "codes", `"codes" is a table of the engine Dictionary, into which ClickHouse takes no INSERT`},
+		{"writer", "lookup", `"lookup" is a table of the engine Dictionary, into which ClickHouse takes no INSERT`},
+	} {
+		for _, body := range [][2]string{
+			{"application/json", `{"id":1}`},
+			{"application/json", `[{"id":1},{"id":2}]`},
+			{"application/x-ndjson", "{\"id\":1}\n{\"id\":2}\n"},
+			{"text/csv", "1\n"},
+			{"text/csv; header=present", "id\n1\n2\n"},
+			{"text/tab-separated-values", "1\n2\n"},
+			{"text/tab-separated-values; header=present", "id\n1\n"},
+			{"application/json", ""},
+			{"text/plain", "x"},
+		} {
+			for range 2 { // with dedupe and without
+				testutil.AssertJSONContains(t, send(t, tt.role, tt.table, body[0], body[1]), http.StatusBadRequest, map[string]any{"error": tt.want})
+			}
+		}
+	}
+
+	table := send(t, "stranger", "target", "application/json", `{"id":1}`)
+	assert.Equal(t, http.StatusForbidden, table.Code)
+	for _, view := range []string{"own_rows", "to_table", "plain", "all", "random", "codes", "lookup"} {
+		got := send(t, "stranger", view, "application/json", `{"id":1}`)
+		assert.Equal(t, http.StatusForbidden, got.Code, view)
+		assert.Equal(t, strings.ReplaceAll(table.Body.String(), "target", view), got.Body.String(), view)
+	}
+}

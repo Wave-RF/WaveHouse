@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -91,6 +92,9 @@ type TableSchema struct {
 	// the columns keep the zone the server loaded them in (ServerTimezone).
 	Timezone string `json:"-"`
 	engine   string
+	// ReadsFrom is the table whose inserts a materialized view runs on, for a view that has
+	// exactly one in this database, of an engine in asked.
+	ReadsFrom string `json:"-"`
 	// ColumnsTimezone is the zone of the table's columns where they are all in another than
 	// the server's tables (ServerTimezone); see attachZones.
 	ColumnsTimezone string `json:"-"`
@@ -503,14 +507,31 @@ func sameColumn(a, b Column) bool {
 		a.DefaultExpression == b.DefaultExpression && a.Position == b.Position
 }
 
-// attachDDL fills each discovered table's DDL and engine from system.tables. A table listed
+// IsView reports whether the table is a view of any kind, which ingest refuses: a row
+// written into a materialized one goes past the table that it reads from, and ClickHouse
+// lists no column's DEFAULT for it.
+func (ts *TableSchema) IsView() bool { return strings.HasSuffix(ts.engine, "View") }
+
+// RefusesInserts is the table's engine where ClickHouse takes no INSERT into a table of it,
+// else "". A dictionary made by CREATE DICTIONARY counts as the engine Dictionary.
+func (ts *TableSchema) RefusesInserts() string {
+	switch ts.engine {
+	case "Dictionary", "GenerateRandom", "Merge":
+		return ts.engine
+	}
+	return ""
+}
+
+// attachDDL fills each discovered table's DDL and engine from system.tables, and a
+// materialized view's ReadsFrom. A table listed
 // there but absent from tables — a view or table whose columns the system.columns
 // scan didn't return, and one created between the two queries — is skipped rather
 // than added: a TableSchema with no columns is not a schema, and the two queries
 // are not a snapshot.
 func attachDDL(ctx context.Context, conn driver.Conn, database string, tables map[string]*TableSchema) error {
 	rows, err := conn.Query(ctx,
-		`SELECT name, create_table_query, engine
+		`SELECT name, create_table_query, engine,
+		        arrayMap(d -> d.2, arrayFilter(d -> d.1 = database, arrayZip(dependencies_database, dependencies_table)))
 		 FROM system.tables
 		 WHERE database = ?
 		   AND name NOT LIKE '.%'`,
@@ -521,10 +542,15 @@ func attachDDL(ctx context.Context, conn driver.Conn, database string, tables ma
 	}
 	defer func() { _ = rows.Close() }()
 
+	sources := make(map[string][]string) // by materialized view
 	for rows.Next() {
 		var name, ddl, engine string
-		if err := rows.Scan(&name, &ddl, &engine); err != nil {
+		var views []string
+		if err := rows.Scan(&name, &ddl, &engine, &views); err != nil {
 			return fmt.Errorf("scan table row: %w", err)
+		}
+		for _, view := range views {
+			sources[view] = append(sources[view], name)
 		}
 		if ts, ok := tables[name]; ok {
 			ts.DDL, ts.engine = ddl, engine
@@ -535,6 +561,12 @@ func attachDDL(ctx context.Context, conn driver.Conn, database string, tables ma
 	// a registry whose tables are missing their DDL.
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("iterate system.tables: %w", err)
+	}
+	for view, from := range sources {
+		ts, source := tables[view], tables[from[0]]
+		if len(from) == 1 && ts != nil && source != nil && asked.MatchString(source.engine) {
+			ts.ReadsFrom = source.Name
+		}
 	}
 	return nil
 }

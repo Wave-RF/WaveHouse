@@ -181,9 +181,7 @@ func TestIntegration_TablesWithoutOneZone(t *testing.T) {
 		create("only_states", "id UInt8"+states, mergeTree, nil)
 	}
 	create("revoked", times, mergeTree, own)
-	for _, view := range []string{"view", "view_direct"} {
-		ch.do("CREATE MATERIALIZED VIEW "+view+" ("+times+") ENGINE = "+mergeTree+" AS SELECT id, x FROM memory", own, nil)
-	}
+	ch.do("CREATE MATERIALIZED VIEW view ("+times+") ENGINE = "+mergeTree+" AS SELECT id, x FROM memory", own, nil)
 	ch.do("CREATE TABLE buffered ("+times+") ENGINE = Buffer(default, view, 1, 1, 1, 1, 1, 1, 1)", nil, nil)
 	ch.do("CREATE TABLE unkept (id UInt8, x DateTime EPHEMERAL, h UInt8 DEFAULT toHour(x)) ENGINE = Memory", own, nil)
 	ch.do("CREATE USER wh IDENTIFIED BY 'test'", nil, nil)
@@ -205,7 +203,7 @@ func TestIntegration_TablesWithoutOneZone(t *testing.T) {
 		z.agrees(t, name, body.String())
 	}
 	assert.Equal(t, userZone, z.sr.Get("view").ColumnsTimezone)
-	z.agrees(t, "view", body.String())
+	assert.True(t, z.sr.Get("view").IsView(), "ingest refuses it")
 	z.refuses(t, "buffered", `the engine "Buffer"`)
 	z.refuses(t, "added", "different time zones", "`x` UTC, `y` "+userZone)
 	z.refuses(t, "added_by_other", "different time zones", "`x` "+userZone+", `y` UTC")

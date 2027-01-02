@@ -274,9 +274,10 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// TODO: prevent table-enumeration...
-	// Only whether the table exists: what the request decides from its columns,
+	// Only whether the table exists and is one: what the request decides from its columns,
 	// it decides from the schema its body is parsed with (compiledSchema).
-	if _, err := lookupSchema(w, h.Registry, store, table, "unknown table: "+table); err != nil {
+	addressed, err := lookupSchema(w, h.Registry, store, table, "unknown table: "+table)
+	if err != nil {
 		switch {
 		case errors.Is(err, discovery.ErrUnknownTable):
 			slog.WarnContext(ctx, "unknown table requested", "table", table)
@@ -292,11 +293,13 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	// record of a batch.
 	var perms *policy.ResolvedPermissions
 	var role string
+	mayInsert := func(string) bool { return true }
 
 	if h.PolicySource != nil {
 		p := h.PolicySource(store)
 		role = policy.ResolveRole(p, auth.RoleFromContext(ctx))
 		claims, _ := auth.ClaimsFromContext(ctx)
+		mayInsert = func(table string) bool { return policy.Evaluate(p, role, table, "insert", claims).Allowed }
 		perms = policy.Evaluate(p, role, table, "insert", claims)
 		if !perms.Allowed {
 			countRefusal(ctx, table, refusalForbidden)
@@ -307,6 +310,26 @@ func (h *IngestHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			)
 			return
 		}
+	}
+
+	readOnly, engine := "", addressed.RefusesInserts()
+	switch {
+	case addressed.IsView():
+		readOnly = " is a view, which takes no records: write to the table it reads from"
+		if from := addressed.ReadsFrom; from != "" && mayInsert(from) {
+			readOnly += ", " + strconv.Quote(from)
+		}
+	case engine != "":
+		readOnly = " is a table of the engine " + engine + ", into which ClickHouse takes no INSERT"
+		if engine == "Merge" {
+			readOnly += ": write to the table that holds the rows"
+		}
+	}
+	if readOnly != "" {
+		countRefusal(ctx, table, refusalReadOnly)
+		slog.WarnContext(ctx, "ingest into a view or a table that takes no INSERT refused", "table", table)
+		writeJSONError(w, http.StatusBadRequest, strconv.Quote(table)+readOnly)
+		return
 	}
 
 	// TODO: set a scope (e.g., "org_id:123") – but scope requires us to know if a table is globally shared or scoped fully by roles/org/tenant. Currently we have no real way to set this, so scopes will be empty.

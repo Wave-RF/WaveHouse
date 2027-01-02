@@ -123,6 +123,9 @@ func TestIngestRefusals_EveryReason(t *testing.T) {
 		{"a role that may not insert", func(_ *testing.T, h *IngestHandler) {
 			h.PolicySource = staticPolicy(&policy.Policy{})
 		}, one, 403, refusalForbidden},
+		{"a view", func(t *testing.T, h *IngestHandler) {
+			h.Registry = fixedRegistry(testutil.NewTestSchemaRegistry(t, []*discovery.TableSchema{{Name: "clicks", Columns: []discovery.Column{{Name: "page", Type: "String"}}, DDL: "CREATE VIEW d.clicks AS SELECT page FROM d.pages"}}))
+		}, one, 400, refusalReadOnly},
 		{"no supported content type", nil, send("text/plain", "x"), 415, refusalContentType},
 		{"a body over the cap", func(_ *testing.T, h *IngestHandler) { h.maxRequestBytes = 4 }, one, 413, refusalTooLarge},
 		{"a body that breaks off", nil, func(t *testing.T) *http.Request {

@@ -44,6 +44,7 @@ func newIngestRecordsCounter(m metric.Meter) (metric.Int64Counter, error) {
 // with none of its records on wavehouse_ingest_records_total.
 const (
 	refusalForbidden   = "forbidden"    // 401 or 403: the role may not insert into the table
+	refusalReadOnly    = "read_only"    // 400: its table is a view, or of an engine that takes no INSERT
 	refusalContentType = "content_type" // 415
 	refusalTooLarge    = "too_large"    // 413
 	refusalUnreadable  = "unreadable"   // 400: the body did not arrive whole
@@ -59,7 +60,7 @@ const (
 
 // refusalReasons is the closed set of reasons above.
 var refusalReasons = []string{
-	refusalForbidden, refusalContentType, refusalTooLarge, refusalUnreadable, refusalEmpty, refusalBusy, refusalTimeLimit,
+	refusalForbidden, refusalReadOnly, refusalContentType, refusalTooLarge, refusalUnreadable, refusalEmpty, refusalBusy, refusalTimeLimit,
 	refusalDeclined, refusalUnavailable, refusalRoleRefused, refusalFailed, refusalCanceled,
 }
 
@@ -73,7 +74,7 @@ var ingestRefusals, _ = newIngestRefusalsCounter(otel.Meter("wavehouse-ingest"))
 func newIngestRefusalsCounter(m metric.Meter) (metric.Int64Counter, error) {
 	return m.Int64Counter(
 		"wavehouse_ingest_refusals_total",
-		metric.WithDescription("POST /v1/ingest requests refused whole before any record was counted, by reason: the role (forbidden), the body (content_type, too_large, unreadable, empty), validation (busy, time_limit, declined, unavailable, role_refused, failed), or canceled when the client went away first"),
+		metric.WithDescription("POST /v1/ingest requests refused whole before any record was counted, by reason: the role (forbidden), the table (read_only), the body (content_type, too_large, unreadable, empty), validation (busy, time_limit, declined, unavailable, role_refused, failed), or canceled when the client went away first"),
 	)
 }
 

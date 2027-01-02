@@ -13,7 +13,8 @@ import (
 )
 
 var (
-	// asked matches the engines whose tables are asked for their columns' zone, a closed list.
+	// asked is a closed list of engines. Only a table of one of them is asked for its columns'
+	// zone, or named as the table that a materialized view reads from.
 	asked    = regexp.MustCompile(`^(\w*MergeTree|(Stripe|Tiny)?Log|Memory|Null)$`)
 	engineOf = regexp.MustCompile("\\bENGINE = `?(\\w+)")
 )

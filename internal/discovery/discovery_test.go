@@ -299,6 +299,7 @@ type fakeConn struct {
 	columns         []fakeColumn          // system.columns rows served on success; nil ⇒ none
 	iterErr         error                 // rows.Err() after the served rows; nil ⇒ clean iteration
 	tables          [][2]string           // system.tables rows: {name, create_table_query}
+	readBy          map[string][]string   // by table, the materialized views that read from it
 	tablesErr       error                 // non-nil ⇒ the system.tables query fails
 	onQueryArgs     func([]any)           // non-nil ⇒ observe each query's bound args
 	onCtx           func(context.Context) // non-nil ⇒ observe each statement's context
@@ -323,7 +324,7 @@ func (c *fakeConn) Query(ctx context.Context, q string, args ...any) (driver.Row
 		if c.tables == nil {
 			return &emptyRows{}, nil
 		}
-		return &fakeTableRows{rows: c.tables}, nil
+		return &fakeTableRows{rows: c.tables, readBy: c.readBy}, nil
 	}
 	n := c.calls.Add(1)
 	if int(n) <= len(c.errsThenSuccess) {
@@ -461,11 +462,13 @@ func (*fakeRows) Close() error { return nil }
 func (r *fakeRows) Err() error { return r.err }
 
 // fakeTableRows plays a system.tables result set: one {name,
-// create_table_query} pair per table, the engine read off the latter.
+// create_table_query} pair per table, the engine read off the latter, and the views
+// that read from it.
 type fakeTableRows struct {
 	driver.Rows
-	rows [][2]string
-	next int
+	rows   [][2]string
+	readBy map[string][]string
+	next   int
 }
 
 func (r *fakeTableRows) Next() bool {
@@ -477,19 +480,26 @@ func (r *fakeTableRows) Scan(dest ...any) error {
 	row := append(r.rows[r.next-1][:], "View")
 	if engine := engineOf.FindStringSubmatch(row[1]); strings.HasPrefix(row[1], "CREATE MATERIALIZED") {
 		row[2] = "MaterializedView"
+	} else if strings.HasPrefix(row[1], "CREATE DICTIONARY") {
+		row[2] = "Dictionary"
 	} else if engine != nil {
 		row[2] = engine[1]
 	}
-	if len(dest) != len(row) {
+	if len(dest) != len(row)+1 {
 		return errors.New("unexpected system.tables scan shape")
 	}
-	for i, d := range dest {
-		s, ok := d.(*string)
+	for i, want := range row {
+		s, ok := dest[i].(*string)
 		if !ok {
 			return errors.New("system.tables scan dest must be *string")
 		}
-		*s = row[i]
+		*s = want
 	}
+	views, ok := dest[len(row)].(*[]string)
+	if !ok {
+		return errors.New("system.tables scan dest of the views must be *[]string")
+	}
+	*views = r.readBy[row[0]]
 	return nil
 }
 
@@ -1519,5 +1529,53 @@ func TestStartAutoRefresh_CanceledRefreshIsNotAFailure(t *testing.T) {
 	require.Len(t, spans, 2)
 	for _, span := range spans {
 		assert.Equal(t, codes.Unset, span.Status().Code)
+	}
+}
+
+// TestRefresh_Views: a table is a view by the name of its engine, and a materialized one names
+// the table it reads from where there is exactly one, of an engine known to take records, which was
+// discovered. So is a table into which ClickHouse takes no INSERT.
+func TestRefresh_Views(t *testing.T) {
+	t.Parallel()
+	conn := &fakeConn{
+		tables: [][2]string{
+			{"events", "CREATE TABLE d.events (`id` UInt64) ENGINE = MergeTree ORDER BY id COMMENT 'ENGINE = View'"},
+			{"clicks", "CREATE TABLE d.clicks (`id` UInt64) ENGINE = Memory"},
+			{"all", "CREATE TABLE d.all (`id` UInt64) ENGINE = Merge('d', 's$')"},
+			{"random", "CREATE TABLE d.random (`id` UInt64) ENGINE = GenerateRandom(1, 5, 3)"},
+			{"codes", "CREATE DICTIONARY d.codes (`id` UInt64) PRIMARY KEY id SOURCE(NULL()) LIFETIME(0) LAYOUT(HASHED())"},
+			{"lookup", "CREATE TABLE d.lookup (`id` UInt64) ENGINE = Dictionary('d.codes')"},
+			{"plain", "CREATE VIEW d.plain (`id` UInt64) AS SELECT id FROM d.events"},
+			{"own", "CREATE MATERIALIZED VIEW d.own (`id` UInt64) ENGINE = Memory AS SELECT id FROM d.events"},
+			{"to", "CREATE MATERIALIZED VIEW d.to TO d.clicks (`id` UInt64) AS SELECT id FROM d.events"},
+			{"both", "CREATE MATERIALIZED VIEW d.both TO d.clicks (`id` UInt64) AS SELECT id FROM d.events"},
+			{"second", "CREATE MATERIALIZED VIEW d.second TO d.clicks (`id` UInt64) AS SELECT id FROM d.own"},
+			{"merged", "CREATE MATERIALIZED VIEW d.merged TO d.clicks (`id` UInt64) AS SELECT id FROM d.all"},
+			{"buffer", "CREATE TABLE d.buffer (`id` UInt64) ENGINE = Buffer('d', 'clicks', 1, 10, 100, 10, 100, 1, 1)"},
+			{"buffered", "CREATE MATERIALIZED VIEW d.buffered TO d.clicks (`id` UInt64) AS SELECT id FROM d.buffer"},
+			{"stray", "CREATE MATERIALIZED VIEW d.stray TO d.clicks (`id` UInt64) AS SELECT id FROM d.new"},
+			{"new", "CREATE TABLE d.new (`id` UInt64) ENGINE = Memory"}, // no columns were read of it
+		},
+		readBy: map[string][]string{"events": {"own", "to", "both", "gone"}, "clicks": {"both"}, "own": {"second"}, "all": {"merged"}, "buffer": {"buffered"}, "new": {"stray"}},
+	}
+	for _, table := range conn.tables[:len(conn.tables)-1] {
+		conn.columns = append(conn.columns, fakeColumn{table: table[0], name: "id", chType: "UInt64", position: 1})
+	}
+	reg := NewSchemaRegistry(sourceOf(conn), tenant.Default, func(tenant.ID) time.Duration { return time.Hour })
+	require.NoError(t, reg.Refresh(context.Background()))
+
+	for name, want := range map[string]struct {
+		view          bool
+		from, refuses string
+	}{
+		"events": {}, "clicks": {}, "plain": {view: true}, "own": {view: true, from: "events"}, "to": {view: true, from: "events"},
+		"all": {refuses: "Merge"}, "random": {refuses: "GenerateRandom"}, "codes": {refuses: "Dictionary"}, "lookup": {refuses: "Dictionary"},
+		"both": {view: true}, "second": {view: true}, "merged": {view: true}, "buffer": {}, "buffered": {view: true}, "stray": {view: true},
+	} {
+		ts, err := reg.Lookup(name)
+		require.NoError(t, err)
+		assert.Equal(t, want.view, ts.IsView(), name)
+		assert.Equal(t, want.refuses, ts.RefusesInserts(), name)
+		assert.Equal(t, want.from, ts.ReadsFrom, name)
 	}
 }

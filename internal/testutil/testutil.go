@@ -27,8 +27,9 @@ import (
 // derived fields are computed exactly as in production.
 //
 // The registry holds schemas rebuilt from those rows (Name, Type, HasDefault,
-// DefaultKind, DefaultExpression, Position, DDL; IsNullable derived from the
-// type string), not the caller's structs.
+// DefaultKind, DefaultExpression, Position, DDL, ReadsFrom; IsNullable derived from the
+// type string), not the caller's structs. A DDL that begins with CREATE VIEW or CREATE
+// MATERIALIZED VIEW makes the table a view, and one with ENGINE = Merge( a Merge table.
 func NewTestSchemaRegistry(t testing.TB, tables []*discovery.TableSchema) *discovery.SchemaRegistry {
 	t.Helper()
 	conn := &schemaConn{tables: tables}
@@ -93,7 +94,27 @@ func (c *schemaConn) Query(_ context.Context, q string, _ ...any) (driver.Rows, 
 			if ddl == "" {
 				ddl = mockDDL(t)
 			}
-			r.rows = append(r.rows, [2]string{t.Name, ddl})
+			row := tableRow{name: t.Name, ddl: ddl, engine: "MergeTree"}
+			switch {
+			case strings.HasPrefix(ddl, "CREATE VIEW "):
+				row.engine = "View"
+			case strings.HasPrefix(ddl, "CREATE MATERIALIZED VIEW "):
+				row.engine = "MaterializedView"
+			case strings.HasPrefix(ddl, "CREATE DICTIONARY "):
+				row.engine = "Dictionary"
+			default:
+				for _, engine := range []string{"Dictionary", "GenerateRandom", "Merge"} {
+					if strings.Contains(ddl, " ENGINE = "+engine+"(") {
+						row.engine = engine
+					}
+				}
+			}
+			for _, view := range c.tables {
+				if view.ReadsFrom == t.Name {
+					row.views = append(row.views, view.Name)
+				}
+			}
+			r.rows = append(r.rows, row)
 		}
 		return r, nil
 	}
@@ -225,11 +246,17 @@ func (r *columnRows) Scan(dest ...any) error {
 func (*columnRows) Close() error { return nil }
 func (*columnRows) Err() error   { return nil }
 
-// tableRows plays a system.tables result set: one {name, create_table_query}
-// pair per table, of the engine that mockDDL writes.
+// tableRow is one system.tables row, in the order Refresh selects: the last is the
+// materialized views that read from the table.
+type tableRow struct {
+	name, ddl, engine string
+	views             []string
+}
+
+// tableRows plays a system.tables result set.
 type tableRows struct {
 	driver.Rows
-	rows [][2]string
+	rows []tableRow
 	next int
 }
 
@@ -239,17 +266,22 @@ func (r *tableRows) Next() bool {
 }
 
 func (r *tableRows) Scan(dest ...any) error {
-	row := append(r.rows[r.next-1][:], "MergeTree")
-	if len(dest) != len(row) {
-		return fmt.Errorf("expected %d scan dests, got %d", len(row), len(dest))
+	row := r.rows[r.next-1]
+	if len(dest) != 4 {
+		return fmt.Errorf("expected 4 scan dests, got %d", len(dest))
 	}
-	for i, d := range dest {
-		s, ok := d.(*string)
+	for i, want := range []string{row.name, row.ddl, row.engine} {
+		s, ok := dest[i].(*string)
 		if !ok {
-			return fmt.Errorf("dest %d: expected *string, got %T", i, d)
+			return fmt.Errorf("dest %d: expected *string, got %T", i, dest[i])
 		}
-		*s = row[i]
+		*s = want
 	}
+	views, ok := dest[3].(*[]string)
+	if !ok {
+		return fmt.Errorf("dest 3: expected *[]string, got %T", dest[3])
+	}
+	*views = row.views
 	return nil
 }
 
