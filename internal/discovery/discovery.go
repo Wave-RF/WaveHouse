@@ -90,6 +90,11 @@ type TableSchema struct {
 	// profile, else the server's. ClickHouse reads a time that names none in it, while
 	// the columns keep the zone the server loaded them in (ServerTimezone).
 	Timezone string `json:"-"`
+	// ColumnsTimezone is the zone of the table's columns where they are all in another than
+	// the server's tables (ServerTimezone); see attachZones.
+	ColumnsTimezone string `json:"-"`
+	// zonesUnclear says why ColumnsTimezone is not known, for the log.
+	zonesUnclear string
 	// ObjectsAsText is set where the tenant's ClickHouse user has
 	// input_format_json_try_infer_named_tuples_from_objects off. The server's own setting
 	// decides how an object without a declared type is typed: the ingest worker does not
@@ -382,6 +387,11 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 	if err := attachDDL(ctx, conn, database, tables); err != nil {
 		return err
 	}
+	if userTZ != tzName {
+		if err := sr.attachZones(ctx, conn, database, tzName, tables); err != nil {
+			return err
+		}
+	}
 
 	var noDDL []string
 	published := make([]*TableSchema, 0, len(tables))
@@ -458,15 +468,15 @@ func (sr *SchemaRegistry) refresh(ctx context.Context) error {
 }
 
 // schemaChanges names, each sorted, the tables next has that prev lacks, the
-// tables prev had that next lacks, and the tables in both whose columns or DDL
-// (a TTL, engine setting or index) differ.
+// tables prev had that next lacks, and the tables in both whose columns, their zone
+// or DDL (a TTL, engine setting or index) differ.
 func schemaChanges(prev, next map[string]*TableSchema) (added, removed, changed []string) {
 	for name, ts := range next {
 		old, ok := prev[name]
 		switch {
 		case !ok:
 			added = append(added, name)
-		case !slices.EqualFunc(old.Columns, ts.Columns, sameColumn),
+		case !slices.EqualFunc(old.Columns, ts.Columns, sameColumn), old.ColumnsTimezone != ts.ColumnsTimezone,
 			// An empty DDL is a table gone from system.tables between the two
 			// scans (see TableSchema.DDL), not a change to it.
 			old.DDL != "" && ts.DDL != "" && old.DDL != ts.DDL:

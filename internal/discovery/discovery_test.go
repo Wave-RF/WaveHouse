@@ -302,6 +302,8 @@ type fakeConn struct {
 	tablesErr       error                 // non-nil ⇒ the system.tables query fails
 	onQueryArgs     func([]any)           // non-nil ⇒ observe each query's bound args
 	onCtx           func(context.Context) // non-nil ⇒ observe each statement's context
+	zonesOf         map[string]any        // by table, the answer on its columns' zones, a []string or an error
+	asked           []string              // the tables whose columns' zones were asked for
 }
 
 // Query serves both of Refresh's result sets. Only the system.columns call
@@ -355,6 +357,14 @@ func (c *fakeConn) QueryRow(ctx context.Context, q string, _ ...any) driver.Row 
 		}
 		return scalarRow{val: strconv.FormatBool(!c.objectsAsText)}
 	}
+	if strings.HasPrefix(q, "SELECT [timezoneOf(") {
+		table, _, _ := strings.Cut(q[strings.LastIndex(q, ".")+1:], " WHERE 0")
+		table = strings.Trim(table, "`")
+		c.asked = append(c.asked, table)
+		err, _ := c.zonesOf[table].(error)
+		zones, _ := c.zonesOf[table].([]string)
+		return scalarRow{zones: zones, err: err}
+	}
 	if c.userTZ != "" && strings.Contains(q, "timezone()") {
 		return scalarRow{val: c.userTZ}
 	}
@@ -365,8 +375,9 @@ func (c *fakeConn) QueryRow(ctx context.Context, q string, _ ...any) driver.Row 
 // string or the bool it spells, or with a canned error.
 type scalarRow struct {
 	driver.Row
-	val string
-	err error
+	val   string
+	zones []string
+	err   error
 }
 
 func (r scalarRow) Scan(dest ...any) error {
@@ -377,6 +388,9 @@ func (r scalarRow) Scan(dest ...any) error {
 		switch d := dest[0].(type) {
 		case *string:
 			*d = r.val
+			return nil
+		case *[]string:
+			*d = slices.Clone(r.zones)
 			return nil
 		case *bool:
 			var err error

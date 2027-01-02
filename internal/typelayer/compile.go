@@ -92,7 +92,7 @@ type compiled struct {
 	keyed   map[string]keyRule // of the columns that take an object's fields by name (keyedColumns)
 	stmt    string
 	compile func(stmt string) (*compiled, error) // on the same server handle
-	userTZ  string                               // the tenant's user's zone, "" where it is the server's
+	userTZ  string                               // the tenant's user's zone, "" where it is that handle's
 	hashed  lazyTable                            // withHashes'
 }
 

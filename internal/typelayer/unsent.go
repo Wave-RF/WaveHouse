@@ -10,6 +10,7 @@ import (
 
 	"github.com/wave-rf/chtypes/go/v2/chtypes"
 
+	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/pkg/chsql"
 )
 
@@ -474,40 +475,5 @@ func enumName(element string) (name string, ok bool) {
 	return "", false
 }
 
-// typeArgs splits a type's arguments at its own commas, not at those inside an
-// argument's parentheses or quotes.
-func typeArgs(args string) (out []string) {
-	depth, from := 0, 0
-	var quote byte
-	for i := 0; i < len(args); i++ {
-		switch c := args[i]; {
-		case quote != 0 && c == '\\':
-			i++
-		case quote != 0:
-			if c == quote {
-				quote = 0
-			}
-		case c == '\'' || c == '`':
-			quote = c
-		case c == '(':
-			depth++
-		case c == ')':
-			depth--
-		case c == ',' && depth == 0:
-			out, from = append(out, strings.TrimSpace(args[from:i])), i+1
-		}
-	}
-	return append(out, strings.TrimSpace(args[from:]))
-}
-
-// elementName splits a tuple's element into its name, "" when it has none, and
-// its type.
-func elementName(element string) (name, typ string) {
-	if quoted, rest, ok := strings.Cut(strings.TrimPrefix(element, "`"), "` "); ok && element[0] == '`' {
-		return strings.NewReplacer("\\`", "`", `\\`, `\`).Replace(quoted), rest
-	}
-	if name, typ, ok := strings.Cut(element, " "); ok && !strings.Contains(name, "(") {
-		return name, typ
-	}
-	return "", element
-}
+// What discovery reads a column's type with.
+var typeArgs, elementName = discovery.TypeArgs, discovery.ElementName

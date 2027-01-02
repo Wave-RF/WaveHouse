@@ -13,10 +13,11 @@ import (
 // This file is where a tenant's schemas get their library and their server.
 //
 // Every schema of a tenant compiles on a chtypes server handle built from the
-// tenant's discovered server zone (newServer). A schema on a server binds that
+// tenant's discovered server zone (newServer), or from that of its columns where
+// discovery found another (TableSchema.ColumnsTimezone). A schema on a server binds that
 // zone, as a table on the server does: its zone-less DateTime and DateTime64
 // columns, and what an expression computes with them (toHour(ts)). What a session
-// reads, a time without a zone, a literal, timezone(), is in that zone too, or in
+// reads, a time without a zone, a literal, timezone(), is in the server's zone, or in
 // the one that the profile of the tenant's user sets: then every parse and filter
 // names it (compiled.userTZ). Tenants in different zones are served side by side
 // from one process.

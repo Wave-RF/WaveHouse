@@ -1,9 +1,12 @@
 package typelayer
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"regexp"
@@ -104,7 +107,7 @@ func serverOf(eng *Engine, id tenant.ID) *chtypes.Server {
 	eng.mu.RUnlock()
 	set.bindMu.Lock()
 	defer set.bindMu.Unlock()
-	return set.srv
+	return set.servers[set.zone]
 }
 
 // describedZone is the zone chtypes says tbl's schema binds, from the server
@@ -591,6 +594,107 @@ func TestBind_SwapsTheServerBeforeClosingTheOldOne(t *testing.T) {
 		assert.Equal(t, zone, describedZone(t, tbl))
 		tbl.Release()
 	}
+}
+
+// TestBind_TablesInAnotherZone: tables whose columns are in one other zone than the
+// server's share a handle in it, made with the first of them. It closes with the server's,
+// and one that chtypes cannot make costs the tables in its zone alone.
+func TestBind_TablesInAnotherZone(t *testing.T) {
+	eng := testEngine(t)
+	var closed []*chtypes.Server
+	eng.closeServer = func(srv *chtypes.Server) error {
+		closed = append(closed, srv)
+		return srv.Close()
+	}
+	const tokyo, newYork, paris, nowhere = "Asia/Tokyo", "America/New_York", "Europe/Paris", "Mars/Olympus_Mons"
+	// bind gives table i the i-th of zones and returns the tenant's handles by their zone.
+	bind := func(serverZone string, zones ...string) map[string]*chtypes.Server {
+		t.Helper()
+		var tables []*discovery.TableSchema
+		for i, zone := range zones {
+			tables = append(tables, &discovery.TableSchema{Name: fmt.Sprintf("t%d", i), Timezone: newYork, ColumnsTimezone: zone, Columns: []discovery.Column{
+				{Name: "ts", Type: "DateTime", Position: 1},
+				{Name: "h", Type: "UInt8", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "toHour(ts)", Position: 2},
+			}})
+		}
+		eng.Bind("two", testServerVersion, serverZone, tables)
+		for i, zone := range zones {
+			tbl, err := eng.Table("two", tables[i].Name)
+			if err == nil {
+				defer tbl.Release()
+			}
+			if zone == nowhere {
+				var u *Unavailable
+				require.ErrorAs(t, err, &u)
+				assert.Equal(t, tables[i].Name, u.Table)
+				assert.Contains(t, u.Cause, `"`+nowhere+`"`)
+				continue
+			}
+			require.NoError(t, err)
+			zone = cmp.Or(zone, serverZone)
+			assert.Equal(t, zone, describedZone(t, tbl))
+			hour := map[string]int{tokyo: 10, newYork: 20, paris: 2, "UTC": 1}[zone] // of 8 in the evening in New York
+			assert.Equal(t, []string{fmt.Sprintf(`["2020-01-01T01:00:00Z", %d]`, hour)}, exported(t, tbl, `{"ts":"2019-12-31 20:00:00"}`), zone)
+		}
+		eng.mu.RLock()
+		defer eng.mu.RUnlock()
+		return maps.Clone(eng.tenants["two"].servers)
+	}
+	zonesOf := func(servers map[string]*chtypes.Server) []string { return slices.Sorted(maps.Keys(servers)) }
+
+	first := bind(tokyo, newYork, newYork, "")
+	assert.Equal(t, []string{newYork, tokyo}, zonesOf(first))
+	second := bind(tokyo, newYork, newYork, paris)
+	assert.Equal(t, []string{newYork, tokyo, paris}, zonesOf(second))
+	assert.Same(t, first[newYork], second[newYork])
+	assert.Same(t, first[tokyo], second[tokyo])
+	assert.Equal(t, second, bind(tokyo, nowhere, newYork, ""))
+	assert.Empty(t, closed)
+
+	third := bind("UTC", newYork, "", "")
+	assert.ElementsMatch(t, slices.Collect(maps.Values(second)), closed)
+	assert.Equal(t, []string{newYork, "UTC"}, zonesOf(third))
+	closed = nil
+	eng.Forget("two")
+	eng.retiring.Wait()
+	assert.ElementsMatch(t, slices.Collect(maps.Values(third)), closed)
+}
+
+// TestBind_TableThatItsOwnZoneRefuses: a table that compiles in the zone of the server's
+// tables and not in that of its columns is served in the first, and that is logged once.
+func TestBind_TableThatItsOwnZoneRefuses(t *testing.T) {
+	eng := testEngine(t)
+	logs := logtest.Capture(t, slog.LevelWarn)
+	rollup := func(columnsZone string) []*discovery.TableSchema {
+		return []*discovery.TableSchema{{
+			Name: "rollup", DDL: "CREATE TABLE d.rollup (`hour` DateTime, `last` AggregateFunction(max, DateTime), `h` UInt8 DEFAULT toHour(hour)) ENGINE = AggregatingMergeTree ORDER BY hour",
+			Timezone: "America/New_York", ColumnsTimezone: columnsZone, Columns: []discovery.Column{
+				{Name: "hour", Type: "DateTime", Position: 1},
+				{Name: "last", Type: "AggregateFunction(max, DateTime)", Position: 2},
+				{Name: "h", Type: "UInt8", HasDefault: true, DefaultKind: "DEFAULT", DefaultExpression: "toHour(hour)", Position: 3},
+			},
+		}}
+	}
+	for range 2 {
+		eng.Bind("two", testServerVersion, "UTC", rollup("America/New_York"))
+		tbl, err := eng.RoleTable("two", "rollup", RoleShape{Columns: []string{"hour"}})
+		require.NoError(t, err)
+		assert.Equal(t, "UTC", describedZone(t, tbl))
+		batch, err := tbl.Ingest(FormatJSONEachRow, []byte(`{"hour":"2019-12-31 20:00:00"}`))
+		tbl.Release()
+		require.NoError(t, err)
+		require.Len(t, batch.Rows, 1)
+		assert.Contains(t, string(batch.Rows[0].Line), `"2020-01-01T01:00:00Z"`)
+		assert.True(t, strings.HasSuffix(string(batch.Rows[0].Line), ", 1]"), string(batch.Rows[0].Line))
+	}
+	records := logRecords(t, logs)
+	require.Len(t, records, 1, logs.String())
+	assert.Equal(t, "chtypes could not compile a table in the zone of its time columns; its expressions are computed in the server's", records[0]["msg"])
+	assert.Equal(t, "America/New_York", records[0]["columns_tz"])
+
+	eng.Bind("two", testServerVersion, "Asia/Tokyo", rollup(""))
+	_, err := eng.Table("two", "rollup")
+	require.True(t, IsUnavailable(err), "it compiles in UTC alone: %v", err)
 }
 
 // waitWriterPending polls until a writer is queued on tbl's lock: TryRLock

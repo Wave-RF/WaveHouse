@@ -141,10 +141,12 @@ type tenantSet struct {
 	// finds it set starts over on a fresh set.
 	retired bool
 
-	// srv is the server handle the current tables compiled on, built from lib
-	// and zone; written under bindMu, and closed once no table can compile on
-	// it any more (see bind and retire). userZone is the tenant's user's.
-	srv            *chtypes.Server
+	// servers are the server handles the current tables compiled on, built from
+	// lib, by their zone: one for zone, and one for each other that a table's
+	// columns are or were in. Written under bindMu, and closed together, once no
+	// table can compile on them any more (see bind and retire). userZone is the
+	// tenant's user's.
+	servers        map[string]*chtypes.Server
 	zone, userZone string
 	// logged is the server version the bind line was last logged for;
 	// written under bindMu. A patch upgrade in place keeps the line's library,
@@ -370,7 +372,7 @@ func (e *Engine) Schema(id tenant.ID, name string) (*discovery.TableSchema, erro
 }
 
 // Bind resolves the library for the tenant's serverVersion and (re)compiles a
-// handle per table, on a server handle in the tenant's zone, keeping every
+// handle per table, on a server handle in the zone its columns are in, keeping every
 // compiled table whose columns, zone and library are unchanged. It is called
 // synchronously from discovery's refresh hook, so it must never be fatal: a
 // failure is recorded as a cause — per table for a compile refusal,
@@ -496,17 +498,19 @@ func (s *tenantSet) retire(cause string) {
 	for _, t := range tables {
 		t.close(cause)
 	}
-	s.replaceServer(nil, "", "")
+	s.replaceServers(nil, "", "")
 }
 
-// replaceServer makes srv, in zone, the set's server, then closes the one
-// before it. In that order, since a panic in a manual refresh is recovered: a
-// close that panicked first would leave the next bind compiling on a closed
-// server.
-func (s *tenantSet) replaceServer(srv *chtypes.Server, zone, userZone string) {
-	old := s.srv
-	s.srv, s.zone, s.userZone = srv, zone, userZone
-	_ = s.eng.closeServer(old) // nil-safe
+// replaceServers makes servers the set's, zone being the server's own, then closes
+// the ones before them. In that order, since a panic in a manual refresh is
+// recovered: a close that panicked first would leave the next bind compiling on a
+// closed server.
+func (s *tenantSet) replaceServers(servers map[string]*chtypes.Server, zone, userZone string) {
+	old := s.servers
+	s.servers, s.zone, s.userZone = servers, zone, userZone
+	for _, srv := range old {
+		_ = s.eng.closeServer(srv)
+	}
 }
 
 // bind is Bind's body, run under s.bindMu.
@@ -528,10 +532,14 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 	s.mu.RUnlock()
 
 	lib, cause, standing := s.eng.openLine(serverVersion)
-	srv := s.srv
-	if cause == "" && (srv == nil || prev != lib || s.zone != tz || s.userZone != userTZ) {
+	servers := s.servers
+	// New servers recompile every table on them, so once the swaps below are
+	// done no table can compile on the old ones.
+	rebuild := servers == nil || prev != lib || s.zone != tz || s.userZone != userTZ
+	if cause == "" && rebuild {
+		var srv *chtypes.Server
 		srv, cause = newServer(lib, tz, userTZ)
-		standing = true
+		servers, standing = map[string]*chtypes.Server{tz: srv}, true
 	}
 	if cause != "" {
 		// The tables and their server stay: if the tenant's line and zone
@@ -548,9 +556,6 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 		logLibrary(s.id, serverVersion, lib)
 		s.logged = serverVersion
 	}
-	// A new server recompiles every table on it, so once the swaps below are
-	// done no table can compile on the old one.
-	rebuild := prev != lib || srv != s.srv
 
 	// Compile outside every lock: a handle costs milliseconds and Table()
 	// readers are on the request path.
@@ -567,7 +572,8 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 	keep := make(map[string]struct{}, len(tables))
 	for _, ts := range tables {
 		keep[ts.Name] = struct{}{}
-		sig := signature(ts, tz, userTZ)
+		zone := cmp.Or(ts.ColumnsTimezone, tz)
+		sig := signature(ts, zone, userTZ)
 		if !rebuild {
 			if old, exists := current[ts.Name]; exists && old.answers(sig) {
 				continue // same columns, definition, zone and library: the handle still answers
@@ -575,7 +581,28 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 		}
 		p := pending{ts: ts, sig: sig}
 		decl := declsOf(ts.Columns)
-		p.c, p.cause = compileSchema(s.id, lib, srv, ts, decl)
+		srv := servers[zone]
+		if srv == nil {
+			if srv, p.cause = newServer(lib, zone, zone); p.cause == "" {
+				servers[zone] = srv
+			}
+		}
+		ownZone := "" // why it does not compile in it
+		if p.cause == "" && zone != tz {
+			var c *compiled
+			if c, ownZone = compileColumns(lib, srv, decl); ownZone == "" {
+				c.close()
+			} else {
+				zone, srv = tz, servers[tz]
+			}
+		}
+		if p.cause == "" {
+			p.c, p.cause = compileSchema(s.id, lib, srv, ts, decl)
+		}
+		if p.cause == "" && ownZone != "" {
+			slog.Warn("chtypes could not compile a table in the zone of its time columns; its expressions are computed in the server's",
+				"tenant", s.id, "table", ts.Name, "server_tz", tz, "columns_tz", ts.ColumnsTimezone, "cause", ownZone)
+		}
 		if p.cause == "" {
 			p.c.alone.cols, p.c.alone.probing = decl, readsProbing
 			p.c.alone.compile = func(cols []colDecl) (*compiled, string) { return compileColumns(lib, srv, cols) }
@@ -583,7 +610,7 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 				return readBy(lib, srv, cols, name, "DEFAULT", "MATERIALIZED", "ALIAS")
 			}
 			p.c.keyed = keyedColumns(p.c.desc, ts.ObjectsAsText)
-			if userTZ != tz {
+			if userTZ != zone {
 				p.c.userTZ = userTZ
 			}
 			p.wire = wireColumns(p.c.desc)
@@ -639,10 +666,10 @@ func (s *tenantSet) bind(serverVersion, serverTZ string, tables []*discovery.Tab
 	for _, t := range dropped {
 		t.close(causeDropped)
 	}
-	if srv != s.srv {
-		// Every table that compiled on the old server is swapped or closed by
-		// now, each after its readers let go, so nothing can compile on it.
-		s.replaceServer(srv, tz, userTZ)
+	if rebuild {
+		// Every table that compiled on the old servers is swapped or closed by
+		// now, each after its readers let go, so nothing can compile on them.
+		s.replaceServers(servers, tz, userTZ)
 	}
 }
 
