@@ -302,7 +302,8 @@ func (st *storedTable) otherValues(t *testing.T, name, kind, value string) []str
 // stream's filters and the second reading of an insert check are answered on,
 // and no setting of a user's profile makes it another. A setting that does is
 // pinned (InsertSettings), and each pin is shown to matter.
-func TestIntegration_StoredAsJudged(t *testing.T) {
+func TestIntegration_StoredAsJudged(t *testing.T) { //nolint:tparallel // its subtests use one set of tables in turn
+	t.Parallel()
 	st, body, stored := storedAsJudged(t, false)
 	t.Run("settings", func(t *testing.T) { st.checkSettings(t, body, stored) })
 	st.checkBlocks(t, body, stored)
@@ -311,6 +312,7 @@ func TestIntegration_StoredAsJudged(t *testing.T) {
 // TestIntegration_StoredAsJudged_ObjectsAsText: the same with the server's own setting for
 // an object without a declared type at its other value.
 func TestIntegration_StoredAsJudged_ObjectsAsText(t *testing.T) {
+	t.Parallel()
 	storedAsJudged(t, true)
 }
 

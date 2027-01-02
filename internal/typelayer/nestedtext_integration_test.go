@@ -20,6 +20,7 @@ import (
 // it, and refused where that INSERT fails. A map in ClickHouse's own spelling whose
 // values are of one type, or are all numbers, is refused though ClickHouse stores it.
 func TestIntegration_NestedValuesInCSVAndTSV(t *testing.T) {
+	t.Parallel()
 	ch := startZonedClickHouse(t, "UTC")
 	tests := []struct {
 		name, typ string

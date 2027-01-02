@@ -19,6 +19,7 @@ import (
 // same body reads it. ClickHouse refuses it only in the first line, the header's where
 // there is one, and so does the ingest.
 func TestIntegration_TSVLinesEndingInCRLF(t *testing.T) {
+	t.Parallel()
 	ch := startZonedClickHouse(t, "UTC")
 	later := func(end string) string {
 		var b strings.Builder

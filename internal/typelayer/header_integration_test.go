@@ -20,6 +20,7 @@ import (
 // same body stores, in one window and in several, and a body whose header is not plain
 // stores nothing.
 func TestIntegration_Header(t *testing.T) {
+	t.Parallel()
 	ch := startZonedClickHouse(t, "UTC")
 	var columns []string
 	for _, c := range headerColumns {

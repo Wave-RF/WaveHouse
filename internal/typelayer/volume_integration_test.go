@@ -468,8 +468,8 @@ func TestIngest_ManyToRefuse(t *testing.T) {
 
 // TestIngest_TimesInManyColumns: a CSV or TSV record is read once more for the times in all
 // of its columns, not once for each, and the column with one written in another way is named.
-func TestIngest_TimesInManyColumns(t *testing.T) {
-	t.Parallel()
+// It measures time, so it is not parallel to other tests.
+func TestIngest_TimesInManyColumns(t *testing.T) { //nolint:tparallel // its time is compared
 	const columns, rows = 60, 20
 	table := &discovery.TableSchema{Name: "many"}
 	for i := range columns {
@@ -707,9 +707,8 @@ func TestIngest_ManyPathsBesideATime(t *testing.T) {
 }
 
 // TestPairLeaves_OneKeyManyTimes: a Map with one key sent many times takes about as long
-// as one with as many keys.
+// as one with as many keys. It measures time, so it is not parallel to other tests.
 func TestPairLeaves_OneKeyManyTimes(t *testing.T) {
-	t.Parallel()
 	const many = 60_000
 	pair := func(key func(i int) string) time.Duration {
 		var text strings.Builder

@@ -19,6 +19,7 @@ import (
 // the client's own body stores them, down to the types, and refused where that fails,
 // though the exported row has their keys in another order.
 func TestIntegration_KeysInTheClientsOrder(t *testing.T) {
+	t.Parallel()
 	ch := startZonedClickHouse(t, "UTC")
 	values := []string{
 		`[{"b":"x"},{"b":1,"a":1}]`,
