@@ -11,7 +11,7 @@ import (
 // worker: it names the code, the row and the column, not the definition.
 
 // DefinitionWithheld replaces a refusal's message that can quote the definition,
-// in the server's log lines too: a WARN exports at 100%.
+// in the ingest worker's log lines too: a WARN or an ERROR exports at 100%.
 const DefinitionWithheld = "ClickHouse's message is withheld, since it can quote the table's definition"
 
 // definitionMarker is how ClickHouse says an expression of the table's own

@@ -553,8 +553,9 @@ func (h *IngestHandler) judge(ctx context.Context, run *ingestRun, schema *disco
 		return h.engineAbort(ctx, id, run.table, opts.TimeLimit, err)
 	}
 	if r := batch.Refused; r != nil {
-		slog.WarnContext(ctx, "ingest body refused by the parser", "error", r.Message,
-			"exception_code", r.Code, "record", r.Record, "table", run.table)
+		// Without the message: it quotes the record, and that is for its sender alone.
+		slog.WarnContext(ctx, "ingest body refused by the parser",
+			"exception_code", r.Code, "record", r.Record, "tenant", id, "table", run.table)
 		msg := r.Message
 		if r.Record > 0 {
 			msg = fmt.Sprintf("record %d: %s", r.Record, r.Message)

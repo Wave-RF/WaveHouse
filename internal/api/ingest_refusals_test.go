@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"testing/iotest"
@@ -14,10 +15,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
+	"github.com/Wave-RF/WaveHouse/internal/auth"
 	"github.com/Wave-RF/WaveHouse/internal/discovery"
 	"github.com/Wave-RF/WaveHouse/internal/settings"
 	"github.com/Wave-RF/WaveHouse/internal/testutil"
@@ -316,4 +322,81 @@ func TestIngest_DeclinesAreWarnings(t *testing.T) {
 	assert.Equal(t, "WARN", lines[0]["level"])
 	assert.Equal(t, "validation engine declined the body", lines[0]["msg"])
 	assert.Contains(t, lines[0]["reason"], "non-reproducible-expression")
+}
+
+// TestIngest_LinesQuoteNoRecord: a refusal's answer can quote the record to its sender, but
+// no log line and no span holds a value of it, an EPHEMERAL column's least of all, which is
+// never stored. Not parallel: it captures the default logger and the tracer provider.
+func TestIngest_LinesQuoteNoRecord(t *testing.T) {
+	const mark = "xmarkedx"
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(tracenoop.NewTracerProvider())
+		_ = tp.Shutdown(context.Background())
+	})
+	column := func(name, typ, kind, expr string) discovery.Column {
+		return discovery.Column{Name: name, Type: typ, HasDefault: kind != "", DefaultKind: kind, DefaultExpression: expr}
+	}
+	tables := []*discovery.TableSchema{
+		{Name: "users", Columns: []discovery.Column{
+			column("id", "UInt32", "", ""), column("a", "UInt32", "", ""), column("at", "DateTime64(3)", "", ""), column("owner", "String", "", ""),
+			column("ep", "String", "EPHEMERAL", ""), column("h", "String", "DEFAULT", "upper(ep)"),
+		}},
+		{Name: "unread", Columns: []discovery.Column{
+			column("ep", "String", "EPHEMERAL", ""), column("h", "String", "DEFAULT", "upper(ep)"), column("sid", "UInt64", "DEFAULT", "generateSnowflakeID()"),
+		}},
+	}
+	for _, c := range tables {
+		for i := range c.Columns {
+			c.Columns[i].Position = uint64(i + 1)
+		}
+	}
+	h := newTestIngestHandler(t, testutil.NewTestSchemaRegistry(t, tables), &testutil.MockPublisher{})
+	owner := "someone else"
+	h.PolicySource = staticPolicy(&policy.Policy{DefaultRole: "writer", Tables: map[string]policy.TablePolicy{
+		"users":  {"writer": {Insert: &policy.InsertPermissions{}}, "owner": {Insert: &policy.InsertPermissions{Check: map[string]policy.Filter{"owner": {Eq: &owner}}}}},
+		"unread": {"writer": {Insert: &policy.InsertPermissions{}}},
+	}})
+	refused := map[string]any{"msg": "ingest body refused by the parser", "level": "WARN", "tenant": "0", "table": "users"}
+	for _, tt := range []struct {
+		name, role, table, contentType, body string
+		status                               int
+		quoted                               bool
+		line                                 map[string]any
+	}{
+		{"CSV", "writer", "users", "text/csv; header=present", "id,a,ep\n1,2,x\n1,zz," + mark + "\n", 400, true, refused},
+		{"TSV", "writer", "users", "text/tab-separated-values; header=present", "id\ta\tep\n1\tzz\t" + mark + "\n", 400, true, refused},
+		{"JSON", "writer", "users", "application/json", `{"id":"zz","ep":"` + mark + `"}`, 400, true, refused},
+		{"NDJSON", "writer", "users", "application/x-ndjson", `{"id":1,"ep":"x"}` + "\n" + `{"id":zz,"ep":"` + mark + `"}`, 400, true, refused},
+		{"body declined", "writer", "unread", "application/json", `{"ep":"` + mark + `"}`, 422, false, map[string]any{"msg": "validation engine declined the body", "table": "unread"}},
+		{"record declined", "writer", "users", "application/json", `{"at":"0001-01-01T00:00:00+09:00","owner":"` + mark + `","ep":"` + mark + `"}`, 422, false, map[string]any{"msg": "validation engine declined a record"}},
+		{"check failed", "owner", "users", "application/json", `{"owner":"` + mark + `","ep":"` + mark + `"}`, 403, false, map[string]any{"msg": "check clause failed"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec.Reset()
+			buf := logtest.Capture(t, slog.LevelDebug)
+			req := rawIngestRequest(t, tt.table, tt.contentType, tt.body)
+			w := httptest.NewRecorder()
+			h.Handle(w, withTenant(req.WithContext(auth.WithRole(req.Context(), tt.role))))
+			require.Equal(t, tt.status, w.Code, w.Body.String())
+			assert.Equal(t, tt.quoted, strings.Contains(w.Body.String(), mark), w.Body.String())
+
+			assert.NotContains(t, buf.String(), mark)
+			assert.NotContains(t, buf.String(), "zz")
+			lines := allLogLines(t, buf)
+			require.Len(t, lines, 1)
+			for key, want := range tt.line {
+				assert.Equal(t, want, lines[0][key], "%s in %v", key, lines[0])
+			}
+			if tt.quoted {
+				assert.Contains(t, lines[0], "exception_code")
+				assert.Contains(t, lines[0], "record")
+			}
+			spans := spansNamed(rec, "IngestHandler.Handle")
+			require.Len(t, spans, 1)
+			assert.NotContains(t, fmt.Sprintf("%+v", tracetest.SpanStubsFromReadOnlySpans(rec.Ended())), mark)
+		})
+	}
 }
