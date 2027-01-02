@@ -35,9 +35,6 @@ const (
 	keyRefused         // as keyPicks, for every escape
 )
 
-// mapKeys matches a Map with its keys' type.
-var mapKeys = regexp.MustCompile(`\bMap\((?:LowCardinality\()?(\w+)`)
-
 // keyedColumns is the rule of each column of desc whose keys do not just stay.
 func keyedColumns(desc []chtypes.Column, asText bool) map[string]keyRule {
 	keyed, fields := map[string]keyRule{}, namedFields
@@ -49,18 +46,35 @@ func keyedColumns(desc []chtypes.Column, asText bool) map[string]keyRule {
 			continue
 		}
 		keyed[c.Name] = keyWritten
-		if _, members, ok := strings.Cut(c.Type, "Variant("); ok {
-			for _, m := range mapKeys.FindAllStringSubmatch(members, -1) {
-				switch {
-				case strings.HasPrefix(m[1], "Enum"):
-					keyed[c.Name] = keyRefused
-				case m[1] != "String" && m[1] != "FixedString":
-					keyed[c.Name] = max(keyed[c.Name], keyPicks)
-				}
+		for _, key := range variantKeys(c.Type, false) {
+			switch {
+			case strings.HasPrefix(key, "Enum"):
+				keyed[c.Name] = keyRefused
+			case key != "String" && key != "FixedString":
+				keyed[c.Name] = max(keyed[c.Name], keyPicks)
 			}
 		}
 	}
 	return keyed
+}
+
+// variantKeys is the key type's name of each Map that a Variant in typ has among its
+// types, or in one of them.
+func variantKeys(typ string, inVariant bool) (keys []string) {
+	name, args, ok := strings.Cut(strings.TrimSuffix(typ, ")"), "(")
+	if !ok {
+		return nil
+	}
+	types := typeArgs(args)
+	if inVariant && name == "Map" {
+		key, _, _ := strings.Cut(strings.TrimPrefix(types[0], "LowCardinality("), "(")
+		keys = append(keys, strings.TrimSuffix(key, ")"))
+	}
+	for _, element := range types {
+		_, element = elementName(element)
+		keys = append(keys, variantKeys(element, inVariant || name == "Variant")...)
+	}
+	return keys
 }
 
 // unicodeEscape is what every key that literalKeys changes holds.
@@ -180,7 +194,7 @@ func (t *Table) unmatchedKey(record []byte) string {
 	if column == "" {
 		return ""
 	}
-	if t.c.keyed[column] >= keyPicks {
+	if _, unwritable := literalKeys(record, 1, map[string]keyRule{column: keyWritten}); unwritable == "" {
 		return fmt.Sprintf("%s holds an object key with a \\u escape, which decides the type that the object is stored as", t.columnName(column))
 	}
 	return fmt.Sprintf("%s holds an object key with a control character or half a surrogate pair, which cannot be passed on as text", t.columnName(column))

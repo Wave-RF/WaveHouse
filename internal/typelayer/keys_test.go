@@ -185,23 +185,43 @@ func TestIngest_KeyThatPicksAMap(t *testing.T) {
 		{Name: "c", Type: "Tuple(Variant(UInt8, Map(LowCardinality(String), UInt8)), Map(FixedString(1), UInt8))"},
 		{Name: "d", Type: "Tuple(Variant(Map(Enum8('é' = 1), UInt8), Map(String, UInt8)), UInt8)"},
 	}
-	eng := testEngine(t, &discovery.TableSchema{Name: "src", Columns: columns})
+	eng := testEngine(t,
+		&discovery.TableSchema{Name: "src", Columns: columns},
+		// Only a Map among the Variant's types counts.
+		&discovery.TableSchema{Name: "beside", Columns: []discovery.Column{{Name: "v", Type: "Tuple(v Variant(UInt64, String), days Map(Date, UInt64), tags Map(String, String))"}}},
+	)
+	beside, err := eng.Table(tenant.Default, "beside")
+	require.NoError(t, err)
+	t.Cleanup(beside.Release)
+	b, err := beside.Ingest(FormatJSONEachRow, []byte(`{"v":{"v":1,"days":{"2020-01-0\u0031":1},"tags":{"c\u002B\u002B":"x"}}}`))
+	require.NoError(t, err)
+	require.Len(t, b.Rows, 1, "%+v", b.Refused)
+	assert.Equal(t, `[{"v":1,"days":{"2020-01-01":1},"tags":{"c++":"x"}}]`, string(b.Rows[0].Line), b.Rows[0].Message)
+
+	const picks = "a \\u escape, which decides the type that the object is stored as"
 	for _, tt := range []struct{ record, want, refused string }{
 		{`{"a":[{"2020-01-01 00:00:00":1},7]}`, `[[{"2020-01-01T00:00:00Z":1},7], [], [null,{}], [null,0]]`, ""},
 		{`{"a":[{"\u00e9\u0026":1},7]}`, `[[{"é&":1},7], [], [null,{}], [null,0]]`, ""},
 		{`{"a":[{"2020-01-01 00:00:0\u0030":1},7]}`, "", "a"},
+		{`{"a":[{"2020-01-01T01:00:00+01:00":1},7]}`, `[[{"2020-01-01T00:00:00Z":1},7], [], [null,{}], [null,0]]`, ""},
+		{`{"a":[{"2020-01-01T01:00:00\u002B01:00":1},7]}`, "", "a"}, // as some encoders write a plus
 		{`{"b":[{"1":1},{"k":1}]}`, `[[null,0], [{"1":1},{"k":1}], [null,{}], [null,0]]`, ""},
 		{`{"b":[{"\u0031":1}]}`, "", "b"},
 		{`{"c":[{"\u0031":1},{"\u0031":1}]}`, `[[null,0], [], [{"1":1},{"1":1}], [null,0]]`, ""},
 		{`{"d":[{"é":1},7]}`, `[[null,0], [], [null,{}], [{"é":1},7]]`, ""},
 		{`{"d":[{"\u00e9":1},7]}`, "", "d"},
+		{`{"a":[{"a\u0000b":1},7]}`, "", "a"}, // whatever the column
 	} {
 		b := ingestSource(t, eng, RoleShape{}, tt.record)
 		require.Nil(t, b.Refused, "%s: %+v", tt.record, b.Refused)
 		require.Len(t, b.Rows, 1, tt.record)
 		assert.Equal(t, tt.want, string(b.Rows[0].Line), tt.record)
 		if tt.refused != "" {
-			assert.Equal(t, fmt.Sprintf(`column %q holds an object key with a \u escape, which decides the type that the object is stored as`, tt.refused), b.Rows[0].Message)
+			why := picks
+			if strings.Contains(tt.record, `\u0000`) {
+				why = "a control character or half a surrogate pair, which cannot be passed on as text"
+			}
+			assert.Equal(t, fmt.Sprintf("column %q holds an object key with %s", tt.refused, why), b.Rows[0].Message)
 		}
 	}
 }
