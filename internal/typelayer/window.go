@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"runtime"
@@ -78,8 +79,8 @@ func renumber(msg string, base int) string {
 // frames them (scan): top-level JSON objects, or CSV and TSV lines, a newline
 // quoted or escaped inside a field not counted. Every window after the first
 // starts where the reader itself said a record starts (its InputSpan), never
-// at a byte the guess chose, and the records it keeps are only those the
-// reader finished before that start:
+// at a byte the guess chose, but after a record read by itself (single, below),
+// and the records it keeps are only those the reader finished before that start:
 //
 //   - accepted, not the last window: the last record may be the cut's
 //     (a TSV line cut short still parses), so it is dropped and read again;
@@ -96,7 +97,8 @@ func renumber(msg string, base int) string {
 // A record that does not fit into a window, and the one before it, are read by
 // themselves, up to where scan says they end (single), so that no small record shares
 // a call with a large one. Nothing is cut there, so one record read to its end is the
-// body's; where the reader finds something else, the window grows as above.
+// body's, and the next window starts where scan says the next one does; where the reader
+// finds something else, the window grows as above.
 //
 // Later windows repeat what the reader consumed before the first record: a
 // WithNames header, a header bare CSV or TSV detected (with the first
@@ -104,8 +106,9 @@ func renumber(msg string, base int) string {
 // array, closed by a `]` of our own on every window but the last. A bare body
 // with no header reads later windows with detection off, since only a body's
 // first line can be its header. The reader also refuses "\r\n" after the first
-// line of a TSV body, so one that turns to it at a later window's first line is
-// refused there, where one call reads it.
+// line it reads of a TSV body, and takes the "\r" of a later one for the last
+// field's, so the later windows of a body with one, or with a "\r" at its end,
+// begin with a header of our own, the names and types of the columns it holds.
 //
 // The table's own definition brings its CHECKs, judged per record, and its
 // engine's insert steps over a block, judged per window: a window they refuse
@@ -415,8 +418,8 @@ func offset(x uint64) int {
 }
 
 // advance moves the cursor past kept records of res, to body offset next.
-// desc is the compiled table's columns, which type a detected header.
-func (c *cursor) advance(res chtypes.BatchResult, lead, kept, next int, desc []chtypes.Column) {
+// t has the columns that a header names.
+func (c *cursor) advance(res chtypes.BatchResult, lead, kept, next int, t *Table) {
 	if c.off == 0 {
 		head := c.body[:c.at(res.Rows[0].InputSpan.Off, lead)]
 		switch {
@@ -425,8 +428,11 @@ func (c *cursor) advance(res chtypes.BatchResult, lead, kept, next int, desc []c
 		case c.format == FormatCSVWithNames || c.format == FormatTSVWithNames:
 			c.prefix = shortHeader(c.format, head)
 		case c.format == FormatCSV || c.format == FormatTSV:
-			if p := detectedHeader(c.format, shortHeader(c.format, head), desc); p != nil {
+			if p := detectedHeader(c.format, shortHeader(c.format, head), t.c.desc); p != nil {
 				c.prefix, c.later = p, c.first
+			} else if c.format == FormatTSV && bytes.IndexByte(c.body, '\r') >= 0 {
+				c.prefix = t.tsvHeader(t.listedColumns(c.format))
+				c.later["input_format_tsv_detect_header"] = "1"
 			}
 		}
 	}
@@ -472,6 +478,28 @@ func detectedHeader(format Format, head []byte, desc []chtypes.Column) []byte {
 		}
 	}
 	return append(out, eol...)
+}
+
+// tsvHeader is a header of our own for the columns names, with their types. Under one, no
+// line of a TSV body is the first that the reader reads, which may have no carriage return
+// where it should end.
+func (t *Table) tsvHeader(names []string) []byte {
+	fields := make([]string, len(names))
+	for i, name := range names {
+		fields[i] = tsvField.Replace(name)
+	}
+	return detectedHeader(FormatTSV, []byte(strings.Join(fields, "\t")+"\n"), t.c.desc)
+}
+
+// underHeader is body, TSV records that are read again, and the settings to read it with:
+// under a header of our own where the first of them may have a carriage return at its end.
+func (t *Table) underHeader(body []byte, names []string, settings map[string]string) ([]byte, map[string]string) {
+	if bytes.IndexByte(body, '\r') < 0 {
+		return body, settings
+	}
+	settings = maps.Clone(settings)
+	settings["input_format_tsv_detect_header"] = "1"
+	return append(t.tsvHeader(names), body...), settings
 }
 
 // separated is FormatTSV for a TSV format and FormatCSV for a CSV one.
@@ -702,7 +730,7 @@ func (t *Table) ingestNext(c *cursor, checks []Predicate) (Batch, error) {
 				c.done = true
 				return b, nil
 			}
-			c.advance(res, lead, n-1, next, t.c.desc)
+			c.advance(res, lead, n-1, next, t)
 			return b, nil
 		case !accepted && j < n && offset(res.Rows[j].InputSpan.Off)+offset(res.Rows[j].InputSpan.Len)+tailMargin <= content:
 			// Refused well before the cut: the cut cannot be why.
@@ -753,7 +781,7 @@ func (t *Table) ingestSingle(c *cursor, end, next int, chk *checkState) (Batch, 
 	}
 	b := t.batch(c, win, res, chk, len(res.Rows))
 	if c.done = final || b.Refused != nil || b.Declined != ""; !c.done {
-		c.advance(res, lead, 1, next, t.c.desc)
+		c.advance(res, lead, 1, next, t)
 	}
 	return b, true, nil
 }
@@ -793,7 +821,7 @@ func (t *Table) closeAt(c *cursor, res chtypes.BatchResult, lead, j int, chk *ch
 		return Batch{Declined: fmt.Sprintf("chtypes read %d records up to record %d's start, where it had read %d",
 			len(closed.Rows), c.rows+j+1, j)}, nil
 	}
-	c.advance(closed, lead, j, next, t.c.desc)
+	c.advance(closed, lead, j, next, t)
 	return b, nil
 }
 

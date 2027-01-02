@@ -257,6 +257,208 @@ func TestCursor_ScanCountsTheReadersRecords(t *testing.T) {
 	}
 }
 
+// TestIngest_TSVLineEndsTurnToCRLF: a TSV body whose lines end in "\r\n" after the first
+// one is answered as one call answers it, with the "\r" in the last field, whichever
+// line comes first in a window or in a call over some of its records. After an escape that
+// lacks a byte, such as \x4, it is that byte.
+func TestIngest_TSVLineEndsTurnToCRLF(t *testing.T) {
+	t.Parallel()
+	ends := []string{"", `\`, `\\`, `\x4`, `\x4\`, `\xg`, `\N`}
+	eng := testEngine(t, &discovery.TableSchema{Name: "ends", Columns: []discovery.Column{
+		{Name: "id", Type: "UInt32", Position: 1},
+		{Name: "v", Type: "Dynamic", Position: 2},
+		{Name: "s", Type: "String", Position: 3},
+	}})
+	tbl, err := eng.Table(tenant.Default, "ends")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	for name, format := range map[string]Format{"no header": FormatTSV, "names": FormatTSVWithNames} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for _, tt := range []struct {
+				window  Limits
+				records int
+			}{{Limits{}, maxApart + 2}, {Limits{Bytes: 1 << 30, Records: 2}, 7}, {Limits{Bytes: 100, Records: 1000}, 30}} {
+				body := "1\t[1,'x']\ta\n"
+				if format == FormatTSVWithNames {
+					body = "id\tv\ts\n"
+				}
+				for i := 2; i <= tt.records; i++ {
+					body += fmt.Sprintf("%d\t[1,'x']\ta%s\r\n", i, ends[i%len(ends)])
+				}
+				whole, err := tbl.IngestWith(format, IngestOptions{StrictPositional: true, Window: windowSizes[0]}, []byte(body))
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, len(whole.Rows), tt.records-1, answer(whole))
+				for i, r := range whole.Rows[1:] {
+					require.True(t, r.Accepted, "record %d: %s", i+2, r.Message)
+				}
+				require.Contains(t, answer(whole), `"a\r"]`)
+				require.Contains(t, answer(whole), `"a?"]`, `\x4 and the "\r"`)
+				if tt.window == (Limits{}) {
+					continue // it was one window
+				}
+				b, err := tbl.IngestWith(format, IngestOptions{StrictPositional: true, Window: tt.window}, []byte(body))
+				require.NoError(t, err)
+				assert.Equal(t, answer(whole), answer(b), "window %+v", tt.window)
+			}
+		})
+	}
+}
+
+// TestIngest_TSVLineEndsInMessages: a refusal quotes the line ends that the client sent,
+// in the words of one call over the same body.
+func TestIngest_TSVLineEndsInMessages(t *testing.T) {
+	t.Parallel()
+	const uuid = "00000000-0000-0000-0000-000000000000"
+	for _, tt := range []struct{ typ, first, body, want string }{
+		{"UInt32", "1", "s\tv\na\t1\r\n\r\nb\\\\\t2\r\n", `Cannot parse input: expected '\n' before: '\r\n\r\nb\\\\\t2\r\n'`},
+		{"UInt32", "1", "s\tv\na\t1\nb\tzz\r\nc\\\\\r\n", `Cannot parse input: expected '\n' before: 'zz\r\nc\\\\\r\n'`},
+		{"UUID", uuid, "s\tv\na\tzz\r\nc\\\\\r\n", "Cannot parse uuid zz\r\nc\\\\\r\n"},
+		{"UInt32", "1", "s\tv\r\na\t1\r\n", `you need to escape it as \r` + "\n"},
+		{"UInt32", "1", "s\tv\na\t1\n" + strings.Repeat("b", 60) + "\t1\r", `expected '\n' before: '\r'`},
+		{"String", "1", "s\tv\na\t1\nb\t2\r\tc\n", `expected '\n' before: '\tc\n'`},
+	} {
+		eng := testEngine(t, &discovery.TableSchema{Name: "ends", Columns: []discovery.Column{{Name: "s", Type: "String", Position: 1}, {Name: "v", Type: tt.typ, Position: 2}}})
+		tbl, err := eng.Table(tenant.Default, "ends")
+		require.NoError(t, err)
+		t.Cleanup(tbl.Release)
+		for format, body := range map[Format]string{FormatTSVWithNames: tt.body, FormatTSV: strings.Replace(tt.body, "s\tv", "x\t"+tt.first, 1)} {
+			whole, err := tbl.IngestWith(format, IngestOptions{Window: windowSizes[0]}, []byte(body))
+			require.NoError(t, err)
+			require.NotNil(t, whole.Refused, "%q", body)
+			assert.Contains(t, whole.Refused.Message, tt.want, "%s %q", tt.typ, body)
+			b, err := tbl.IngestWith(format, IngestOptions{Window: Limits{Bytes: 16, Records: 2}}, []byte(body))
+			require.NoError(t, err)
+			assert.Equal(t, answer(whole), answer(b), "%s %q", tt.typ, body)
+		}
+	}
+}
+
+// TestIngest_TSVLineEndInsideAValue: a value in brackets may go on in the next line, where
+// the "\r" before the line's end is space, not the last field's.
+func TestIngest_TSVLineEndInsideAValue(t *testing.T) {
+	t.Parallel()
+	for typ, value := range map[string]string{
+		"Array(UInt8)":        "[1,\r\n2]",
+		"Array(String)":       "['a',\r\n'b']",
+		"Map(String, UInt8)":  "{'a':1,\r\n'b':2}",
+		"Tuple(UInt8, UInt8)": "(1,\r\n2)",
+	} {
+		t.Run(typ, func(t *testing.T) {
+			t.Parallel()
+			eng := testEngine(t, &discovery.TableSchema{Name: "ends", Columns: []discovery.Column{{Name: "id", Type: "UInt32", Position: 1}, {Name: "v", Type: typ, Position: 2}, {Name: "s", Type: "String", Position: 3}}})
+			tbl, err := eng.Table(tenant.Default, "ends")
+			require.NoError(t, err)
+			t.Cleanup(tbl.Release)
+			plain := strings.ReplaceAll(value, ",\r\n", ",")
+			body := func(value string) []byte {
+				return []byte("1\t" + plain + "\ta\n2\t" + value + "\tb\n3\t" + value + "\tc\r\n4\t" + value + "\td")
+			}
+			want, err := tbl.IngestWith(FormatTSV, IngestOptions{}, body(plain))
+			require.NoError(t, err)
+			require.Len(t, want.Rows, 4, answer(want))
+			for _, window := range windowSizes {
+				b, err := tbl.IngestWith(FormatTSV, IngestOptions{Window: window}, body(value))
+				require.NoError(t, err)
+				assert.Equal(t, answer(want), answer(b), "window %+v", window)
+			}
+		})
+	}
+}
+
+// TestIngest_TSVEndsInCR: the body's last line may end in a lone "\r", the last field's,
+// for a record that is read by itself too.
+func TestIngest_TSVEndsInCR(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, &discovery.TableSchema{Name: "ends", Columns: []discovery.Column{{Name: "v", Type: "Dynamic", Position: 1}, {Name: "s", Type: "String", Position: 2}}})
+	tbl, err := eng.Table(tenant.Default, "ends")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	for _, body := range []string{"[1,'x']\ta\r", "5\ta\n[1,'x']\ta\r", "5\ta\n[1,'x']\ta\\\r"} {
+		b, err := tbl.IngestWith(FormatTSV, IngestOptions{}, []byte(body))
+		require.NoError(t, err)
+		require.NotEmpty(t, b.Rows, answer(b))
+		assert.Equal(t, `["[1,'x']", "a\r"]`, string(b.Rows[len(b.Rows)-1].Line), "%q", body)
+	}
+}
+
+// TestIngest_TSVLineEndsOfEveryType: the types line of that header is taken for one
+// whatever the types are and their names hold. Read as a record, it refuses the body.
+func TestIngest_TSVLineEndsOfEveryType(t *testing.T) {
+	t.Parallel()
+	schema := &discovery.TableSchema{Name: "ends"}
+	line := ""
+	for i, c := range [][2]string{
+		{`Enum8('a\'b' = 1, 'c"d` + "`" + `e' = -2, '\\' = 3)`, "a'b"},
+		{`Enum16('a\tb' = 1, 'c\r\nd' = 2, '\x01\xff' = 1000, 'é' = 4)`, "é"},
+		{`DateTime('Asia/Tokyo')`, "2026-01-02 03:04:05"},
+		{`DateTime64(3,'America/New_York')`, "2026-01-02 03:04:05.123"},
+		{`Time`, "12:13:14"},
+		{`Nullable(Time64(3))`, "12:13:14.123"},
+		{`Decimal32(3)`, "1.25"},
+		{`LowCardinality(Nullable(FixedString(2)))`, "ab"},
+		{`Map(LowCardinality(String), Array(Nullable(UInt8)))`, "{'a':[1,NULL]}"},
+		{"Tuple(`a b` UInt8, `c``d` String, `e\\\\f` UInt8, `g\\th` UInt8)", "(1,'a',2,3)"},
+		{`Tuple(UInt8, String)`, "(1,'a')"},
+		{`Variant(String, UInt8, Array(Date))`, "x"},
+		{`Dynamic(max_types=3)`, "1"},
+		{"JSON(max_dynamic_paths=10, max_dynamic_types=3, a.b UInt8, `c d`.`e` Array(String), SKIP x, SKIP REGEXP 'y.*\\\\d\\'z')", `{"a":{"b":1}}`},
+		{`Polygon`, "[[(1,2)]]"},
+		{`SimpleAggregateFunction(groupArrayArray(3), Array(String))`, "['a']"},
+		{"Nested(a UInt8, `b c` String)", "[(1,'x')]"},
+		{`String`, "a"},
+	} {
+		schema.Columns = append(schema.Columns, discovery.Column{Name: fmt.Sprintf("c%d", i), Type: c[0], Position: uint64(i) + 1})
+		line += c[1] + "\t"
+	}
+	line = strings.TrimSuffix(line, "\t")
+	tbl, err := testEngine(t, schema).Table(tenant.Default, "ends")
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	body := []byte(line + "\n" + strings.Repeat(line+"\r\n", 5))
+	whole, err := tbl.IngestWith(FormatTSV, IngestOptions{Window: windowSizes[0]}, body)
+	require.NoError(t, err)
+	require.Len(t, whole.Rows, 6, answer(whole))
+	for _, r := range whole.Rows {
+		require.True(t, r.Accepted, r.Message)
+	}
+	b, err := tbl.IngestWith(FormatTSV, IngestOptions{Window: Limits{Bytes: 1, Records: 2}}, body)
+	require.NoError(t, err)
+	assert.Equal(t, answer(whole), answer(b))
+}
+
+// TestIngest_TSVLineEndsOfARole: later windows of a body whose lines end in "\r\n" begin
+// with a header of our own. It names the columns that the role may write, whatever is in
+// their names, and no record is read as its types.
+func TestIngest_TSVLineEndsOfARole(t *testing.T) {
+	t.Parallel()
+	eng := testEngine(t, &discovery.TableSchema{Name: "ends", Columns: []discovery.Column{
+		{Name: "id", Type: "UInt32", Position: 1, DefaultKind: "DEFAULT", DefaultExpression: "7"},
+		{Name: "a\tb\\n\"'`\n", Type: "String", Position: 2},
+		{Name: "up", Type: "String", Position: 3, DefaultKind: "MATERIALIZED", DefaultExpression: "upper(s)"},
+		{Name: "e", Type: "Enum8('a\tb' = 1, 'Date' = 2)", Position: 4},
+		{Name: "s", Type: "String", Position: 5},
+	}})
+	tbl, err := eng.RoleTable(tenant.Default, "ends", RoleShape{Columns: []string{"s", "e", "a\tb\\n\"'`\n"}})
+	require.NoError(t, err)
+	t.Cleanup(tbl.Release)
+	body := strings.Repeat("String\tDate\tUInt8\r\n", 20)[len("String\tDate\tUInt8\r\n"):]
+	body = "String\tDate\tUInt8\n" + body + "x\tno\ty\r\n"
+	for cut, rows := range map[int]int{len(body): 0, len(body) - len("x\tno\ty\r\n"): 20} {
+		for _, opts := range []IngestOptions{{}, {StrictPositional: true}} {
+			opts.Window = windowSizes[0]
+			whole, err := tbl.IngestWith(FormatTSV, opts, []byte(body[:cut]))
+			require.NoError(t, err)
+			require.Len(t, whole.Rows, rows, answer(whole))
+			for _, opts.Window = range []Limits{{Bytes: 1, Records: 2}, {Bytes: 200, Records: 3}} {
+				b, err := tbl.IngestWith(FormatTSV, opts, []byte(body[:cut]))
+				require.NoError(t, err)
+				assert.Equal(t, answer(whole), answer(b), "%+v", opts)
+			}
+		}
+	}
+}
+
 // TestCursor_Single: a record is read by itself where it, or the one after it, does not
 // fit into a window, and only where its end and the next one's start are certain.
 func TestCursor_Single(t *testing.T) {
@@ -804,7 +1006,7 @@ func TestShortHeader(t *testing.T) {
 	for _, format := range []Format{FormatCSV, FormatCSVWithNames} {
 		head := pad + "id," + pad + "j\n"
 		c := &cursor{format: format, body: []byte(head + "1,2\n3,4\n")}
-		c.advance(chtypes.BatchResult{Rows: []chtypes.RowResult{{InputSpan: &chtypes.Span{Off: uint64(len(head)), Len: 3}}}}, 0, 1, len(head)+4, nil)
+		c.advance(chtypes.BatchResult{Rows: []chtypes.RowResult{{InputSpan: &chtypes.Span{Off: uint64(len(head)), Len: 3}}}}, 0, 1, len(head)+4, &Table{c: &compiled{}})
 		assert.Less(t, len(c.prefix), 40, "format %v", format)
 	}
 

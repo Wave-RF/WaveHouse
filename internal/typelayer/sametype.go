@@ -522,6 +522,9 @@ func (cmp *typeComparison) read(schema *chtypes.Schema, format Format, body []by
 		settings = cmp.table.apart(cmp.cursor.later, records)
 	}
 	settings["input_format_csv_detect_header"], settings["input_format_tsv_detect_header"] = "0", "0" // sent leaves it out
+	if format == FormatTSV {
+		body, settings = cmp.table.underHeader(body, columns, settings)
+	}
 	if cmp.texts {
 		settings["input_format_try_infer_dates"], settings["input_format_try_infer_datetimes"] = "0", "0"
 	}

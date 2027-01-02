@@ -649,12 +649,16 @@ func parts[T any](some []T, size func(T) int) iter.Seq[[]T] {
 // one of them was not accepted there, and out is as it was.
 func (t *Table) judgeApart(c *cursor, win []byte, res chtypes.BatchResult, some []int, cmp *typeComparison, chk *checkState, out Batch) bool {
 	body, base := slices.Clone(headOf(c.format, win, res, t.c.desc)), c.settings()
-	if len(body) == 0 {
-		base = c.later // which takes no record for a header
-	}
+	headed := len(body) > 0
 	for _, i := range some {
 		if body = append(body, inputOf(win, res.Rows[i])...); body[len(body)-1] != '\n' {
 			body = append(body, '\n')
+		}
+	}
+	if !headed {
+		base = c.later // which takes no record for a header
+		if c.format == FormatTSV {
+			body, base = t.underHeader(body, t.listedColumns(c.format), base)
 		}
 	}
 	settings := t.apart(base, len(some))
